@@ -25,7 +25,7 @@ rapids-pip-retry install \
     -r /tmp/requirements-build.txt
 
 # OpenSSL 3 requires Perl core modules beyond those used by older image builds.
-if ! perl -MIPC::Cmd -e 1 >/dev/null 2>&1; then
+if ! perl -MIPC::Cmd -MTime::Piece -e 1 >/dev/null 2>&1; then
     rapids-logger "Installing OpenSSL source build prerequisites"
     if command -v dnf >/dev/null 2>&1; then
         dnf install -y perl-core
@@ -33,7 +33,7 @@ if ! perl -MIPC::Cmd -e 1 >/dev/null 2>&1; then
         apt-get update
         apt-get install -y --no-install-recommends perl
     else
-        echo "OpenSSL source builds require Perl core modules, including IPC::Cmd" >&2
+        echo "OpenSSL source builds require Perl core modules, including IPC::Cmd and Time::Piece" >&2
         exit 1
     fi
 fi
