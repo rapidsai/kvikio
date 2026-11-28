@@ -330,8 +330,9 @@ void MultiPollReactor::admit_from_pool(AdmitPass& pass)
 MultiPollReactor::PassOutcome MultiPollReactor::admit_pending()
 {
   AdmitPass pass;
-  // Retries first. An admitted transfer has moved into `_in_flight`. A refused one stays in place,
-  // holding no slot.
+  // Retries first. An admitted transfer has moved into `_in_flight`. A failed one has already
+  // passed its exception to its read. Both are erased. A refused one stays in place, holding no
+  // slot.
   for (auto it = _pending.begin(); it != _pending.end();) {
     if (try_admit(*it, pass)) {
       it = _pending.erase(it);
