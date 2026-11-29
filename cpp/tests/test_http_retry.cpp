@@ -17,6 +17,7 @@
 
 #include <kvikio/defaults.hpp>
 #include <kvikio/detail/http_retry.hpp>
+#include <kvikio/detail/utils.hpp>
 #include <kvikio/shim/libcurl.hpp>
 
 using kvikio::detail::HttpRetryPolicy;
@@ -202,7 +203,10 @@ TEST(HttpRetryTest, invalid_arguments_are_rejected)
 TEST(HttpRetryTest, header_builder_runs_once_per_attempt)
 {
   auto const original_max_attempts = kvikio::defaults::http_max_attempts();
-  kvikio::defaults::set_http_max_attempts(3);
+  kvikio::detail::ScopeExit restore_max_attempts(
+    [&] { kvikio::defaults::set_http_max_attempts(original_max_attempts); });
+  // Two attempts mean one retry, which waits one backoff of 500 ms.
+  kvikio::defaults::set_http_max_attempts(2);
 
   // Nothing listens on port 1. Each attempt fails with CURLE_COULDNT_CONNECT, which is retryable.
   auto curl = create_curl_handle();
@@ -214,7 +218,5 @@ TEST(HttpRetryTest, header_builder_runs_once_per_attempt)
   });
 
   EXPECT_THROW(curl.perform(), std::runtime_error);
-  EXPECT_EQ(num_calls, 3);
-
-  kvikio::defaults::set_http_max_attempts(original_max_attempts);
+  EXPECT_EQ(num_calls, 2);
 }
