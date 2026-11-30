@@ -15,6 +15,7 @@
 
 #include "utils/env.hpp"
 
+using kvikio::AzureBlobOAuthEndpoint;
 using kvikio::AzureBlobSharedKeyEndpoint;
 using kvikio::RemoteEndpointType;
 using kvikio::RemoteHandle;
@@ -29,6 +30,9 @@ std::string const blob_url{"https://myaccount.blob.core.windows.net/mycontainer/
 
 // A made-up account key. These tests send no request. Therefore any valid base64 text works.
 std::string const account_key{"Zm9v"};
+
+// A made-up access token. These tests send no request. Therefore any non-empty text works.
+std::string const access_token{"made-up-token"};
 
 }  // namespace
 
@@ -103,4 +107,26 @@ TEST(AzureBlobSharedKeyEndpointTest, open_with_azure_type)
   auto const handle =
     RemoteHandle::open(blob_url, RemoteEndpointType::AZURE_BLOB_SHARED_KEY, std::nullopt, 1);
   EXPECT_EQ(handle.remote_endpoint_type(), RemoteEndpointType::AZURE_BLOB_SHARED_KEY);
+}
+
+TEST(AzureBlobOAuthEndpointTest, constructor_rejects_invalid_arguments)
+{
+  // The URL has no blob name.
+  EXPECT_THROW(
+    AzureBlobOAuthEndpoint("https://myaccount.blob.core.windows.net/mycontainer", access_token),
+    std::invalid_argument);
+  // The token is empty.
+  EXPECT_THROW(AzureBlobOAuthEndpoint(blob_url, ""), std::invalid_argument);
+}
+
+TEST(AzureBlobOAuthEndpointTest, open_with_azure_type)
+{
+  // `RemoteHandle::open()` creates the endpoint without a token. Therefore the endpoint reads the
+  // token from the environment.
+  kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_TOKEN", access_token}};
+
+  // The file size, 1, is given. Therefore `RemoteHandle::open()` does not ask the server for it.
+  auto const handle =
+    RemoteHandle::open(blob_url, RemoteEndpointType::AZURE_BLOB_OAUTH, std::nullopt, 1);
+  EXPECT_EQ(handle.remote_endpoint_type(), RemoteEndpointType::AZURE_BLOB_OAUTH);
 }

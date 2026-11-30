@@ -13,9 +13,9 @@ namespace kvikio::detail {
 /**
  * @brief Get the file size from the `Content-Length` header of a `HEAD` request.
  *
- * This function works for an endpoint whose server answers a `HEAD` request with the file size. It
- * does not work for `S3EndpointWithPresignedUrl`, because AWS S3 does not allow a `HEAD` request
- * with a presigned URL.
+ * This function works only if the server returns the file size for a `HEAD` request. It does not
+ * work for `S3EndpointWithPresignedUrl`, because AWS S3 does not allow a `HEAD` request with a
+ * presigned URL.
  *
  * @param endpoint The remote endpoint. Its `setopt()` sets the URL and any headers of the request.
  * @return The file size in bytes.

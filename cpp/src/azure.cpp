@@ -55,9 +55,9 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
     // libcurl cannot parse `url` at all.
     return std::nullopt;
   }
-  // A URL with a query is rejected. `detail::azure_shared_key_headers()` cannot sign a query, and
-  // `AzureBlobOAuthEndpoint` follows the same rule. Therefore a URL that works with one endpoint
-  // also works with the other.
+  // A URL with a query is rejected. `detail::azure_shared_key_headers()` can't sign a query.
+  // `AzureBlobOAuthEndpoint` could send one, but rejects it to keep the URL rules of the two
+  // endpoints identical.
   if (components.scheme != "https" || !components.host.has_value() ||
       !components.path.has_value() || components.query.has_value()) {
     return std::nullopt;
@@ -192,7 +192,9 @@ AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url, std::optional<st
   KVIKIO_EXPECT(
     !access_token->empty(), "Azure Blob OAuth: the token is empty.", std::invalid_argument);
 
-  // Azure rejects a request with a bearer token unless it also has an `x-ms-version` header.
+  // Azure requires an `x-ms-version` header of 2017-11-09 or later on a request with a bearer
+  // token. See
+  // <https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory>.
   _headers = detail::make_curl_header_list(
     {std::format("Authorization: Bearer {}", access_token.value()),
      std::format("x-ms-version: {}", detail::azure_storage_api_version)});
