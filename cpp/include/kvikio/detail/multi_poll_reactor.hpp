@@ -297,10 +297,12 @@ class MultiPollReactor {
   /**
    * @brief Run one transfer through the gates and, if it passes, attach it to the multi handle.
    *
-   * @param transfer The transfer. Moved into `_in_flight` on success, left in place otherwise. A
-   * refused transfer holds no limiter slot afterwards, even if it arrived with one.
+   * @param transfer The transfer. Moved into `_in_flight` when admitted. Left in place when refused
+   * or failed. A refused transfer holds no limiter slot afterwards, even if it arrived with one. A
+   * failed transfer has already passed its exception to its read, and the caller drops it.
    * @param pass The current pass's scratch state. Updated with why the transfer was refused.
-   * @return Whether the transfer is now in flight or has failed.
+   * @return Whether the caller is done with the transfer. This is true when the transfer was
+   * admitted or failed, and false when it was refused.
    * @exception std::runtime_error if `curl_multi_add_handle` fails. The transfer is left in place
    * for `fail_all_pending()` to resolve.
    */

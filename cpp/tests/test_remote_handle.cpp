@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cstddef>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -16,8 +18,10 @@
 #include <gtest/gtest.h>
 #include <kvikio/hdfs.hpp>
 #include <kvikio/remote_handle.hpp>
+#include <kvikio/shim/libcurl.hpp>
 
 #include "utils/env.hpp"
+#include "utils/utils.hpp"
 
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
@@ -40,6 +44,38 @@ class CountingEndpoint : public kvikio::RemoteEndpoint {
   std::size_t file_size{100};
   int setopt_calls{};
   int range_request_calls{};
+};
+
+// libcurl reads a local file URL `file://` with the system call read(), and honors `CURLOPT_RANGE`.
+// This endpoint therefore needs no server.
+class LocalFileEndpoint : public kvikio::RemoteEndpoint {
+ public:
+  LocalFileEndpoint(std::string const& path, std::size_t size)
+    : RemoteEndpoint{kvikio::RemoteEndpointType::HTTP}, url{"file://" + path}, file_size{size}
+  {
+  }
+
+  void setopt(kvikio::CurlHandle& curl) override { curl.setopt(CURLOPT_URL, url.c_str()); }
+
+  std::string str() const override { return url; }
+
+  std::size_t get_file_size() override { return file_size; }
+
+  void setup_range_request(kvikio::CurlHandle& curl,
+                           std::size_t file_offset,
+                           std::size_t size) override
+  {
+    auto const range = std::to_string(file_offset) + "-" + std::to_string(file_offset + size - 1);
+    curl.setopt(CURLOPT_RANGE, range.c_str());
+    curl.set_per_attempt_header_builder([this]() -> std::vector<std::string> {
+      if (header_builder_throws) { throw std::runtime_error("header builder failed"); }
+      return {};
+    });
+  }
+
+  std::string url;
+  std::size_t file_size;
+  bool header_builder_throws{false};
 };
 
 class RemoteHandleTest : public testing::Test {
@@ -351,4 +387,33 @@ TEST_F(RemoteHandleTest, test_infer_remote_endpoint_type)
               ThrowsMessage<std::runtime_error>(HasSubstr("Unsupported endpoint URL")));
   EXPECT_THAT([&] { kvikio::infer_remote_endpoint_type("example.com/path"); },
               ThrowsMessage<std::runtime_error>(HasSubstr("Bad scheme")));
+}
+
+TEST_F(RemoteHandleTest, read_after_header_builder_throws)
+{
+  kvikio::test::TempDir tmp_dir;
+  auto const path             = (tmp_dir.path() / "data.bin").string();
+  std::size_t const num_bytes = 4 * 1024 * 1024;
+  std::vector<std::byte> expected(num_bytes);
+  for (std::size_t i = 0; i < num_bytes; ++i) {
+    expected[i] = static_cast<std::byte>(i % 251);
+  }
+  std::ofstream file(path, std::ios::binary);
+  file.write(reinterpret_cast<char const*>(expected.data()), num_bytes);
+  file.close();
+  ASSERT_TRUE(file.good());
+
+  auto endpoint      = std::make_unique<LocalFileEndpoint>(path, num_bytes);
+  auto* endpoint_ptr = endpoint.get();
+  kvikio::RemoteHandle remote_handle(std::move(endpoint), num_bytes);
+  std::size_t const task_size = 1024 * 1024;
+  std::vector<std::byte> output(num_bytes);
+
+  endpoint_ptr->header_builder_throws = true;
+  EXPECT_THAT([&] { remote_handle.pread(output.data(), num_bytes, 0, task_size).get(); },
+              ThrowsMessage<std::runtime_error>(HasSubstr("header builder failed")));
+
+  endpoint_ptr->header_builder_throws = false;
+  EXPECT_EQ(remote_handle.pread(output.data(), num_bytes, 0, task_size).get(), num_bytes);
+  EXPECT_EQ(output, expected);
 }
