@@ -89,7 +89,7 @@ std::size_t WebHdfsEndpoint::get_file_size()
   if (_username.has_value()) { ss << "user.name=" << _username.value() << "&"; }
   ss << "op=GETFILESTATUS";
 
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   curl.setopt(CURLOPT_URL, ss.str().c_str());
   curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
 

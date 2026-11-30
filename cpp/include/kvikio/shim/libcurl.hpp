@@ -92,12 +92,10 @@ class CurlHandle {
   /**
    * @brief Construct a new curl handle.
    *
-   * Typically, do not call this directly instead use the `create_curl_handle()` macro.
-   *
    * @param handle An unused curl easy handle pointer, which is retained on destruction.
    * @param use_shared_dns_cache Whether to use shared DNS caches provided by the share handles.
    */
-  CurlHandle(LibCurl::UniqueHandlePtr handle, bool use_shared_dns_cache = true);
+  explicit CurlHandle(LibCurl::UniqueHandlePtr handle, bool use_shared_dns_cache = true);
   ~CurlHandle() noexcept;
 
   /**
@@ -239,12 +237,5 @@ namespace detail {
 void count_http_connection_of(CURL* easy) noexcept;
 
 }  // namespace detail
-
-/**
- * @brief Create a new curl handle.
- *
- * @returns A `kvikio::CurlHandle` instance ready to be used.
- */
-#define create_curl_handle() kvikio::CurlHandle(kvikio::LibCurl::instance().get_handle())
 
 }  // namespace kvikio

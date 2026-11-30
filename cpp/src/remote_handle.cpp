@@ -171,7 +171,7 @@ namespace {
  */
 std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint, std::string const& url)
 {
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
 
   endpoint.setopt(curl);
   curl.setopt(CURLOPT_NOBODY, 1L);
@@ -646,7 +646,7 @@ std::size_t S3EndpointWithPresignedUrl::get_file_size()
 
   KVIKIO_NVTX_FUNC_RANGE();
 
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   curl.setopt(CURLOPT_URL, _url.c_str());
 
   // 1-byte range, specified in the format "<start-byte>-<end-byte>""
@@ -853,7 +853,7 @@ std::size_t RemoteHandle::read_impl(void* buf,
   if (size == 0) { return 0; }
 
   expect_read_in_bounds(size, file_offset);
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   _endpoint->setopt(curl);
   _endpoint->setup_range_request(curl, file_offset, size);
 

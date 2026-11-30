@@ -129,7 +129,7 @@ std::string AzureBlobSharedKeyEndpoint::str() const { return _url; }
 std::size_t AzureBlobSharedKeyEndpoint::get_file_size()
 {
   KVIKIO_NVTX_FUNC_RANGE();
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   setopt(curl);
   curl.setopt(CURLOPT_NOBODY, 1L);
   curl.set_per_attempt_header_builder([this] { return request_headers("HEAD", std::nullopt); });
