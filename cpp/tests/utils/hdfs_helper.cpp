@@ -66,7 +66,7 @@ WebHdfsTestHelper::WebHdfsTestHelper(std::string const& host,
 bool WebHdfsTestHelper::can_connect() noexcept
 {
   try {
-    auto curl = create_curl_handle();
+    CurlHandle curl(LibCurl::instance().get_handle());
 
     std::stringstream ss;
     ss << _url_before_path << "/?user.name=" << _username << "&op=GETHOMEDIRECTORY";
@@ -96,7 +96,7 @@ bool WebHdfsTestHelper::upload_data(std::span<std::byte> buffer,
     {
       // Step 1: Submit a HTTP PUT request without automatically following redirects and without
       // sending the file data.
-      auto curl = create_curl_handle();
+      CurlHandle curl(LibCurl::instance().get_handle());
 
       std::stringstream ss;
       ss << _url_before_path << remote_file_path << "?user.name=" << _username << "&op=CREATE";
@@ -128,7 +128,7 @@ bool WebHdfsTestHelper::upload_data(std::span<std::byte> buffer,
     {
       // Step 2: Submit another HTTP PUT request using the URL in the Location header with the file
       // data to be written.
-      auto curl = create_curl_handle();
+      CurlHandle curl(LibCurl::instance().get_handle());
       curl.setopt(CURLOPT_URL, redirect_url.c_str());
       curl.setopt(CURLOPT_UPLOAD, 1L);
 
@@ -156,7 +156,7 @@ bool WebHdfsTestHelper::delete_data(std::string const& remote_file_path) noexcep
   try {
     // Official reference on how to delete a file:
     // https://hadoop.apache.org/docs/current/hadoop-project-dist/hadoop-hdfs/WebHDFS.html#Delete_a_File.2FDirectory
-    auto curl = create_curl_handle();
+    CurlHandle curl(LibCurl::instance().get_handle());
 
     std::stringstream ss;
     ss << _url_before_path << remote_file_path << "?user.name=" << _username << "&op=DELETE";

@@ -171,7 +171,7 @@ namespace {
  */
 std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint, std::string const& url)
 {
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
 
   endpoint.setopt(curl);
   curl.setopt(CURLOPT_NOBODY, 1L);
@@ -646,7 +646,7 @@ std::size_t S3EndpointWithPresignedUrl::get_file_size()
 
   KVIKIO_NVTX_FUNC_RANGE();
 
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   curl.setopt(CURLOPT_URL, _url.c_str());
 
   // 1-byte range, specified in the format "<start-byte>-<end-byte>""
@@ -853,7 +853,7 @@ std::size_t RemoteHandle::read_impl(void* buf,
   if (size == 0) { return 0; }
 
   expect_read_in_bounds(size, file_offset);
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
   _endpoint->setopt(curl);
   _endpoint->setup_range_request(curl, file_offset, size);
 
@@ -1007,8 +1007,6 @@ std::future<std::size_t> RemoteHandle::pread(void* buf,
     auto transfer                   = std::make_unique<detail::RemoteMultiTransfer>();
     // MULTI_POLL uses multi handle's DNS cache sharing, and does not need the share handle.
     transfer->curl = std::make_unique<CurlHandle>(LibCurl::instance().get_handle(),
-                                                  detail::fix_conda_file_path_hack(__FILE__),
-                                                  KVIKIO_STRINGIFY(__LINE__),
                                                   /* use_shared_dns_cache = */ false);
     _endpoint->setopt(*transfer->curl);
     _endpoint->setup_range_request(*transfer->curl, cur_off, subrange_size);
