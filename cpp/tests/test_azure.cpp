@@ -34,7 +34,7 @@ std::string const account_key{"Zm9v"};
 
 TEST(AzureBlobSharedKeyEndpointTest, is_url_valid_accepts_blob_urls)
 {
-  for (std::string const url : {
+  for (std::string const& url : {
          blob_url,
          // A blob name can contain `/`.
          std::string{"https://myaccount.blob.core.windows.net/mycontainer/mydir/myblob"},
