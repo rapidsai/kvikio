@@ -117,6 +117,8 @@ TEST(AzureBlobOAuthEndpointTest, constructor_rejects_invalid_arguments)
     std::invalid_argument);
   // The token is empty.
   EXPECT_THROW(AzureBlobOAuthEndpoint(blob_url, ""), std::invalid_argument);
+  // The token ends with a newline.
+  EXPECT_THROW(AzureBlobOAuthEndpoint(blob_url, access_token + "\n"), std::invalid_argument);
 }
 
 TEST(AzureBlobOAuthEndpointTest, open_with_azure_type)

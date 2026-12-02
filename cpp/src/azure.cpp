@@ -191,6 +191,7 @@ AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url, std::optional<st
     "Azure Blob OAuth: must provide `token` if AZURE_STORAGE_TOKEN isn't set.");
   KVIKIO_EXPECT(
     !access_token->empty(), "Azure Blob OAuth: the token is empty.", std::invalid_argument);
+  detail::expect_no_control_characters(access_token.value(), "Azure Blob OAuth: the token");
 
   // Azure requires an `x-ms-version` header of 2017-11-09 or later on a request with a bearer
   // token. See
