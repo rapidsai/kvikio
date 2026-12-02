@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include <kvikio/detail/curl_header_list.hpp>
 #include <kvikio/remote_handle.hpp>
 
 namespace kvikio {
@@ -114,6 +115,83 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    * - Data Lake URLs, such as `https://<account>.dfs.core.windows.net/...`
    * - The path-style URLs of the Azurite emulator, such as
    *   `http://127.0.0.1:10000/devstoreaccount1/<container>/<blob>`.
+   *
+   * @param url A URL.
+   * @return Boolean answer.
+   */
+  static bool is_url_valid(std::string const& url) noexcept;
+};
+
+/**
+ * @brief A remote endpoint for Azure Blob Storage that sends a Microsoft Entra ID access token with
+ * every request.
+ *
+ * The token is an OAuth 2.0 bearer token. KvikIO sends it as given and never renews it. Therefore
+ * the token must stay valid until the last read through this endpoint ends.
+ */
+class AzureBlobOAuthEndpoint : public RemoteEndpoint {
+ private:
+  // The URL as given by the caller.
+  std::string _url;
+  // The URL that is sent, with special characters in the path encoded.
+  std::string _encoded_url;
+  // The `Authorization` and `x-ms-version` headers, as the list that libcurl takes.
+  detail::CurlHeaderList _headers;
+
+ public:
+  /**
+   * @brief Create an Azure Blob endpoint that sends a Microsoft Entra ID access token with every
+   * request.
+   *
+   * @param url The URL of the blob, `https://<account>.blob.core.windows.net/<container>/<blob>`,
+   * without a query. See `is_url_valid()` for the forms that are not accepted.
+   * @param token The access token, issued for Azure Storage (`https://storage.azure.com/`). If not
+   * given, the value of the `AZURE_STORAGE_TOKEN` environment variable is used. The Rust crate
+   * object_store uses the same name.
+   * @exception std::invalid_argument if `url` is not valid for this endpoint, if no token is given
+   * or set in `AZURE_STORAGE_TOKEN`, or if the token is empty.
+   */
+  explicit AzureBlobOAuthEndpoint(std::string url, std::optional<std::string> token = std::nullopt);
+
+  ~AzureBlobOAuthEndpoint() override = default;
+
+  /**
+   * @brief Set the URL of the blob and the `Authorization` and `x-ms-version` headers on a curl
+   * handle.
+   *
+   * @param curl The curl handle.
+   */
+  void setopt(CurlHandle& curl) override;
+
+  /**
+   * @brief Get the URL of the blob as given to the constructor.
+   *
+   * @return The URL.
+   */
+  std::string str() const override;
+
+  /**
+   * @brief Get the size of the blob from a HEAD request.
+   *
+   * @return The size of the blob in bytes.
+   */
+  std::size_t get_file_size() override;
+
+  /**
+   * @brief Set up a curl handle to read part of the blob, with the range in a `Range` header.
+   *
+   * @param curl The curl handle.
+   * @param file_offset The offset in the blob of the first byte to read.
+   * @param size The number of bytes to read.
+   * @exception std::invalid_argument if `size` is 0.
+   */
+  void setup_range_request(CurlHandle& curl, std::size_t file_offset, std::size_t size) override;
+
+  /**
+   * @brief Whether the given URL is valid for the Azure Blob endpoint with OAuth.
+   *
+   * A valid URL has the form `https://<account>.blob.core.windows.net/<container>/<blob>` and has
+   * no query. The same forms are accepted as by `AzureBlobSharedKeyEndpoint::is_url_valid()`.
    *
    * @param url A URL.
    * @return Boolean answer.

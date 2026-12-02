@@ -18,7 +18,10 @@
 #include <kvikio/defaults.hpp>
 #include <kvikio/detail/azure_shared_key.hpp>
 #include <kvikio/detail/crypto.hpp>
+#include <kvikio/detail/curl_header_list.hpp>
+#include <kvikio/detail/env.hpp>
 #include <kvikio/detail/nvtx.hpp>
+#include <kvikio/detail/remote_handle.hpp>
 #include <kvikio/detail/url.hpp>
 #include <kvikio/error.hpp>
 #include <kvikio/remote_handle.hpp>
@@ -29,7 +32,7 @@ namespace kvikio {
 
 namespace {
 
-/// The parts of an Azure Blob URL that `AzureBlobSharedKeyEndpoint` needs.
+/// The parts of an Azure Blob URL that the Azure Blob endpoints need.
 struct BlobUrl {
   std::string encoded_url;
   std::string account;
@@ -52,8 +55,9 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
     // libcurl cannot parse `url` at all.
     return std::nullopt;
   }
-  // A URL with a query is rejected, because `detail::azure_shared_key_headers()` cannot sign a
-  // query.
+  // A URL with a query is rejected. `detail::azure_shared_key_headers()` can't sign a query.
+  // `AzureBlobOAuthEndpoint` could send one, but rejects it to keep the URL rules of the two
+  // endpoints identical.
   if (components.scheme != "https" || !components.host.has_value() ||
       !components.path.has_value() || components.query.has_value()) {
     return std::nullopt;
@@ -160,6 +164,67 @@ void AzureBlobSharedKeyEndpoint::setup_range_request(CurlHandle& curl,
 }
 
 bool AzureBlobSharedKeyEndpoint::is_url_valid(std::string const& url) noexcept
+{
+  try {
+    return parse_blob_url(url).has_value();
+  } catch (...) {
+    // `parse_blob_url()` returns std::nullopt for a URL that libcurl cannot parse. In theory it may
+    // throw `std::regex_error` or `std::bad_alloc`.
+    return false;
+  }
+}
+
+AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url, std::optional<std::string> token)
+  : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_OAUTH}, _url{std::move(url)}
+{
+  KVIKIO_NVTX_FUNC_RANGE();
+  auto blob_url = parse_blob_url(_url);
+  KVIKIO_EXPECT(blob_url.has_value(),
+                "Invalid Azure Blob URL. It must have the form "
+                "https://<account>.blob.core.windows.net/<container>/<blob>, with no query.",
+                std::invalid_argument);
+  _encoded_url = std::move(blob_url->encoded_url);
+
+  auto const access_token = detail::unwrap_or_env(
+    std::move(token),
+    "AZURE_STORAGE_TOKEN",
+    "Azure Blob OAuth: must provide `token` if AZURE_STORAGE_TOKEN isn't set.");
+  KVIKIO_EXPECT(
+    !access_token->empty(), "Azure Blob OAuth: the token is empty.", std::invalid_argument);
+  detail::expect_no_control_characters(access_token.value(), "Azure Blob OAuth: the token");
+
+  // Azure requires an `x-ms-version` header of 2017-11-09 or later on a request with a bearer
+  // token. See
+  // <https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory>.
+  _headers = detail::make_curl_header_list(
+    {std::format("Authorization: Bearer {}", access_token.value()),
+     std::format("x-ms-version: {}", detail::azure_storage_api_version)});
+}
+
+void AzureBlobOAuthEndpoint::setopt(CurlHandle& curl)
+{
+  KVIKIO_NVTX_FUNC_RANGE();
+  curl.setopt(CURLOPT_URL, _encoded_url.c_str());
+  curl.setopt(CURLOPT_HTTPHEADER, _headers.get());
+}
+
+std::string AzureBlobOAuthEndpoint::str() const { return _url; }
+
+std::size_t AzureBlobOAuthEndpoint::get_file_size()
+{
+  KVIKIO_NVTX_FUNC_RANGE();
+  return detail::get_file_size_using_head_impl(*this);
+}
+
+void AzureBlobOAuthEndpoint::setup_range_request(CurlHandle& curl,
+                                                 std::size_t file_offset,
+                                                 std::size_t size)
+{
+  KVIKIO_NVTX_FUNC_RANGE();
+  detail::setup_range_request_impl(curl, file_offset, size);
+}
+
+bool AzureBlobOAuthEndpoint::is_url_valid(std::string const& url) noexcept
 {
   try {
     return parse_blob_url(url).has_value();
