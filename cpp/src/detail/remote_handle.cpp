@@ -19,7 +19,7 @@ namespace kvikio::detail {
 
 std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint)
 {
-  auto curl = create_curl_handle();
+  CurlHandle curl(LibCurl::instance().get_handle());
 
   endpoint.setopt(curl);
   curl.setopt(CURLOPT_NOBODY, 1L);

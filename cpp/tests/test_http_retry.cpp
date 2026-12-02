@@ -210,7 +210,7 @@ TEST(HttpRetryTest, header_builder_runs_once_per_attempt)
   kvikio::defaults::set_http_max_attempts(2);
 
   // Nothing listens on port 1. Each attempt fails with CURLE_COULDNT_CONNECT, which is retryable.
-  auto curl = create_curl_handle();
+  kvikio::CurlHandle curl(kvikio::LibCurl::instance().get_handle());
   curl.setopt(CURLOPT_URL, "http://127.0.0.1:1/");
   std::size_t num_calls = 0;
   curl.set_per_attempt_header_builder([&num_calls] {
