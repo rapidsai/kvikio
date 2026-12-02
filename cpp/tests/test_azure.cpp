@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -119,6 +120,20 @@ TEST(AzureBlobOAuthEndpointTest, constructor_rejects_invalid_arguments)
   EXPECT_THROW(AzureBlobOAuthEndpoint(blob_url, ""), std::invalid_argument);
   // The token ends with a newline.
   EXPECT_THROW(AzureBlobOAuthEndpoint(blob_url, access_token + "\n"), std::invalid_argument);
+}
+
+TEST(AzureBlobOAuthEndpointTest, token_argument_wins_over_env_var)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_TOKEN", ""}};
+  EXPECT_NO_THROW(AzureBlobOAuthEndpoint(blob_url, access_token));
+}
+
+TEST(AzureBlobOAuthEndpointTest, constructor_rejects_missing_token)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_TOKEN", access_token}};
+  unsetenv("AZURE_STORAGE_TOKEN");
+  EXPECT_THAT([] { AzureBlobOAuthEndpoint{blob_url}; },
+              ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `token`")));
 }
 
 TEST(AzureBlobOAuthEndpointTest, open_with_azure_type)
