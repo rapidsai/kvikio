@@ -205,6 +205,19 @@ TEST_F(RemoteHandleTest, s3_endpoints_accept_s3_and_s3a_urls)
             "https://my-endpoint/bucket-name/object-key-name");
 }
 
+TEST_F(RemoteHandleTest, s3_endpoints_ignore_endpoint_url_for_http_urls)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
+                                          {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
+                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"}};
+  std::string const url{"https://bucket-name.s3.my-region.amazonaws.com/object-key-name"};
+  std::string const endpoint_url{"https://my-endpoint"};
+  kvikio::S3Endpoint const endpoint{
+    url, std::nullopt, std::nullopt, std::nullopt, std::nullopt, endpoint_url};
+  EXPECT_EQ(endpoint.str(), url);
+  EXPECT_EQ(kvikio::S3PublicEndpoint(url, "other-region", endpoint_url).str(), url);
+}
+
 TEST_F(RemoteHandleTest, test_http_url)
 {
   // Invalid URLs
