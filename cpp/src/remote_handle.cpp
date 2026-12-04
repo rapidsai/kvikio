@@ -595,6 +595,19 @@ std::size_t callback_header(char* data, std::size_t size, std::size_t num_bytes,
   }
   return new_data_size;
 }
+
+/**
+ * @brief Callback for the `CURLOPT_WRITEFUNCTION` parameter in libcurl that drops the received
+ * data.
+ *
+ * @param size Curl internal implementation always sets this parameter to 1
+ * @param num_bytes The size of new data received
+ * @return The number of bytes consumed by the callback
+ */
+std::size_t callback_discard(char*, std::size_t size, std::size_t num_bytes, void*)
+{
+  return size * num_bytes;
+}
 }  // namespace
 
 std::size_t S3EndpointWithPresignedUrl::get_file_size()
@@ -614,14 +627,21 @@ std::size_t S3EndpointWithPresignedUrl::get_file_size()
   std::string my_range{"0-0"};
   curl.setopt(CURLOPT_RANGE, my_range.c_str());
 
-  long file_size{};
+  // -1 means that the response has no Content-Range header.
+  long file_size{-1};
   curl.setopt(CURLOPT_HEADERDATA, static_cast<void*>(&file_size));
   curl.setopt(CURLOPT_HEADERFUNCTION, callback_header);
+
+  // Without a write callback, libcurl writes the response body to stdout.
+  curl.setopt(CURLOPT_WRITEFUNCTION, callback_discard);
 
   {
     detail::ScopedTimer const probe{detail::count_remote_size_probe};
     curl.perform();
   }
+  KVIKIO_EXPECT(file_size >= 0,
+                "cannot get the file size, Content-Range not provided by the server",
+                std::runtime_error);
   return file_size;
 }
 
