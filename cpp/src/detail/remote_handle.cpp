@@ -43,6 +43,9 @@ void setup_range_request_impl(CurlHandle& curl, std::size_t file_offset, std::si
   std::string const byte_range =
     std::to_string(file_offset) + "-" + std::to_string(file_offset + size - 1);
   curl.setopt(CURLOPT_RANGE, byte_range.c_str());
+  // Follow redirects like the HEAD request in `get_file_size_using_head_impl()` does. Otherwise,
+  // a 3xx response is a success to libcurl and its body is copied into the destination buffer.
+  curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
 }
 
 }  // namespace kvikio::detail
