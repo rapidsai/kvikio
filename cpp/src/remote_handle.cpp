@@ -352,7 +352,13 @@ bool HttpEndpoint::is_url_valid(std::string const& url) noexcept
   }
 }
 
-void HttpEndpoint::setopt(CurlHandle& curl) { curl.setopt(CURLOPT_URL, _url.c_str()); }
+void HttpEndpoint::setopt(CurlHandle& curl)
+{
+  curl.setopt(CURLOPT_URL, _url.c_str());
+  // Some servers redirect to the host that has the file. For example, Hugging Face redirects to its
+  // CDN.
+  curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
+}
 
 void S3Endpoint::setopt(CurlHandle& curl)
 {
@@ -740,6 +746,7 @@ std::size_t callback_device_memory(char* data, std::size_t size, std::size_t nme
   KVIKIO_NVTX_FUNC_RANGE();
   auto ctx                 = reinterpret_cast<CallbackContext*>(context);
   std::size_t const nbytes = size * nmemb;
+  if (ctx->offset == 0 && !check_http_code(ctx)) { return CURL_WRITEFUNC_ERROR; }
   if (ctx->size < ctx->offset + nbytes) {
     ctx->overflow_error = true;
     return CURL_WRITEFUNC_ERROR;
@@ -824,6 +831,7 @@ std::size_t RemoteHandle::read_impl(void* buf,
     curl.setopt(CURLOPT_WRITEFUNCTION, detail::callback_device_memory);
   }
   detail::CallbackContext ctx{buf, size};
+  ctx.curl = &curl;
   curl.setopt(CURLOPT_WRITEDATA, &ctx);
 
   try {
@@ -841,6 +849,12 @@ std::size_t RemoteHandle::read_impl(void* buf,
       });
     }
   } catch (std::runtime_error const& e) {
+    if (ctx.rejected_http_code != 0) {
+      std::stringstream ss;
+      ss << "the server returned HTTP status " << ctx.rejected_http_code
+         << " instead of the requested bytes";
+      KVIKIO_FAIL(ss.str(), std::runtime_error);
+    }
     if (ctx.overflow_error) {
       std::stringstream ss;
       ss << "maybe the server doesn't support file ranges? [" << e.what() << "]";
@@ -848,6 +862,10 @@ std::size_t RemoteHandle::read_impl(void* buf,
     }
     throw;
   }
+  KVIKIO_EXPECT(static_cast<std::size_t>(ctx.offset) == size,
+                "the server sent " + std::to_string(ctx.offset) + " of the " +
+                  std::to_string(size) + " requested bytes",
+                std::runtime_error);
   return size;
 }
 
@@ -985,6 +1003,7 @@ std::future<std::size_t> RemoteHandle::pread(void* buf,
       transfer->device_dst = cur_buf;
       transfer->curl->setopt(CURLOPT_WRITEFUNCTION, &detail::callback_pinned_buffer);
     }
+    transfer->ctx.curl = transfer->curl.get();
     transfer->curl->setopt(CURLOPT_WRITEDATA, static_cast<void*>(&transfer->ctx));
     transfers.push_back(std::move(transfer));
     cur_buf += subrange_size;

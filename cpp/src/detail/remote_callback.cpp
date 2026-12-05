@@ -20,6 +20,7 @@
 #include <kvikio/detail/nvtx.hpp>
 #include <kvikio/detail/remote_callback.hpp>
 #include <kvikio/error.hpp>
+#include <kvikio/shim/libcurl.hpp>
 
 namespace kvikio::detail {
 
@@ -141,8 +142,19 @@ void copy_received_data(std::byte* dst,
 
 void CallbackContext::reset_for_retry() noexcept
 {
-  offset         = 0;
-  overflow_error = false;
+  offset             = 0;
+  overflow_error     = false;
+  rejected_http_code = 0;
+}
+
+bool check_http_code(CallbackContext* ctx) noexcept
+{
+  long http_code{0};
+  // `CurlHandle::getinfo()` throws on error, and a libcurl callback must not throw.
+  curl_easy_getinfo(ctx->curl->handle(), CURLINFO_RESPONSE_CODE, &http_code);
+  if (http_code == 0 || (http_code >= 200 && http_code < 300)) { return true; }
+  ctx->rejected_http_code = http_code;
+  return false;
 }
 
 std::size_t callback_host_memory(char* data, std::size_t size, std::size_t nmemb, void* context)
@@ -150,6 +162,7 @@ std::size_t callback_host_memory(char* data, std::size_t size, std::size_t nmemb
   KVIKIO_NVTX_FUNC_RANGE();
   auto ctx                 = reinterpret_cast<CallbackContext*>(context);
   std::size_t const nbytes = size * nmemb;
+  if (ctx->offset == 0 && !check_http_code(ctx)) { return CURL_WRITEFUNC_ERROR; }
   if (ctx->size < ctx->offset + nbytes) {
     ctx->overflow_error = true;
     return CURL_WRITEFUNC_ERROR;
@@ -170,6 +183,7 @@ std::size_t callback_pinned_buffer(char* data, std::size_t size, std::size_t nme
   KVIKIO_NVTX_FUNC_RANGE();
   auto ctx                 = reinterpret_cast<CallbackContext*>(context);
   std::size_t const nbytes = size * nmemb;
+  if (ctx->offset == 0 && !check_http_code(ctx)) { return CURL_WRITEFUNC_ERROR; }
   if (ctx->size < ctx->offset + nbytes) {
     ctx->overflow_error = true;
     return CURL_WRITEFUNC_ERROR;

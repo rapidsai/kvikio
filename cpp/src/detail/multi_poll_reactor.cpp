@@ -379,6 +379,10 @@ void MultiPollReactor::settle_transfer(std::unique_ptr<RemoteMultiTransfer> tran
   std::exception_ptr error;
   try {
     if (result == CURLE_OK && !transfer->ctx.overflow_error) {
+      KVIKIO_EXPECT(static_cast<std::size_t>(transfer->ctx.offset) == transfer->ctx.size,
+                    "the server sent " + std::to_string(transfer->ctx.offset) + " of the " +
+                      std::to_string(transfer->ctx.size) + " requested bytes",
+                    std::runtime_error);
       if (transfer->is_device) { stage_device_copy(*transfer); }
       // Before the aggregate, which may make the caller's future ready.
       transfer->physical_recorder->finish(transfer->ctx.size);
@@ -386,7 +390,11 @@ void MultiPollReactor::settle_transfer(std::unique_ptr<RemoteMultiTransfer> tran
       return;
     }
 
-    if (transfer->ctx.overflow_error) {
+    if (transfer->ctx.rejected_http_code != 0) {
+      error = std::make_exception_ptr(std::runtime_error(
+        "the server returned HTTP status " + std::to_string(transfer->ctx.rejected_http_code) +
+        " instead of the requested bytes"));
+    } else if (transfer->ctx.overflow_error) {
       // Prefer the handle's recorded error buffer. Fall back to the generic strerror text when
       // libcurl recorded no message.
       auto const errmsg = transfer->curl->error_message();
