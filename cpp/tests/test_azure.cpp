@@ -147,3 +147,65 @@ TEST(AzureBlobOAuthEndpointTest, open_with_azure_type)
     RemoteHandle::open(blob_url, RemoteEndpointType::AZURE_BLOB_OAUTH, std::nullopt, 1);
   EXPECT_EQ(handle.remote_endpoint_type(), RemoteEndpointType::AZURE_BLOB_OAUTH);
 }
+
+TEST(AzureBlobEndpointsTest, short_urls_become_https_urls)
+{
+  std::string const account_name{"myaccount"};
+  for (std::string const url : {"az://mycontainer/myblob",
+                                "adl://mycontainer/myblob",
+                                "azure://mycontainer/myblob",
+                                "abfs://mycontainer/myblob",
+                                "abfss://mycontainer/myblob"}) {
+    EXPECT_TRUE(AzureBlobSharedKeyEndpoint::is_url_valid(url)) << url;
+    EXPECT_TRUE(AzureBlobOAuthEndpoint::is_url_valid(url)) << url;
+    EXPECT_EQ(AzureBlobSharedKeyEndpoint(url, account_key, account_name).str(), blob_url) << url;
+    EXPECT_EQ(AzureBlobOAuthEndpoint(url, access_token, account_name).str(), blob_url) << url;
+  }
+
+  // These URLs have an account. Therefore the account name "otheraccount" is ignored.
+  for (std::string const url : {
+         blob_url,
+         std::string{"https://myaccount.dfs.core.windows.net/mycontainer/myblob"},
+         std::string{"abfss://mycontainer@myaccount.dfs.core.windows.net/myblob"},
+         std::string{"abfs://mycontainer@myaccount.blob.core.windows.net/myblob"},
+       }) {
+    EXPECT_TRUE(AzureBlobSharedKeyEndpoint::is_url_valid(url)) << url;
+    EXPECT_TRUE(AzureBlobOAuthEndpoint::is_url_valid(url)) << url;
+    EXPECT_EQ(AzureBlobSharedKeyEndpoint(url, account_key, "otheraccount").str(), blob_url) << url;
+    EXPECT_EQ(AzureBlobOAuthEndpoint(url, access_token, "otheraccount").str(), blob_url) << url;
+  }
+
+  for (std::string const url : {
+         // The path has no blob name.
+         "az://mycontainer",
+         "az://mycontainer/",
+         // The URL has a query.
+         "az://mycontainer/myblob?comp=list",
+         // The account name has a character other than a lowercase letter or a digit.
+         "abfss://mycontainer@my-account.dfs.core.windows.net/myblob",
+       }) {
+    EXPECT_FALSE(AzureBlobSharedKeyEndpoint::is_url_valid(url)) << url;
+    EXPECT_FALSE(AzureBlobOAuthEndpoint::is_url_valid(url)) << url;
+  }
+}
+
+TEST(AzureBlobEndpointsTest, account_name_comes_from_argument_then_env_vars)
+{
+  std::string const short_url{"az://mycontainer/myblob"};
+  kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_ACCOUNT_NAME", "envaccount"},
+                                          {"AZURE_STORAGE_ACCOUNT", "envaccount"}};
+  std::string const env_blob_url{"https://envaccount.blob.core.windows.net/mycontainer/myblob"};
+
+  // The argument wins over the environment variables.
+  EXPECT_EQ(AzureBlobOAuthEndpoint(short_url, access_token, "myaccount").str(), blob_url);
+
+  // Without the argument, either environment variable gives the account.
+  EXPECT_EQ(AzureBlobOAuthEndpoint(short_url, access_token).str(), env_blob_url);
+  unsetenv("AZURE_STORAGE_ACCOUNT_NAME");
+  EXPECT_EQ(AzureBlobOAuthEndpoint(short_url, access_token).str(), env_blob_url);
+
+  // Without the argument and both environment variables, the constructor throws.
+  unsetenv("AZURE_STORAGE_ACCOUNT");
+  EXPECT_THAT([&] { AzureBlobOAuthEndpoint(short_url, access_token); },
+              ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `account_name`")));
+}

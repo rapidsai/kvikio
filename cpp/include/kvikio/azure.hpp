@@ -21,7 +21,8 @@ namespace kvikio {
  */
 class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
  private:
-  // The URL as given by the caller.
+  // The URL in the form `https://<account>.blob.core.windows.net/<container>/<blob>`. The
+  // constructor turns a short form into this form.
   std::string _url;
   // The URL that is sent, with special characters in the path encoded.
   std::string _encoded_url;
@@ -58,16 +59,21 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    *
    * If more than one of these variables is set, all must have the same value.
    *
-   * @param url The URL of the blob, `https://<account>.blob.core.windows.net/<container>/<blob>`,
-   * without a query. See `is_url_valid()` for the forms that are not accepted.
+   * @param url The URL of the blob, in one of the forms listed in `is_url_valid()`.
    * @param account_key The storage account key, in base64 as Azure shows it. If not given, the key
    * comes from one of the environment variables listed above.
-   * @exception std::invalid_argument if `url` is not valid for this endpoint, if no account key is
-   * given or set in these environment variables, if these environment variables have different
-   * values, or if the account key is empty or not valid base64.
+   * @param account_name The storage account name. Used only for a short form of `url` that has no
+   * account, such as `az://<container>/<blob>`. If `url` has an account, this parameter is ignored
+   * and no error is raised. If not given, the value of the `AZURE_STORAGE_ACCOUNT_NAME` (Rust crate
+   * object_store) or `AZURE_STORAGE_ACCOUNT` (Azure CLI) environment variable is used.
+   * @exception std::invalid_argument if `url` is not valid for this endpoint, if `url` has no
+   * account and no account name is given or set, if no account key is given or set, if two
+   * environment variables for the same value have different values, or if the account key is
+   * empty or not valid base64.
    */
   explicit AzureBlobSharedKeyEndpoint(std::string url,
-                                      std::optional<std::string> account_key = std::nullopt);
+                                      std::optional<std::string> account_key  = std::nullopt,
+                                      std::optional<std::string> account_name = std::nullopt);
 
   ~AzureBlobSharedKeyEndpoint() override = default;
 
@@ -81,7 +87,8 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
   void setopt(CurlHandle& curl) override;
 
   /**
-   * @brief Get the URL of the blob as given to the constructor.
+   * @brief Get the URL of the blob, in the form
+   * `https://<account>.blob.core.windows.net/<container>/<blob>`.
    *
    * @return The URL.
    */
@@ -108,11 +115,18 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
   /**
    * @brief Whether the given URL is valid for the Azure Blob endpoint with Shared Key.
    *
-   * A valid URL has the form `https://<account>.blob.core.windows.net/<container>/<blob>` and has
-   * no query. These forms are currently not accepted:
+   * A valid URL has no query and has one of these forms:
+   * - `https://<account>.blob.core.windows.net/<container>/<blob>`
+   * - `https://<account>.dfs.core.windows.net/<container>/<blob>`, the Data Lake Storage URL. The
+   *   endpoint reads it through the `blob` host.
+   * - `az://<container>/<blob>`, also with the scheme `adl`, `azure`, `abfs` or `abfss`. The
+   *   account comes from outside the URL. See the constructor.
+   * - `abfss://<container>@<account>.dfs.core.windows.net/<blob>`, also with the scheme `abfs` or
+   *   with `blob` in place of `dfs`
+   *
+   * Both `abfs` and `abfss` mean HTTPS. These forms are currently not accepted:
    * - Other Azure clouds, such as `https://<account>.blob.core.chinacloudapi.cn/...`
    * - Custom domains
-   * - Data Lake URLs, such as `https://<account>.dfs.core.windows.net/...`
    * - The path-style URLs of the Azurite emulator, such as
    *   `http://127.0.0.1:10000/devstoreaccount1/<container>/<blob>`.
    *
@@ -131,7 +145,8 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
  */
 class AzureBlobOAuthEndpoint : public RemoteEndpoint {
  private:
-  // The URL as given by the caller.
+  // The URL in the form `https://<account>.blob.core.windows.net/<container>/<blob>`. The
+  // constructor turns a short form into this form.
   std::string _url;
   // The URL that is sent, with special characters in the path encoded.
   std::string _encoded_url;
@@ -143,15 +158,21 @@ class AzureBlobOAuthEndpoint : public RemoteEndpoint {
    * @brief Create an Azure Blob endpoint that sends a Microsoft Entra ID access token with every
    * request.
    *
-   * @param url The URL of the blob, `https://<account>.blob.core.windows.net/<container>/<blob>`,
-   * without a query. See `is_url_valid()` for the forms that are not accepted.
+   * @param url The URL of the blob, in one of the forms listed in
+   * `AzureBlobSharedKeyEndpoint::is_url_valid()`.
    * @param token The access token, issued for Azure Storage (`https://storage.azure.com/`). If not
    * given, the value of the `AZURE_STORAGE_TOKEN` environment variable is used. The Rust crate
    * object_store uses the same name.
-   * @exception std::invalid_argument if `url` is not valid for this endpoint, if no token is given
-   * or set in `AZURE_STORAGE_TOKEN`, or if the token is empty.
+   * @param account_name The storage account name. Used only for a short form of `url` that has no
+   * account, as in `AzureBlobSharedKeyEndpoint`. If `url` has an account, this parameter is
+   * ignored and no error is raised.
+   * @exception std::invalid_argument if `url` is not valid for this endpoint, if `url` has no
+   * account and no account name is given or set, if no token is given or set in
+   * `AZURE_STORAGE_TOKEN`, or if the token is empty.
    */
-  explicit AzureBlobOAuthEndpoint(std::string url, std::optional<std::string> token = std::nullopt);
+  explicit AzureBlobOAuthEndpoint(std::string url,
+                                  std::optional<std::string> token        = std::nullopt,
+                                  std::optional<std::string> account_name = std::nullopt);
 
   ~AzureBlobOAuthEndpoint() override = default;
 
@@ -164,7 +185,8 @@ class AzureBlobOAuthEndpoint : public RemoteEndpoint {
   void setopt(CurlHandle& curl) override;
 
   /**
-   * @brief Get the URL of the blob as given to the constructor.
+   * @brief Get the URL of the blob, in the form
+   * `https://<account>.blob.core.windows.net/<container>/<blob>`.
    *
    * @return The URL.
    */
@@ -190,8 +212,7 @@ class AzureBlobOAuthEndpoint : public RemoteEndpoint {
   /**
    * @brief Whether the given URL is valid for the Azure Blob endpoint with OAuth.
    *
-   * A valid URL has the form `https://<account>.blob.core.windows.net/<container>/<blob>` and has
-   * no query. The same forms are accepted as by `AzureBlobSharedKeyEndpoint::is_url_valid()`.
+   * The same forms are accepted as by `AzureBlobSharedKeyEndpoint::is_url_valid()`.
    *
    * @param url A URL.
    * @return Boolean answer.
