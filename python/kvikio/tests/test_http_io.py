@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 import pytest
 import utils
+from RangeHTTPServer import RangeRequestHandler
 
 import kvikio
 import kvikio.defaults
@@ -97,6 +98,33 @@ class HTTP503Handler(SimpleHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         return self._do_with_error_count("HEAD")
+
+
+class RedirectHandler(RangeRequestHandler):
+    """
+    An HTTP handler that answers every request under ``/redirect/`` with a 302 to the
+    same path without the prefix, like a CDN-backed URL (e.g. Hugging Face ``resolve``
+    URLs). The redirect target supports ranges.
+    """
+
+    def _redirect(self, method: Literal["GET", "HEAD"]) -> None:
+        body = b"Found. Redirecting"
+        self.send_response(http.HTTPStatus.FOUND)
+        self.send_header("Location", self.path.removeprefix("/redirect"))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if method == "GET":
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path.startswith("/redirect/"):
+            return self._redirect("GET")
+        return super().do_GET()
+
+    def do_HEAD(self) -> None:
+        if self.path.startswith("/redirect/"):
+            return self._redirect("HEAD")
+        return super().do_HEAD()
 
 
 class PartialBodyHandler(SimpleHTTPRequestHandler):
@@ -305,6 +333,27 @@ def test_no_range_support(http_server, tmpdir, xp):
             OverflowError, match="maybe the server doesn't support file ranges?"
         ):
             f.read(b, size=10, file_offset=10)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
+)
+def test_read_follows_redirect(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
+    a.tofile(tmpdir / "a")
+
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        with kvikio.defaults.set({"remote_io_backend": backend}):
+            with kvikio.RemoteFile.open_http(f"{server.url}/redirect/a") as f:
+                assert f.nbytes() == a.nbytes
+                b = xp.zeros_like(a)
+                assert f.read(b) == a.nbytes
+                xp.testing.assert_array_equal(a, b)
+                # A ranged read that does not start at the beginning of the file.
+                c = xp.zeros(10, dtype="uint8")
+                assert f.read(c, size=10, file_offset=90) == 10
+                xp.testing.assert_array_equal(a[90:], c)
 
 
 def test_retry_http_503_ok(tmpdir, xp):
