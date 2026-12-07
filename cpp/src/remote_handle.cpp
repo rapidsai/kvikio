@@ -600,11 +600,16 @@ std::size_t callback_header(char* data, std::size_t size, std::size_t num_bytes,
  * @brief Callback for the `CURLOPT_WRITEFUNCTION` parameter in libcurl that drops the received
  * data.
  *
+ * @param data Transfer buffer where new data is received. Unused.
  * @param size Curl internal implementation always sets this parameter to 1
  * @param num_bytes The size of new data received
+ * @param userdata The pointer set by `CURLOPT_WRITEDATA`. Unused.
  * @return The number of bytes consumed by the callback
  */
-std::size_t callback_discard(char*, std::size_t size, std::size_t num_bytes, void*)
+std::size_t callback_discard(char* /*data*/,
+                             std::size_t size,
+                             std::size_t num_bytes,
+                             void* /*userdata*/)
 {
   return size * num_bytes;
 }
