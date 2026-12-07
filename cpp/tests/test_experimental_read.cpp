@@ -100,5 +100,8 @@ TEST_F(ExperimentalRead, PurgedPreadBecomesBrokenPromise)
   } catch (std::future_error const& error) {
     EXPECT_EQ(error.code(), std::make_error_code(std::future_errc::broken_promise));
   }
+  EXPECT_EQ(a, buffer{});
+  EXPECT_EQ(file.pread(a.data(), a.size(), 0, a.size(), 0, false, &pool).get(), a.size());
+  EXPECT_EQ(a, expected);
 }
 }  // namespace

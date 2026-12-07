@@ -41,8 +41,8 @@ inline std::size_t read_host(
     fd, buffer, size, offset, direct_fd);
 }
 
-// A queued task retains the right to complete the operation. If it is discarded,
-// report stopped so the legacy future gets the same broken-promise error as submit_task.
+// The context sender borrows an operation state owned by the async scope.
+// A queued task reports stopped if the pool discards it before it can run.
 template <class Receiver>
 struct pool_operation {
   using operation_state_concept = stdexec::operation_state_tag;
@@ -99,54 +99,38 @@ struct pool_sender {
 };
 
 template <class Read>
-auto prepare_read(ThreadPool& pool, Read read)
+auto prepare_read(stdexec::sender auto trigger, Read read)
 {
-  return pool_sender{&pool} | stdexec::then(std::move(read));
+  return std::move(trigger) | stdexec::then(std::move(read));
 }
 
 template <class Sender>
 class future_operation {
   struct receiver {
     using receiver_concept = stdexec::receiver_tag;
-    future_operation* owner;
+    std::promise<std::size_t>* promise;
 
     stdexec::env<> get_env() const noexcept { return {}; }
-
-    void set_value(std::size_t value) noexcept
-    {
-      std::unique_ptr<future_operation> state{owner};
-      state->promise_.set_value(value);
-    }
-
-    void set_error(std::exception_ptr error) noexcept
-    {
-      std::unique_ptr<future_operation> state{owner};
-      state->promise_.set_exception(std::move(error));
-    }
-
-    void set_stopped() noexcept
-    {
-      // Destroy the unsatisfied promise. A caller whose pool purges the task
-      // observes future_errc::broken_promise, as with ThreadPool::submit_task().
-      std::unique_ptr<future_operation> state{owner};
-    }
+    void set_value(std::size_t value) noexcept { promise->set_value(value); }
+    void set_error(std::exception_ptr error) noexcept { promise->set_exception(std::move(error)); }
+    void set_stopped() noexcept {}
   };
 
  public:
   explicit future_operation(Sender sender)
-    : operation_{stdexec::connect(std::move(sender), receiver{this})}
+    : operation_{stdexec::connect(std::move(sender), receiver{&promise_})}
   {
   }
 
-  static std::future<std::size_t> start(Sender sender)
+  static std::future<std::size_t> enqueue(ThreadPool& pool, Sender sender)
   {
-    auto state  = std::make_unique<future_operation>(std::move(sender));
-    auto future = state->promise_.get_future();
-    // Start queues the read before returning. Terminal completion owns the
-    // operation state from here on, including when completion is synchronous.
-    auto* operation = &state.release()->operation_;
-    stdexec::start(*operation);
-    return future;
+    auto state  = std::make_shared<future_operation>(std::move(sender));
+    auto result = state->promise_.get_future();
+    // The queue owns the promise and the connected operation together. Starting
+    // the inline trigger runs the blocking read on this worker and completes
+    // before returning. Purging a queued read destroys its unsatisfied promise.
+    pool.detach_task([state = std::move(state)]() noexcept { stdexec::start(state->operation_); });
+    return result;
   }
 
  private:
@@ -154,10 +138,11 @@ class future_operation {
   stdexec::connect_result_t<Sender, receiver> operation_;
 };
 
-template <class Sender>
-std::future<std::size_t> to_future(Sender sender)
+template <class Read>
+std::future<std::size_t> submit_read(ThreadPool& pool, Read read)
 {
-  return future_operation<Sender>::start(std::move(sender));
+  auto sender = prepare_read(stdexec::just(), std::move(read));
+  return future_operation<decltype(sender)>::enqueue(pool, std::move(sender));
 }
 
 }  // namespace detail
@@ -187,7 +172,7 @@ class io_context {
   [[nodiscard]] stdexec::sender auto read(read_request request, read_options options = {})
   {
     auto& pool = options.pool == nullptr ? pool_ : *options.pool;
-    return scope_.spawn_future(detail::prepare_read(pool, [request] {
+    return scope_.spawn_future(detail::prepare_read(detail::pool_sender{&pool}, [request] {
       return detail::read_host(request.fd,
                                request.destination.data(),
                                request.destination.size(),

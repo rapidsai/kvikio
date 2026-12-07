@@ -390,8 +390,7 @@ std::future<std::size_t> FileHandle::pread(void* buf,
           throw;
         }
       };
-      return experimental::detail::to_future(
-        experimental::detail::prepare_read(*actual_thread_pool, std::move(read)));
+      return experimental::detail::submit_read(*actual_thread_pool, std::move(read));
     }
 #endif
 
