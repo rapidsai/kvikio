@@ -58,6 +58,7 @@ rapids_cmake_build_type(Release)
 
 option(BUILD_SHARED_LIBS "Build KvikIO shared library" ON)
 option(KvikIO_BUILD_BENCHMARKS "Configure CMake to build benchmarks" OFF)
+option(KvikIO_EXPERIMENTAL_STD_EXEC "Try the stdexec read path for single-task host pread" OFF)
 option(KvikIO_BUILD_EXAMPLES "Configure CMake to build examples" ON)
 option(KvikIO_BUILD_TESTS "Configure CMake to build tests" ON)
 option(KvikIO_USE_STATIC_OPENSSL "Bundle pinned OpenSSL static libraries for wheels" OFF)
@@ -265,6 +266,21 @@ target_compile_definitions(
 )
 
 target_compile_options(kvikio PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
+
+if(KvikIO_EXPERIMENTAL_STD_EXEC)
+  include(FetchContent)
+  FetchContent_Declare(
+    kvikio_stdexec
+    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
+    GIT_TAG 50d01c16cd0166ff9ce2f58c7fd207680fa687e9
+    SOURCE_SUBDIR kvikio-headers-only
+  )
+  FetchContent_MakeAvailable(kvikio_stdexec)
+  target_include_directories(
+    kvikio SYSTEM PUBLIC "$<BUILD_INTERFACE:${kvikio_stdexec_SOURCE_DIR}/include>"
+  )
+  target_compile_definitions(kvikio PRIVATE KVIKIO_EXPERIMENTAL_STD_EXEC)
+endif()
 
 # Notice, we do not link to cuda or cufile since KvikIO opens them manually using `dlopen()`.
 target_link_libraries(

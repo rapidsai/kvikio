@@ -196,3 +196,7 @@ if(KvikIO_REMOTE_SUPPORT)
 endif()
 
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/tests/libkvikio)
+
+if(KvikIO_EXPERIMENTAL_STD_EXEC)
+  kvikio_add_test(NAME EXPERIMENTAL_READ_TEST SOURCES test_experimental_read.cpp)
+endif()

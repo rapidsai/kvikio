@@ -30,6 +30,10 @@
 #include <kvikio/threadpool_wrapper.hpp>
 #include <kvikio/utils.hpp>
 
+#ifdef KVIKIO_EXPERIMENTAL_STD_EXEC
+#include <kvikio/experimental/io_context.hpp>
+#endif
+
 namespace kvikio {
 
 namespace {
@@ -361,12 +365,35 @@ std::future<std::size_t> FileHandle::pread(void* buf,
                                std::size_t file_offset,
                                std::size_t hostPtr_offset) -> std::size_t {
       detail::PhysicalObservationRecorder physical_recorder{physical, file_offset, size};
-      char* buf             = static_cast<char*>(hostPtr_base) + hostPtr_offset;
+      char* buf = static_cast<char*>(hostPtr_base) + hostPtr_offset;
+#ifdef KVIKIO_EXPERIMENTAL_STD_EXEC
+      auto const bytes_read = experimental::detail::read_host(
+        _file_direct_off.fd(), buf, size, file_offset, _file_direct_on.fd());
+#else
       auto const bytes_read = detail::posix_host_read<detail::PartialIO::NO>(
         _file_direct_off.fd(), buf, size, file_offset, _file_direct_on.fd());
+#endif
       physical_recorder.finish(bytes_read);
       return bytes_read;
     };
+
+#ifdef KVIKIO_EXPERIMENTAL_STD_EXEC
+    if (task_size >= size || get_page_size() >= size) {
+      auto read = [=] {
+        KVIKIO_NVTX_SCOPED_RANGE("task", call_idx, nvtx_color);
+        try {
+          auto const bytes_read = op(buf, size, file_offset, 0);
+          if (recorder) { recorder->finish(bytes_read); }
+          return bytes_read;
+        } catch (...) {
+          if (recorder) { recorder->finish_with_failure(); }
+          throw;
+        }
+      };
+      return experimental::detail::to_future(
+        experimental::detail::prepare_read(*actual_thread_pool, std::move(read)));
+    }
+#endif
 
     return detail::parallel_io(op,
                                buf,
