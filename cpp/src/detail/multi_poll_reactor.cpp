@@ -260,6 +260,14 @@ bool MultiPollReactor::try_admit(std::unique_ptr<RemoteMultiTransfer>& transfer,
     transfer->ctx.pinned_buffer = transfer->buffer.get();
   }
 
+  // Building the headers can throw, in which case the exception fails only this transfer.
+  try {
+    transfer->curl->refresh_per_attempt_headers();
+  } catch (...) {
+    transfer->aggregate->on_subrange_failed(std::current_exception());
+    return true;
+  }
+
   // Hand the easy handle to libcurl. A failure here is fatal for the pool. The transfer stays where
   // it is. `fail_all_pending()` then resolves it, along with everything else, with this exception.
   auto* easy    = transfer->curl->handle();
@@ -322,8 +330,9 @@ void MultiPollReactor::admit_from_pool(AdmitPass& pass)
 MultiPollReactor::PassOutcome MultiPollReactor::admit_pending()
 {
   AdmitPass pass;
-  // Retries first. An admitted transfer has moved into `_in_flight`. A refused one stays in place,
-  // holding no slot.
+  // Retries first. An admitted transfer has moved into `_in_flight`. A failed one has already
+  // passed its exception to its read. Both are erased. A refused one stays in place, holding no
+  // slot.
   for (auto it = _pending.begin(); it != _pending.end();) {
     if (try_admit(*it, pass)) {
       it = _pending.erase(it);

@@ -5,7 +5,7 @@
 # cmake-format: on
 # =============================================================================
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 include(../../cmake/rapids_config.cmake)
 include(rapids-cpm)
@@ -18,6 +18,9 @@ project(
   VERSION "${RAPIDS_VERSION}"
   LANGUAGES CXX
 )
+
+# Find C++ libraries from RAPIDS wheels in site-packages.
+set_property(GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS TRUE)
 
 # Check if kvikio is already available. If so, it's the user's responsibility to ensure that the
 # CMake package is also available at build time of the Python kvikio package.
@@ -33,6 +36,8 @@ set(KvikIO_BUILD_BENCHMARKS OFF)
 set(KvikIO_BUILD_EXAMPLES OFF)
 set(KvikIO_BUILD_TESTS OFF)
 set(KvikIO_BUILD_NSYS_PLUGIN ON)
+# Treat warnings as errors in wheel builds.
+set(KvikIO_WARNINGS_AS_ERRORS ON)
 
 # Wheels bundle curl and need its security fixes plus a recent OpenSSL on the manylinux image.
 set(KvikIO_CURL_VERSION

@@ -48,6 +48,7 @@ function(kvikio_add_test)
                CUDA_STANDARD 20
                CUDA_STANDARD_REQUIRED ON
   )
+  target_compile_options(${_KVIKIO_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
   target_link_libraries(
     ${_KVIKIO_NAME}
     PRIVATE kvikio::kvikio GTest::gmock GTest::gmock_main GTest::gtest GTest::gtest_main
@@ -118,6 +119,7 @@ function(kvikio_add_nsys_plugin_test)
                CXX_STANDARD_REQUIRED ON
   )
   target_include_directories(${_KVIKIO_NAME} PRIVATE ${_plugin_include_dirs})
+  target_compile_options(${_KVIKIO_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
   target_link_libraries(
     ${_KVIKIO_NAME} PRIVATE GTest::gmock GTest::gmock_main GTest::gtest GTest::gtest_main
   )
@@ -175,6 +177,9 @@ if(KvikIO_REMOTE_SUPPORT)
   kvikio_add_test(NAME CURL_SHARE_TEST SOURCES test_curl_share.cpp)
   kvikio_add_test(NAME MULTI_POLL_REACTOR_TEST SOURCES test_multi_poll_reactor.cpp utils/env.cpp)
   kvikio_add_test(NAME TRANSFER_PLAN_TEST SOURCES test_transfer_plan.cpp)
+  kvikio_add_test(NAME AZURE_SHARED_KEY_TEST SOURCES test_azure_shared_key.cpp)
+  kvikio_add_test(NAME AZURE_TEST SOURCES test_azure.cpp utils/env.cpp)
+  kvikio_add_test(NAME CRYPTO_TEST SOURCES test_crypto.cpp)
 
   # Rerun the tests that read remote files under the non-default backend.
   foreach(_test IN ITEMS REMOTE_HANDLE_TEST HDFS_TEST)

@@ -17,6 +17,8 @@
 
 #include <kvikio/defaults.hpp>
 #include <kvikio/detail/http_retry.hpp>
+#include <kvikio/detail/utils.hpp>
+#include <kvikio/shim/libcurl.hpp>
 
 using kvikio::detail::HttpRetryPolicy;
 using kvikio::detail::RetryDecision;
@@ -76,6 +78,7 @@ TEST(HttpRetryTest, retryable_transport_failures)
                                CURLE_COULDNT_CONNECT,
                                CURLE_RECV_ERROR,
                                CURLE_SEND_ERROR,
+                               CURLE_SSL_CONNECT_ERROR,
                                CURLE_PARTIAL_FILE,
                                CURLE_GOT_NOTHING}) {
     auto const outcome = policy.evaluate(curl_code, 0, 1, "", error_prefix);
@@ -196,4 +199,25 @@ TEST(HttpRetryTest, invalid_arguments_are_rejected)
   auto const policy = unlimited_policy();
   EXPECT_THROW(std::ignore = policy.evaluate(CURLE_OPERATION_TIMEDOUT, 0, 0, "", error_prefix),
                std::invalid_argument);
+}
+
+TEST(HttpRetryTest, header_builder_runs_once_per_attempt)
+{
+  auto const original_max_attempts = kvikio::defaults::http_max_attempts();
+  kvikio::detail::ScopeExit restore_max_attempts(
+    [&] { kvikio::defaults::set_http_max_attempts(original_max_attempts); });
+  // Two attempts mean one retry, which waits one backoff of 500 ms.
+  kvikio::defaults::set_http_max_attempts(2);
+
+  // Nothing listens on port 1. Each attempt fails with CURLE_COULDNT_CONNECT, which is retryable.
+  kvikio::CurlHandle curl(kvikio::LibCurl::instance().get_handle());
+  curl.setopt(CURLOPT_URL, "http://127.0.0.1:1/");
+  std::size_t num_calls = 0;
+  curl.set_per_attempt_header_builder([&num_calls] {
+    ++num_calls;
+    return std::vector<std::string>{};
+  });
+
+  EXPECT_THROW(curl.perform(), std::runtime_error);
+  EXPECT_EQ(num_calls, 2);
 }

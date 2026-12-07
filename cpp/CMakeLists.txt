@@ -5,7 +5,7 @@
 # cmake-format: on
 # =============================================================================
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 include(../cmake/rapids_config.cmake)
 include(rapids-cmake)
@@ -18,6 +18,15 @@ project(
   VERSION "${RAPIDS_VERSION}"
   LANGUAGES C CXX
 )
+
+# Find CMake packages provided by installed wheels.
+find_package(Python COMPONENTS Interpreter)
+if(Python_FOUND)
+  include(${rapids-cmake-dir}/cython-core/find_prefix_paths.cmake)
+  rapids_cython_find_prefix_paths("${Python_EXECUTABLE}" wheel_prefix_paths)
+  set_property(GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS TRUE)
+  list(PREPEND CMAKE_PREFIX_PATH ${wheel_prefix_paths})
+endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Modules/")
@@ -54,6 +63,20 @@ option(KvikIO_BUILD_TESTS "Configure CMake to build tests" ON)
 option(KvikIO_USE_STATIC_OPENSSL "Bundle pinned OpenSSL static libraries for wheels" OFF)
 option(KvikIO_REMOTE_SUPPORT "Configure CMake to build with remote IO support" ON)
 option(KvikIO_BUILD_NSYS_PLUGIN "Configure CMake to build the Nsight Systems NIC plugin" ON)
+# Off by default so that local and downstream source builds (CPM, vcpkg, ...) are not broken by new
+# warnings from a different compiler. KvikIO's own CI and package builds turn it on explicitly.
+option(KvikIO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for KvikIO's own targets" OFF)
+
+# Warning flags for KvikIO's own targets (library, tests, benchmarks, examples, plugins). They are
+# applied as PRIVATE compile options, so they never propagate to consumers of kvikio::kvikio.
+set(KVIKIO_CXX_FLAGS "")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  list(APPEND KVIKIO_CXX_FLAGS -Wall -Wextra -Wno-unknown-pragmas)
+  if(KvikIO_WARNINGS_AS_ERRORS)
+    list(APPEND KVIKIO_CXX_FLAGS -Werror)
+  endif()
+endif()
+message(VERBOSE "KVIKIO: KVIKIO_CXX_FLAGS = '${KVIKIO_CXX_FLAGS}'.")
 
 # ##################################################################################################
 # * conda environment ------------------------------------------------------------------------------
@@ -78,6 +101,11 @@ if(KvikIO_REMOTE_SUPPORT)
   include(cmake/thirdparty/get_libcurl.cmake)
   if(TARGET libcurl_static)
     set_target_properties(libcurl_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  endif()
+  # KvikIO calls libcrypto directly for HMAC-SHA256 and base64. Wheel builds must use the bundled
+  # static OpenSSL, which get_libcurl.cmake has already found.
+  if(NOT KvikIO_USE_STATIC_OPENSSL)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
   endif()
 endif()
 
@@ -195,12 +223,17 @@ if(KvikIO_REMOTE_SUPPORT)
   list(
     APPEND
     SOURCES
+    "src/azure.cpp"
     "src/hdfs.cpp"
     "src/remote_handle.cpp"
+    "src/detail/azure_shared_key.cpp"
+    "src/detail/crypto.cpp"
+    "src/detail/curl_header_list.cpp"
     "src/detail/curl_share.cpp"
     "src/detail/http_retry.cpp"
     "src/detail/multi_poll_reactor.cpp"
     "src/detail/remote_callback.cpp"
+    "src/detail/remote_handle.cpp"
     "src/detail/tls.cpp"
     "src/detail/transfer_plan.cpp"
     "src/detail/url.cpp"
@@ -231,12 +264,15 @@ target_compile_definitions(
   kvikio PRIVATE "KVIKIO_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${KVIKIO_LOGGING_LEVEL}"
 )
 
+target_compile_options(kvikio PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
+
 # Notice, we do not link to cuda or cufile since KvikIO opens them manually using `dlopen()`.
 target_link_libraries(
   kvikio
   PUBLIC Threads::Threads BS::thread_pool ${CMAKE_DL_LIBS} $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
          rapids_logger::rapids_logger
   PRIVATE $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
+          $<$<BOOL:${KvikIO_REMOTE_SUPPORT}>:OpenSSL::Crypto>
 )
 
 target_compile_definitions(

@@ -29,7 +29,7 @@ outputs:
           export CXXFLAGS=$(echo $CXXFLAGS | sed -E 's@\-fdebug\-prefix\-map[^ ]*@@g')
           set +x
 
-          ./build.sh -v -n libkvikio benchmarks
+          ./build.sh -v -n libkvikio benchmarks --cmake-args=\"-DKvikIO_WARNINGS_AS_ERRORS=ON\"
         secrets:
           - AWS_ACCESS_KEY_ID
           - AWS_SECRET_ACCESS_KEY
@@ -75,6 +75,7 @@ outputs:
         - libcurl ==${{ libcurl_version }}
         - libcufile-dev
         - libnuma
+        - openssl
         - rapids-logger =0.3
 
   - package:
@@ -98,6 +99,7 @@ outputs:
       host:
         - cuda-version =${{ cuda_version }}
         - libcurl ==${{ libcurl_version }}
+        - openssl
         - rapids-logger =0.3
       run:
         - if: cuda_version >= "13.0"

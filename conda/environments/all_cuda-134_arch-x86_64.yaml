@@ -8,7 +8,7 @@ dependencies:
 - boto3>=1.21.21
 - breathe
 - c-compiler
-- cmake>=4.0,<4.5
+- cmake>=4.3,<4.5
 - cuda-core>=1.0,<2
 - cuda-nvcc
 - cuda-version=13.4
@@ -24,6 +24,7 @@ dependencies:
 - ninja
 - numpy>=2.0,<3.0
 - numpydoc
+- openssl
 - packaging
 - pre-commit
 - pytest
@@ -33,7 +34,7 @@ dependencies:
 - python>=3.12
 - rangehttpserver
 - rapids-build-backend>=0.4.0,<0.5.0
-- rapids-dask-dependency==26.12.*,>=0.0.0a0
+- rapids-dask-dependency==27.2.*,>=0.0.0a0
 - rapids-logger==0.3.*
 - scikit-build-core>=0.11.0
 - sphinx
