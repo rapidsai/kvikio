@@ -297,9 +297,10 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
   std::vector<RemoteEndpointType> const& allow_list,
   bool probe_s3_connectivity)
 {
-  auto const scheme =
-    detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME);
-  KVIKIO_EXPECT(scheme.has_value(), "Missing scheme in URL.");
+  KVIKIO_EXPECT(
+    detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME)
+      .has_value(),
+    "Missing scheme in URL.");
 
   for (auto const& type : allow_list) {
     try {
@@ -702,9 +703,10 @@ RemoteHandle RemoteHandle::open(std::string const& url,
       std::runtime_error);
 
     // Create the specific type
-    auto const scheme =
-      detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME);
-    KVIKIO_EXPECT(scheme.has_value(), "Missing scheme in URL.");
+    KVIKIO_EXPECT(
+      detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME)
+        .has_value(),
+      "Missing scheme in URL.");
     endpoint = create_endpoint_from_type(url, remote_endpoint_type);
     KVIKIO_EXPECT(endpoint.get() != nullptr,
                   std::string{"Invalid URL for "} +

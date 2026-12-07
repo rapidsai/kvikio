@@ -186,13 +186,10 @@ TEST_F(RemoteHandleTest, s3_endpoint_constructor)
 
 TEST_F(RemoteHandleTest, s3_endpoints_accept_s3_and_s3a_urls)
 {
-  // Setting AWS_ENDPOINT_URL records the value that the machine had. Unsetting it then gives the
-  // AWS host.
   kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
                                           {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
                                           {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"},
-                                          {"AWS_ENDPOINT_URL", ""}};
-  unsetenv("AWS_ENDPOINT_URL");
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
   std::string const expected_url{"https://bucket-name.s3.my-region.amazonaws.com/object-key-name"};
   for (std::string const url :
        {"s3://bucket-name/object-key-name", "s3a://bucket-name/object-key-name"}) {

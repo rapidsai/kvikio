@@ -370,6 +370,8 @@ class S3EndpointWithPresignedUrl : public RemoteEndpoint {
  *
  * @param url The URL of the remote file.
  * @return The inferred endpoint type.
+ * @exception std::invalid_argument if `url` starts with "s3://" or "s3a://" and neither the
+ * `AWS_DEFAULT_REGION` nor the `AWS_ENDPOINT_URL` environment variable is set.
  */
 RemoteEndpointType infer_remote_endpoint_type(std::string const& url);
 
