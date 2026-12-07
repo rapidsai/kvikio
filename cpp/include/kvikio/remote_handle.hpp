@@ -222,6 +222,10 @@ class S3Endpoint : public RemoteEndpoint {
   /**
    * @brief Create a S3 endpoint from a url.
    *
+   * Unlike the bucket-and-object constructor, this constructor takes `aws_session_token` before
+   * `aws_endpoint_url`. Both parameters have the same type. Beware that a call that mistakenly
+   * swaps them would still compile.
+   *
    * @param url The URL of the S3 file. It starts with "http://" or "https://", or has the form
    * "s3://<bucket>/<object>" or "s3a://<bucket>/<object>". The last two forms are turned into an
    * HTTP URL by `S3Endpoint::url_from_bucket_and_object()`.
@@ -246,6 +250,10 @@ class S3Endpoint : public RemoteEndpoint {
 
   /**
    * @brief Create a S3 endpoint from a bucket and object name.
+   *
+   * Unlike the URL constructor, this constructor takes `aws_endpoint_url` before
+   * `aws_session_token`. Both parameters have the same type. Beware that a call that mistakenly
+   * swaps them would still compile.
    *
    * @param bucket_and_object_names The bucket and object names of the S3 bucket.
    * @param aws_region The AWS region, such as "us-east-1", to use. If nullopt, the value of the
