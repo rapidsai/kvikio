@@ -182,6 +182,13 @@ class RemoteFile:
         aws_session_token
             The AWS session token to use. If None, the value of the
             `AWS_SESSION_TOKEN` environment variable is used.
+
+        Raises
+        ------
+        ValueError
+            - If `object_name` is empty.
+            - If neither `aws_region_name` nor `aws_endpoint_url` is given, and
+              neither `AWS_DEFAULT_REGION` nor `AWS_ENDPOINT_URL` is set.
         """
         return cls.open_s3_url(
             f"s3://{bucket_name}/{object_name}",
