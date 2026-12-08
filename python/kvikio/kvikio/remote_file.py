@@ -214,7 +214,8 @@ class RemoteFile:
         """Open a AWS S3 file from an URL.
 
         The `url` can take two forms:
-          - A full http url such as "https://<bucket>.s3.<region>.amazonaws.com/<object>", or
+          - A full http url such as "http://127.0.0.1/my/file" or
+            "https://<bucket>.s3.<region>.amazonaws.com/<object>", or
           - A S3 url such as "s3://<bucket>/<object>" or "s3a://<bucket>/<object>".
 
         AWS credentials can be provided as keyword arguments or through
