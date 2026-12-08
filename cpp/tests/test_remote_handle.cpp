@@ -4,6 +4,7 @@
  */
 
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -181,6 +182,37 @@ TEST_F(RemoteHandleTest, s3_endpoint_constructor)
   kvikio::S3Endpoint s2(std::make_pair(bucket_name, object_name));
 
   EXPECT_EQ(s1.str(), s2.str());
+}
+
+TEST_F(RemoteHandleTest, s3_endpoints_accept_s3_and_s3a_urls)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
+                                          {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
+                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"},
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  std::string const expected_url{"https://bucket-name.s3.my-region.amazonaws.com/object-key-name"};
+  for (std::string const url :
+       {"s3://bucket-name/object-key-name", "s3a://bucket-name/object-key-name"}) {
+    EXPECT_EQ(kvikio::S3Endpoint(url).str(), expected_url) << url;
+    EXPECT_EQ(kvikio::S3PublicEndpoint(url).str(), expected_url) << url;
+  }
+
+  kvikio::test::EnvVarContext endpoint_url_ctx{{"AWS_ENDPOINT_URL", "https://my-endpoint"}};
+  EXPECT_EQ(kvikio::S3PublicEndpoint("s3://bucket-name/object-key-name").str(),
+            "https://my-endpoint/bucket-name/object-key-name");
+}
+
+TEST_F(RemoteHandleTest, s3_endpoints_ignore_endpoint_url_for_http_urls)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
+                                          {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
+                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"}};
+  std::string const url{"https://bucket-name.s3.my-region.amazonaws.com/object-key-name"};
+  std::string const endpoint_url{"https://my-endpoint"};
+  kvikio::S3Endpoint const endpoint{
+    url, std::nullopt, std::nullopt, std::nullopt, std::nullopt, endpoint_url};
+  EXPECT_EQ(endpoint.str(), url);
+  EXPECT_EQ(kvikio::S3PublicEndpoint(url, "other-region", endpoint_url).str(), url);
 }
 
 TEST_F(RemoteHandleTest, test_http_url)
@@ -387,6 +419,31 @@ TEST_F(RemoteHandleTest, test_infer_remote_endpoint_type)
               ThrowsMessage<std::runtime_error>(HasSubstr("Unsupported endpoint URL")));
   EXPECT_THAT([&] { kvikio::infer_remote_endpoint_type("example.com/path"); },
               ThrowsMessage<std::runtime_error>(HasSubstr("Bad scheme")));
+}
+
+TEST_F(RemoteHandleTest, infer_remote_endpoint_type_throws_for_s3_url_without_region)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", std::nullopt},
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  EXPECT_THAT([] { kvikio::infer_remote_endpoint_type("s3://bucket-name/object-key-name"); },
+              ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `aws_region`")));
+}
+
+TEST_F(RemoteHandleTest, infer_remote_endpoint_type_returns_s3_public_without_credentials)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
+                                          {"AWS_ACCESS_KEY_ID", std::nullopt},
+                                          {"AWS_SECRET_ACCESS_KEY", std::nullopt},
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  std::string const url{"s3://bucket-name/object-key-name"};
+  EXPECT_EQ(kvikio::infer_remote_endpoint_type(url), kvikio::RemoteEndpointType::S3_PUBLIC);
+
+  // The file size 1 is given. Therefore `RemoteHandle::open()` does not send a request for the file
+  // size.
+  auto const handle =
+    kvikio::RemoteHandle::open(url, kvikio::RemoteEndpointType::S3_PUBLIC, std::nullopt, 1);
+  EXPECT_EQ(handle.endpoint().str(),
+            "https://bucket-name.s3.my-region.amazonaws.com/object-key-name");
 }
 
 TEST_F(RemoteHandleTest, read_after_header_builder_throws)

@@ -196,6 +196,28 @@ bool url_has_aws_s3_http_format(std::string const& url)
   });
 }
 
+/**
+ * @brief Turn an S3 URL of the form "s3://<bucket>/<object>" or "s3a://<bucket>/<object>" into an
+ * HTTP URL that libcurl can send.
+ *
+ * @param url A URL. A URL with another scheme is returned unchanged.
+ * @param aws_region The AWS region. If nullopt, the value of the `AWS_DEFAULT_REGION` environment
+ * variable is used.
+ * @param aws_endpoint_url The endpoint URL. If nullopt, the value of the `AWS_ENDPOINT_URL`
+ * environment variable is used. See `S3Endpoint::url_from_bucket_and_object()`.
+ * @return The HTTP URL.
+ */
+std::string s3_url_to_http_url(std::string url,
+                               std::optional<std::string> aws_region,
+                               std::optional<std::string> aws_endpoint_url)
+{
+  std::regex static const s3_scheme_pattern{R"(^s3a?://)", std::regex_constants::icase};
+  if (!std::regex_search(url, s3_scheme_pattern)) { return url; }
+  auto [bucket, object] = S3Endpoint::parse_s3_url(url);
+  return S3Endpoint::url_from_bucket_and_object(
+    std::move(bucket), std::move(object), std::move(aws_region), std::move(aws_endpoint_url));
+}
+
 char const* get_remote_endpoint_type_name(RemoteEndpointType remote_endpoint_type)
 {
   switch (remote_endpoint_type) {
@@ -235,16 +257,11 @@ std::vector<RemoteEndpointType> const& get_default_allow_list()
 }
 
 std::unique_ptr<RemoteEndpoint> create_endpoint_from_type(std::string const& url,
-                                                          std::string const& scheme,
                                                           RemoteEndpointType type)
 {
   switch (type) {
     case RemoteEndpointType::S3:
       if (!S3Endpoint::is_url_valid(url)) { return nullptr; }
-      if (scheme == "s3") {
-        auto const [bucket, object] = S3Endpoint::parse_s3_url(url);
-        return std::make_unique<S3Endpoint>(std::pair{bucket, object});
-      }
       return std::make_unique<S3Endpoint>(url);
 
     case RemoteEndpointType::S3_PUBLIC:
@@ -280,13 +297,14 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
   std::vector<RemoteEndpointType> const& allow_list,
   bool probe_s3_connectivity)
 {
-  auto const scheme =
-    detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME);
-  KVIKIO_EXPECT(scheme.has_value(), "Missing scheme in URL.");
+  KVIKIO_EXPECT(
+    detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME)
+      .has_value(),
+    "Missing scheme in URL.");
 
   for (auto const& type : allow_list) {
     try {
-      auto endpoint = create_endpoint_from_type(url, scheme.value(), type);
+      auto endpoint = create_endpoint_from_type(url, type);
       if (endpoint == nullptr) { continue; }
 
       std::optional<std::size_t> probed_nbytes = std::nullopt;
@@ -396,8 +414,8 @@ std::string S3Endpoint::url_from_bucket_and_object(std::string bucket_name,
 std::pair<std::string, std::string> S3Endpoint::parse_s3_url(std::string const& s3_url)
 {
   KVIKIO_NVTX_FUNC_RANGE();
-  // Regular expression to match s3://<bucket>/<object>
-  std::regex static const pattern{R"(^s3://([^/]+)/(.+))", std::regex_constants::icase};
+  // Regular expression to match s3://<bucket>/<object> or s3a://<bucket>/<object>
+  std::regex static const pattern{R"(^s3a?://([^/]+)/(.+))", std::regex_constants::icase};
   std::smatch matches;
   if (std::regex_match(s3_url, matches, pattern)) { return {matches[1].str(), matches[2].str()}; }
   KVIKIO_FAIL("Input string does not match the expected S3 URL format.", std::invalid_argument);
@@ -407,14 +425,16 @@ S3Endpoint::S3Endpoint(std::string url,
                        std::optional<std::string> aws_region,
                        std::optional<std::string> aws_access_key,
                        std::optional<std::string> aws_secret_access_key,
-                       std::optional<std::string> aws_session_token)
-  : RemoteEndpoint{RemoteEndpointType::S3}, _url{std::move(url)}
+                       std::optional<std::string> aws_session_token,
+                       std::optional<std::string> aws_endpoint_url)
+  : RemoteEndpoint{RemoteEndpointType::S3},
+    _url{s3_url_to_http_url(std::move(url), aws_region, std::move(aws_endpoint_url))}
 {
   KVIKIO_NVTX_FUNC_RANGE();
   // Regular expression to match http[s]://
   std::regex static const pattern{R"(^https?://.*)", std::regex_constants::icase};
   KVIKIO_EXPECT(std::regex_search(_url, pattern),
-                "url must start with http:// or https://",
+                "url must start with http://, https://, s3:// or s3a://",
                 std::invalid_argument);
 
   auto const region =
@@ -498,7 +518,7 @@ bool S3Endpoint::is_url_valid(std::string const& url) noexcept
   try {
     auto parsed_url = detail::UrlParser::parse(url, CURLU_NON_SUPPORT_SCHEME);
 
-    if (parsed_url.scheme == "s3") {
+    if (parsed_url.scheme == "s3" || parsed_url.scheme == "s3a") {
       if (!parsed_url.host.has_value()) { return false; }
       if (!parsed_url.path.has_value()) { return false; }
 
@@ -513,8 +533,11 @@ bool S3Endpoint::is_url_valid(std::string const& url) noexcept
   return false;
 }
 
-S3PublicEndpoint::S3PublicEndpoint(std::string url)
-  : RemoteEndpoint{RemoteEndpointType::S3_PUBLIC}, _url{std::move(url)}
+S3PublicEndpoint::S3PublicEndpoint(std::string url,
+                                   std::optional<std::string> aws_region,
+                                   std::optional<std::string> aws_endpoint_url)
+  : RemoteEndpoint{RemoteEndpointType::S3_PUBLIC},
+    _url{s3_url_to_http_url(std::move(url), std::move(aws_region), std::move(aws_endpoint_url))}
 {
 }
 
@@ -601,6 +624,24 @@ std::size_t callback_header(char* data, std::size_t size, std::size_t num_bytes,
   }
   return new_data_size;
 }
+
+/**
+ * @brief Callback for the `CURLOPT_WRITEFUNCTION` parameter in libcurl that drops the received
+ * data.
+ *
+ * @param data Transfer buffer where new data is received. Unused.
+ * @param size Curl internal implementation always sets this parameter to 1
+ * @param num_bytes The size of new data received
+ * @param userdata The pointer set by `CURLOPT_WRITEDATA`. Unused.
+ * @return The number of bytes consumed by the callback
+ */
+std::size_t callback_discard(char* /*data*/,
+                             std::size_t size,
+                             std::size_t num_bytes,
+                             void* /*userdata*/)
+{
+  return size * num_bytes;
+}
 }  // namespace
 
 std::size_t S3EndpointWithPresignedUrl::get_file_size()
@@ -620,14 +661,21 @@ std::size_t S3EndpointWithPresignedUrl::get_file_size()
   std::string my_range{"0-0"};
   curl.setopt(CURLOPT_RANGE, my_range.c_str());
 
-  long file_size{};
+  // -1 means that the response has no Content-Range header.
+  long file_size{-1};
   curl.setopt(CURLOPT_HEADERDATA, static_cast<void*>(&file_size));
   curl.setopt(CURLOPT_HEADERFUNCTION, callback_header);
+
+  // Without a write callback, libcurl writes the response body to stdout.
+  curl.setopt(CURLOPT_WRITEFUNCTION, callback_discard);
 
   {
     detail::ScopedTimer const probe{detail::count_remote_size_probe};
     curl.perform();
   }
+  KVIKIO_EXPECT(file_size >= 0,
+                "cannot get the file size, Content-Range not provided by the server",
+                std::runtime_error);
   return file_size;
 }
 
@@ -686,10 +734,11 @@ RemoteHandle RemoteHandle::open(std::string const& url,
       std::runtime_error);
 
     // Create the specific type
-    auto const scheme =
-      detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME);
-    KVIKIO_EXPECT(scheme.has_value(), "Missing scheme in URL.");
-    endpoint = create_endpoint_from_type(url, scheme.value(), remote_endpoint_type);
+    KVIKIO_EXPECT(
+      detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME)
+        .has_value(),
+      "Missing scheme in URL.");
+    endpoint = create_endpoint_from_type(url, remote_endpoint_type);
     KVIKIO_EXPECT(endpoint.get() != nullptr,
                   std::string{"Invalid URL for "} +
                     get_remote_endpoint_type_name(remote_endpoint_type) + " endpoint",

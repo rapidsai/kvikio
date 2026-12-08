@@ -1,12 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #pragma once
 
 #include <initializer_list>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -32,10 +34,11 @@ class EnvVarContext {
    * @brief Set the environment variables to new values
    *
    * @param env_var_entries An initializer list of user-specified environment variables. Each entry
-   * includes the variable name and value.
+   * includes the variable name and value. A value of `std::nullopt` unsets the variable until the
+   * context ends.
    */
-  EnvVarContext(
-    std::initializer_list<std::pair<std::string_view, std::string_view>> env_var_entries);
+  EnvVarContext(std::initializer_list<std::pair<std::string_view, std::optional<std::string_view>>>
+                  env_var_entries);
 
   /**
    * @brief Set the environment variables to new values
@@ -60,7 +63,7 @@ class EnvVarContext {
   EnvVarContext& operator=(EnvVarContext&&)      = delete;
 
  private:
-  void add_entry(std::string_view key, std::string_view value);
+  void add_entry(std::string_view key, std::optional<std::string_view> value);
 
   std::unordered_map<std::string, EnvVarState> _env_var_map;
 };

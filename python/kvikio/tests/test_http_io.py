@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import ctypes
 import http
 import re
 import time
@@ -201,6 +202,29 @@ def test_file_size(http_server, tmpdir):
     a.tofile(tmpdir / "a")
     with kvikio.RemoteFile.open_http(f"{http_server}/a") as f:
         assert f.nbytes() == a.nbytes
+
+
+def test_s3_presigned_url_file_size(http_server, tmpdir, capfd):
+    a = np.arange(100)
+    a.tofile(tmpdir / "a")
+    with kvikio.RemoteFile.open_s3_presigned_url(f"{http_server}/a") as f:
+        assert f.nbytes() == a.nbytes
+
+    # Python's `sys.stdout` cannot access the buffer of C's `stdout`. Therefore C's
+    # fflush() is used here to flush C's `stdout` for `capfd` to see.
+    # If the write callback is missing, libcurl will write the response body to C's
+    # `stdout`.
+    ctypes.CDLL(None).fflush(None)
+    assert capfd.readouterr().out == ""
+
+
+@pytest.mark.parametrize("http_server", [{"range_support": False}], indirect=True)
+def test_s3_presigned_url_no_range_support(http_server, tmpdir):
+    a = np.arange(100)
+    a.tofile(tmpdir / "a")
+    # A server without range support sends no `Content-Range` header
+    with pytest.raises(RuntimeError, match="Content-Range not provided"):
+        kvikio.RemoteFile.open_s3_presigned_url(f"{http_server}/a")
 
 
 def test_a_failed_size_probe_is_still_counted(http_server):

@@ -112,7 +112,7 @@ def test_read_access(s3_base):
             got = bytearray(len(data))
             assert f.read(got) == len(got)
 
-        with pytest.raises(ValueError, match="Unsupported protocol"):
+        with pytest.raises(ValueError, match="url must start with"):
             kvikio.RemoteFile.open_s3_url(f"unknown://{bucket_name}/{object_name}")
 
         with pytest.raises(RuntimeError, match="URL returned error: 404"):
