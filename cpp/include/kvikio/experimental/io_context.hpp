@@ -124,7 +124,7 @@ class future_operation {
 
   static std::future<std::size_t> enqueue(ThreadPool& pool, Sender sender)
   {
-    auto state  = std::make_shared<future_operation>(std::move(sender));
+    auto state  = std::make_unique<future_operation>(std::move(sender));
     auto result = state->promise_.get_future();
     // The queue owns the promise and the connected operation together. Starting
     // the inline trigger runs the blocking read on this worker and completes

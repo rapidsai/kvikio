@@ -12,7 +12,11 @@
 #include <memory>
 #include <string>
 
+#ifdef KVIKIO_EXPERIMENTAL_STD_EXEC
+#include <kvikio/detail/move_only_thread_pool.hpp>
+#else
 #include <BS_thread_pool.hpp>
+#endif
 
 #include <pthread.h>
 
@@ -21,12 +25,16 @@ namespace kvikio {
 /**
  * @brief Thread pool type used for parallel I/O operations.
  */
+#ifdef KVIKIO_EXPERIMENTAL_STD_EXEC
+using ThreadPool = detail::move_only_pool::thread_pool;
+#else
 using ThreadPool = BS::thread_pool;
+#endif
 
 /**
- * @brief Build a `BS::thread_pool` init task that names each worker thread.
+ * @brief Build a `ThreadPool` init task that names each worker thread.
  *
- * The returned functor is intended to be passed to `BS::thread_pool`'s
+ * The returned functor is intended to be passed to `ThreadPool`'s
  * constructor or `reset()` overloads that accept an `init_task`. It runs
  * once per worker as the pool starts each thread, setting the OS-level
  * thread name (`comm` on Linux) to `"<prefix>-<index>"` so profilers such
@@ -41,7 +49,7 @@ using ThreadPool = BS::thread_pool;
  * short (typically 10 characters or fewer).
  *
  * @param prefix Name prefix, e.g. `"kvikio"` or `"kvikio-bdev"`.
- * @return An init task suitable for `BS::thread_pool`.
+ * @return An init task suitable for `ThreadPool`.
  */
 [[nodiscard]] inline std::function<void()> make_thread_pool_init_task(std::string prefix)
 {

@@ -9,8 +9,6 @@
 #include <string>
 #include <string_view>
 
-#include <BS_thread_pool.hpp>
-
 #include <kvikio/compat_mode.hpp>
 #include <kvikio/defaults.hpp>
 #ifdef KVIKIO_LIBCURL_FOUND

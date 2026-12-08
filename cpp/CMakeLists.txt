@@ -58,7 +58,7 @@ rapids_cmake_build_type(Release)
 
 option(BUILD_SHARED_LIBS "Build KvikIO shared library" ON)
 option(KvikIO_BUILD_BENCHMARKS "Configure CMake to build benchmarks" OFF)
-option(KvikIO_EXPERIMENTAL_STD_EXEC "Try the stdexec read path for single-task host pread" OFF)
+option(KvikIO_EXPERIMENTAL_STD_EXEC "Use the stdexec host read path and C++20 move-only pool" ON)
 option(KvikIO_BUILD_EXAMPLES "Configure CMake to build examples" ON)
 option(KvikIO_BUILD_TESTS "Configure CMake to build tests" ON)
 option(KvikIO_USE_STATIC_OPENSSL "Bundle pinned OpenSSL static libraries for wheels" OFF)
@@ -179,7 +179,11 @@ else()
   message(STATUS "Found cuFile Version API: ${cuFile_VERSION_API_FOUND}")
 endif()
 
-include(cmake/thirdparty/get_thread_pool.cmake)
+if(KvikIO_EXPERIMENTAL_STD_EXEC)
+  include(cmake/thirdparty/get_move_only_thread_pool.cmake)
+else()
+  include(cmake/thirdparty/get_thread_pool.cmake)
+endif()
 
 # ##################################################################################################
 # * library targets --------------------------------------------------------------------------------
@@ -279,13 +283,16 @@ if(KvikIO_EXPERIMENTAL_STD_EXEC)
   target_include_directories(
     kvikio SYSTEM PUBLIC "$<BUILD_INTERFACE:${kvikio_stdexec_SOURCE_DIR}/include>"
   )
-  target_compile_definitions(kvikio PRIVATE KVIKIO_EXPERIMENTAL_STD_EXEC)
+  target_compile_definitions(kvikio PUBLIC KVIKIO_EXPERIMENTAL_STD_EXEC)
+  target_link_libraries(kvikio PUBLIC absl::any_invocable)
+else()
+  target_link_libraries(kvikio PUBLIC BS::thread_pool)
 endif()
 
 # Notice, we do not link to cuda or cufile since KvikIO opens them manually using `dlopen()`.
 target_link_libraries(
   kvikio
-  PUBLIC Threads::Threads BS::thread_pool ${CMAKE_DL_LIBS} $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
+  PUBLIC Threads::Threads ${CMAKE_DL_LIBS} $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
          rapids_logger::rapids_logger
   PRIVATE $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
           $<$<BOOL:${KvikIO_REMOTE_SUPPORT}>:OpenSSL::Crypto>
@@ -362,6 +369,9 @@ install(
 
 install(DIRECTORY include/kvikio/ DESTINATION include/kvikio)
 install(FILES ${KvikIO_BINARY_DIR}/include/kvikio/version_config.hpp DESTINATION include/kvikio)
+if(KvikIO_EXPERIMENTAL_STD_EXEC)
+  install(FILES "${kvikio_move_only_pool_header}" DESTINATION include/kvikio/detail)
+endif()
 
 set(doc_string
     [=[
