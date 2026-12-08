@@ -145,14 +145,14 @@ class RemoteFile:
         AWS credentials can be provided as keyword arguments or through
         environment variables:
 
-        - ``AWS_DEFAULT_REGION`` (or region_name parameter)
-        - ``AWS_ACCESS_KEY_ID`` (or access_key_id parameter)
-        - ``AWS_SECRET_ACCESS_KEY`` (or secret_access_key parameter)
+        - ``AWS_DEFAULT_REGION`` (or aws_region_name parameter)
+        - ``AWS_ACCESS_KEY_ID`` (or aws_access_key_id parameter)
+        - ``AWS_SECRET_ACCESS_KEY`` (or aws_secret_access_key parameter)
         - ``AWS_SESSION_TOKEN`` (or aws_session_token parameter, when using
           temporary credentials)
 
         Additionally, to overwrite the AWS endpoint, set `AWS_ENDPOINT_URL`
-        (or endpoint_url parameter).
+        (or aws_endpoint_url parameter).
         See <https://docs.aws.amazon.com/cli/v1/userguide/cli-configure-envvars.html>
 
         Parameters
@@ -164,10 +164,10 @@ class RemoteFile:
         nbytes
             The size of the file. If None, KvikIO will ask the server
             for the file size.
-        aws_region
+        aws_region_name
             The AWS region, such as "us-east-1", to use. If None, the value of the
             `AWS_DEFAULT_REGION` environment variable is used.
-        aws_access_key
+        aws_access_key_id
             The AWS access key to use. If None, the value of the
             `AWS_ACCESS_KEY_ID` environment variable is used.
         aws_secret_access_key
@@ -221,14 +221,14 @@ class RemoteFile:
         AWS credentials can be provided as keyword arguments or through
         environment variables:
 
-        - ``AWS_DEFAULT_REGION`` (or region_name parameter)
-        - ``AWS_ACCESS_KEY_ID`` (or access_key_id parameter)
-        - ``AWS_SECRET_ACCESS_KEY`` (or secret_access_key parameter)
+        - ``AWS_DEFAULT_REGION`` (or aws_region_name parameter)
+        - ``AWS_ACCESS_KEY_ID`` (or aws_access_key_id parameter)
+        - ``AWS_SECRET_ACCESS_KEY`` (or aws_secret_access_key parameter)
         - ``AWS_SESSION_TOKEN`` (or aws_session_token parameter, when using
           temporary credentials)
 
         Additionally, if `url` is a S3 url, it is possible to overwrite the AWS endpoint
-        by setting `AWS_ENDPOINT_URL` (or endpoint_url parameter).
+        by setting `AWS_ENDPOINT_URL` (or aws_endpoint_url parameter).
         See <https://docs.aws.amazon.com/cli/v1/userguide/cli-configure-envvars.html>
 
         Parameters
@@ -238,10 +238,10 @@ class RemoteFile:
         nbytes
             The size of the file. If None, KvikIO will ask the server
             for the file size.
-        aws_region
+        aws_region_name
             The AWS region, such as "us-east-1", to use. If None, the value of the
             `AWS_DEFAULT_REGION` environment variable is used.
-        aws_access_key
+        aws_access_key_id
             The AWS access key to use. If None, the value of the
             `AWS_ACCESS_KEY_ID` environment variable is used.
         aws_secret_access_key
