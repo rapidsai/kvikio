@@ -150,7 +150,6 @@ void CallbackContext::reset_for_retry() noexcept
 bool check_http_code(CallbackContext* ctx) noexcept
 {
   long http_code{0};
-  // `CurlHandle::getinfo()` throws on error, and a libcurl callback must not throw.
   curl_easy_getinfo(ctx->curl->handle(), CURLINFO_RESPONSE_CODE, &http_code);
   if (http_code == 0 || (http_code >= 200 && http_code < 300)) { return true; }
   ctx->rejected_http_code = http_code;

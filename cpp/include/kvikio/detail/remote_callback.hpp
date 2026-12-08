@@ -35,8 +35,10 @@ struct CallbackContext {
   bool overflow_error{false};  ///< Set when the server returned more than `size`.
   BounceBufferH2D* bounce_buffer{nullptr};  ///< Used by `callback_device_memory` (easy-path).
   void* pinned_buffer{nullptr};  ///< Used by `callback_pinned_buffer` (multi-poll device-path).
-  CurlHandle* curl{nullptr};     ///< The curl handle of this transfer, used to read the HTTP code.
-  long rejected_http_code{0};    ///< The HTTP code that `check_http_code()` rejected, or 0.
+  CurlHandle* curl{nullptr};   ///< The curl handle of this transfer, used to read the HTTP code. It
+                               ///< must be set before the transfer starts, because
+                               ///< `check_http_code()` dereferences it.
+  long rejected_http_code{0};  ///< The HTTP code that `check_http_code()` rejected, or 0.
 
   // Default-constructible so the multi-handle backend can build a `RemoteMultiTransfer`
   // and fill `buf`/`size` once the surrounding sub-range has been computed.
@@ -54,18 +56,20 @@ struct CallbackContext {
 /**
  * @brief Check the HTTP code of the response before its body is copied.
  *
- * `CURLOPT_FAILONERROR` fails a transfer only for a code of 400 or more. For a 3xx that libcurl
- * does not follow, libcurl passes the body to the write callback, and that body is not file data.
+ * Our curl handle is configured with `CURLOPT_FAILONERROR`, which fails a transfer for a code of
+ * 400 or more. For a curl handle that is not configured to follow redirection, a 3xx code would
+ * cause libcurl to pass the body of the response to the write callback. That body is not file
+ * data. This function exists to distinguish this case.
  *
- * The write callbacks call this function on the first chunk of a response, where `ctx->offset` is
- * 0. All chunks of a response have the same code. A retry resets `ctx->offset` to 0.
+ * This function is called inside the write callbacks on the first chunk of a response, where
+ * `ctx->offset` is 0.
  *
- * The check accepts any 2xx code, because WebHDFS and servers that ignore `Range` return 200.
- * It also accepts 0, which libcurl reports when there is no HTTP code, as for a `file://` URL.
+ * The check accepts any 2xx code. It also accepts 0, which libcurl reports when there is no HTTP
+ * code, as for a `file://` URL.
  *
  * @param ctx The context of the transfer, with `ctx->curl` set. On failure, this function stores
  * the code in `ctx->rejected_http_code`.
- * @return Whether the code is 2xx or 0.
+ * @return True if the HTTP code is 200~299 or 0; false otherwise.
  */
 bool check_http_code(CallbackContext* ctx) noexcept;
 

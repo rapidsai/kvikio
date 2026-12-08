@@ -27,8 +27,7 @@ std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint)
     detail::ScopedTimer const probe{detail::count_remote_size_probe};
     curl.perform();
   }
-  // The Content-Length of a redirect that libcurl does not follow is not the file size.
-  long http_code{};
+  long http_code{0};
   curl.getinfo(CURLINFO_RESPONSE_CODE, &http_code);
   KVIKIO_EXPECT(http_code >= 200 && http_code < 300,
                 "cannot get size of " + endpoint.str() + ", the server returned HTTP status " +

@@ -373,8 +373,6 @@ bool HttpEndpoint::is_url_valid(std::string const& url) noexcept
 void HttpEndpoint::setopt(CurlHandle& curl)
 {
   curl.setopt(CURLOPT_URL, _url.c_str());
-  // Some servers redirect to the host that has the file. For example, Hugging Face redirects to its
-  // CDN.
   curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
 }
 
