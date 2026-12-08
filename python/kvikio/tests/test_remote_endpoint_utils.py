@@ -73,4 +73,25 @@ def test_infer_remote_endpoint_type_returns_s3_public_without_credentials(monkey
     with kvikio.RemoteFile.open(
         url, kvikio.RemoteEndpointType.S3_PUBLIC, nbytes=1
     ) as f:
-        assert expected_url in str(f)
+        # TODO: `RemoteFile` has no method that returns the URL. Therefore the
+        # URL is checked through the hacky `str(f)`.
+        assert str(f) == f'<RemoteFile "{expected_url}">'
+
+
+def test_open_s3_public_with_endpoint_url_and_region(monkeypatch):
+    # Without the arguments below, these environment variables would give the URL
+    # "https://bucket-name.s3.us-east-1.amazonaws.com/object-key-name".
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    url = "s3://bucket-name/object-key-name"
+    expected_url = "http://127.0.0.1:9000/bucket-name/object-key-name"
+    with kvikio.RemoteFile.open_s3_public(
+        url, nbytes=1, aws_endpoint_url="http://127.0.0.1:9000"
+    ) as f:
+        assert str(f) == f'<RemoteFile "{expected_url}">'
+
+    expected_url = "https://bucket-name.s3.us-west-2.amazonaws.com/object-key-name"
+    with kvikio.RemoteFile.open_s3_public(
+        url, nbytes=1, aws_region_name="us-west-2"
+    ) as f:
+        assert str(f) == f'<RemoteFile "{expected_url}">'
