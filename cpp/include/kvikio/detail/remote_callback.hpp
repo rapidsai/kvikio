@@ -57,19 +57,19 @@ struct CallbackContext {
  * @brief Check the HTTP code of the response before its body is copied.
  *
  * Our curl handle is configured with `CURLOPT_FAILONERROR`, which fails a transfer for a code of
- * 400 or more. For a curl handle that is not configured to follow redirection, a 3xx code would
- * cause libcurl to pass the body of the response to the write callback. That body is not file
- * data. This function exists to distinguish this case.
+ * 400 or more. For a curl handle that is not configured to follow redirection, a 3xx (Redirection)
+ * code would cause libcurl to pass the body of the response to the write callback. That body is not
+ * file data. This function exists to distinguish this case.
  *
  * This function is called inside the write callbacks on the first chunk of a response, where
  * `ctx->offset` is 0.
  *
- * The check accepts any 2xx code. It also accepts 0, which libcurl reports when there is no HTTP
- * code, as for a `file://` URL.
+ * The check accepts any 2xx (Successful) code. It also accepts 0, which libcurl reports when there
+ * is no HTTP code, as for a `file://` URL.
  *
  * @param ctx The context of the transfer, with `ctx->curl` set. On failure, this function stores
  * the code in `ctx->rejected_http_code`.
- * @return True if the HTTP code is 200~299 or 0; false otherwise.
+ * @return True if the HTTP code is 2xx (Successful) or 0; false otherwise.
  */
 bool check_http_code(CallbackContext* ctx) noexcept;
 

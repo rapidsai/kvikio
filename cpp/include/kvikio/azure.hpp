@@ -91,6 +91,7 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    * @brief Get the size of the blob from a signed HEAD request.
    *
    * @return The size of the blob in bytes.
+   * @exception std::runtime_error if the HTTP status of the response is not 2xx (Successful).
    */
   std::size_t get_file_size() override;
 
