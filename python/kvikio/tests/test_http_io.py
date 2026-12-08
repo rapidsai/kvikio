@@ -392,6 +392,26 @@ def test_read_follows_redirect(tmpdir, backend):
     "backend",
     [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
 )
+def test_read_rejects_unfollowed_redirect(tmpdir, backend):
+    a = np.arange(100, dtype="uint8")
+    a.tofile(tmpdir / "a")
+    b = np.empty_like(a)
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        with kvikio.defaults.set("remote_io_backend", backend):
+            # The presigned URL endpoint does not follow redirects. `nbytes` skips its
+            # size query.
+            url = f"{server.url}/redirect/a"
+            with kvikio.RemoteFile.open_s3_presigned_url(url, nbytes=a.nbytes) as f:
+                with pytest.raises(
+                    RuntimeError, match="the server returned HTTP status 302"
+                ):
+                    f.read(b)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
+)
 def test_short_read_raises(tmpdir, backend):
     a = np.arange(100, dtype="uint8")
     a.tofile(tmpdir / "a")
