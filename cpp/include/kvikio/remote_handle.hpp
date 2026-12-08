@@ -209,7 +209,8 @@ class S3Endpoint : public RemoteEndpoint {
                                                 std::optional<std::string> aws_endpoint_url);
 
   /**
-   * @brief Given an url like "s3://<bucket>/<object>", return the name of the bucket and object.
+   * @brief Given an url like "s3://<bucket>/<object>" or "s3a://<bucket>/<object>", return the name
+   * of the bucket and object.
    *
    * @exception std::invalid_argument if url is ill-formed or is missing the bucket or object name.
    *
@@ -221,9 +222,13 @@ class S3Endpoint : public RemoteEndpoint {
   /**
    * @brief Create a S3 endpoint from a url.
    *
-   * @param url The full http url to the S3 file. NB: this should be an url starting with
-   * "http://" or "https://". If you have an S3 url of the form "s3://<bucket>/<object>", please
-   * use `S3Endpoint::parse_s3_url()` and `S3Endpoint::url_from_bucket_and_object() to convert it.
+   * Unlike the bucket-and-object constructor, this constructor takes `aws_session_token` before
+   * `aws_endpoint_url`. Both parameters have the same type. Beware that a call that mistakenly
+   * swaps them would still compile.
+   *
+   * @param url The URL of the S3 file. It starts with "http://" or "https://", or has the form
+   * "s3://<bucket>/<object>" or "s3a://<bucket>/<object>". The last two forms are turned into an
+   * HTTP URL by `S3Endpoint::url_from_bucket_and_object()`.
    * @param aws_region The AWS region, such as "us-east-1", to use. If nullopt, the value of the
    * `AWS_DEFAULT_REGION` environment variable is used.
    * @param aws_access_key The AWS access key to use. If nullopt, the value of the
@@ -232,15 +237,23 @@ class S3Endpoint : public RemoteEndpoint {
    * `AWS_SECRET_ACCESS_KEY` environment variable is used.
    * @param aws_session_token The AWS session token to use. If nullopt, the value of the
    * `AWS_SESSION_TOKEN` environment variable is used.
+   * @param aws_endpoint_url Used only for the "s3://" and "s3a://" forms of `url`. If `url`
+   * starts with "http://" or "https://", this parameter is ignored and no error is raised. See
+   * `S3Endpoint::url_from_bucket_and_object()`.
    */
   S3Endpoint(std::string url,
              std::optional<std::string> aws_region            = std::nullopt,
              std::optional<std::string> aws_access_key        = std::nullopt,
              std::optional<std::string> aws_secret_access_key = std::nullopt,
-             std::optional<std::string> aws_session_token     = std::nullopt);
+             std::optional<std::string> aws_session_token     = std::nullopt,
+             std::optional<std::string> aws_endpoint_url      = std::nullopt);
 
   /**
    * @brief Create a S3 endpoint from a bucket and object name.
+   *
+   * Unlike the URL constructor, this constructor takes `aws_endpoint_url` before
+   * `aws_session_token`. Both parameters have the same type. Beware that a call that mistakenly
+   * swaps them would still compile.
    *
    * @param bucket_and_object_names The bucket and object names of the S3 bucket.
    * @param aws_region The AWS region, such as "us-east-1", to use. If nullopt, the value of the
@@ -289,7 +302,20 @@ class S3PublicEndpoint : public RemoteEndpoint {
   std::string _url;
 
  public:
-  explicit S3PublicEndpoint(std::string url);
+  /**
+   * @brief Create a public S3 endpoint from a URL.
+   *
+   * @param url The URL of the S3 file, in any form that `S3Endpoint` accepts.
+   * @param aws_region Used only for the "s3://" and "s3a://" forms of `url`. If `url` starts
+   * with "http://" or "https://", this parameter is ignored and no error is raised. See
+   * `S3Endpoint::url_from_bucket_and_object()`.
+   * @param aws_endpoint_url Used only for the "s3://" and "s3a://" forms of `url`. If `url`
+   * starts with "http://" or "https://", this parameter is ignored and no error is raised. See
+   * `S3Endpoint::url_from_bucket_and_object()`.
+   */
+  explicit S3PublicEndpoint(std::string url,
+                            std::optional<std::string> aws_region       = std::nullopt,
+                            std::optional<std::string> aws_endpoint_url = std::nullopt);
 
   ~S3PublicEndpoint() override = default;
   void setopt(CurlHandle& curl) override;
@@ -339,12 +365,13 @@ class S3EndpointWithPresignedUrl : public RemoteEndpoint {
  *
  * This function follows the same endpoint-selection order as `RemoteHandle::open()` in
  * `RemoteEndpointType::AUTO` mode, but only infers the endpoint type and does not create a handle.
- * Note that this function will not return `RemoteEndpointType::S3_PUBLIC`, because disambiguating
- * between a URL that's accessible only with authorization or only anonymously is not possible
- * without making an HTTP request.
+ * It sends no HTTP request. It returns `RemoteEndpointType::S3_PUBLIC` only when the S3 endpoint
+ * cannot be created, for example when no AWS credentials are set.
  *
  * @param url The URL of the remote file.
  * @return The inferred endpoint type.
+ * @exception std::invalid_argument if `url` starts with "s3://" or "s3a://" and neither the
+ * `AWS_DEFAULT_REGION` nor the `AWS_ENDPOINT_URL` environment variable is set.
  */
 RemoteEndpointType infer_remote_endpoint_type(std::string const& url);
 
