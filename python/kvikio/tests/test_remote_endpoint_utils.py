@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
@@ -50,3 +50,27 @@ def test_infer_remote_endpoint_type_invalid_url():
 
     with pytest.raises(RuntimeError, match="Unsupported endpoint URL"):
         kvikio.infer_remote_endpoint_type("unsupported://example.com/path")
+
+
+def test_infer_remote_endpoint_type_throws_for_s3_url_without_region(monkeypatch):
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    with pytest.raises(ValueError, match="must provide `aws_region`"):
+        kvikio.infer_remote_endpoint_type("s3://bucket-name/object-key-name")
+
+
+def test_infer_remote_endpoint_type_returns_s3_public_without_credentials(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    url = "s3://bucket-name/object-key-name"
+    assert kvikio.infer_remote_endpoint_type(url) == kvikio.RemoteEndpointType.S3_PUBLIC
+
+    # The file size 1 is given. Therefore `RemoteFile.open()` does not send a request
+    # for the file size.
+    expected_url = "https://bucket-name.s3.us-east-1.amazonaws.com/object-key-name"
+    with kvikio.RemoteFile.open(
+        url, kvikio.RemoteEndpointType.S3_PUBLIC, nbytes=1
+    ) as f:
+        assert expected_url in str(f)

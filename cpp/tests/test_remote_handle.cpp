@@ -421,6 +421,31 @@ TEST_F(RemoteHandleTest, test_infer_remote_endpoint_type)
               ThrowsMessage<std::runtime_error>(HasSubstr("Bad scheme")));
 }
 
+TEST_F(RemoteHandleTest, infer_remote_endpoint_type_throws_for_s3_url_without_region)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", std::nullopt},
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  EXPECT_THAT([] { kvikio::infer_remote_endpoint_type("s3://bucket-name/object-key-name"); },
+              ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `aws_region`")));
+}
+
+TEST_F(RemoteHandleTest, infer_remote_endpoint_type_returns_s3_public_without_credentials)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
+                                          {"AWS_ACCESS_KEY_ID", std::nullopt},
+                                          {"AWS_SECRET_ACCESS_KEY", std::nullopt},
+                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  std::string const url{"s3://bucket-name/object-key-name"};
+  EXPECT_EQ(kvikio::infer_remote_endpoint_type(url), kvikio::RemoteEndpointType::S3_PUBLIC);
+
+  // The file size 1 is given. Therefore `RemoteHandle::open()` does not send a request for the file
+  // size.
+  auto const handle =
+    kvikio::RemoteHandle::open(url, kvikio::RemoteEndpointType::S3_PUBLIC, std::nullopt, 1);
+  EXPECT_EQ(handle.endpoint().str(),
+            "https://bucket-name.s3.my-region.amazonaws.com/object-key-name");
+}
+
 TEST_F(RemoteHandleTest, read_after_header_builder_throws)
 {
   kvikio::test::TempDir tmp_dir;
