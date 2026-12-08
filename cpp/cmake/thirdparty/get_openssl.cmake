@@ -18,7 +18,7 @@ else()
   message(FATAL_ERROR "Unsupported OpenSSL architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
-set(openssl_version 3.6.5)
+set(openssl_version 3.5.10)
 CPMAddPackage(
   NAME
   openssl
@@ -27,7 +27,7 @@ CPMAddPackage(
   URL
   https://github.com/openssl/openssl/releases/download/openssl-${openssl_version}/openssl-${openssl_version}.tar.gz
   URL_HASH
-  SHA256=a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98
+  SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
   DOWNLOAD_ONLY
   YES
 )

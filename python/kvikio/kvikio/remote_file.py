@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import enum
 import functools
-import urllib.parse
 from typing import Optional
 
 from kvikio.cufile import IOFuture
@@ -140,6 +139,9 @@ class RemoteFile:
     ) -> RemoteFile:
         """Open a AWS S3 file from a bucket name and object name.
 
+        This is the same as `RemoteFile.open_s3_url()` with the url
+        "s3://<bucket_name>/<object_name>".
+
         AWS credentials can be provided as keyword arguments or through
         environment variables:
 
@@ -180,18 +182,22 @@ class RemoteFile:
         aws_session_token
             The AWS session token to use. If None, the value of the
             `AWS_SESSION_TOKEN` environment variable is used.
+
+        Raises
+        ------
+        ValueError
+            - If `object_name` is empty.
+            - If neither `aws_region_name` nor `aws_endpoint_url` is given, and
+              neither `AWS_DEFAULT_REGION` nor `AWS_ENDPOINT_URL` is set.
         """
-        return cls(
-            _get_remote_module().RemoteFile.open_s3(
-                bucket_name,
-                object_name,
-                nbytes,
-                aws_region_name,
-                aws_access_key_id,
-                aws_secret_access_key,
-                aws_endpoint_url,
-                aws_session_token,
-            )
+        return cls.open_s3_url(
+            f"s3://{bucket_name}/{object_name}",
+            nbytes,
+            aws_region_name,
+            aws_access_key_id,
+            aws_secret_access_key,
+            aws_endpoint_url,
+            aws_session_token,
         )
 
     @classmethod
@@ -208,8 +214,9 @@ class RemoteFile:
         """Open a AWS S3 file from an URL.
 
         The `url` can take two forms:
-          - A full http url such as "http://127.0.0.1/my/file", or
-          - A S3 url such as "s3://<bucket>/<object>".
+          - A full http url such as "http://127.0.0.1/my/file" or
+            "https://<bucket>.s3.<region>.amazonaws.com/<object>", or
+          - A S3 url such as "s3://<bucket>/<object>" or "s3a://<bucket>/<object>".
 
         AWS credentials can be provided as keyword arguments or through
         environment variables:
@@ -250,45 +257,50 @@ class RemoteFile:
             The AWS session token to use. If None, the value of the
             `AWS_SESSION_TOKEN` environment variable is used.
         """
-        parsed_result = urllib.parse.urlparse(url.lower())
-        if parsed_result.scheme in ("http", "https"):
-            return cls(
-                _get_remote_module().RemoteFile.open_s3_from_http_url(
-                    url,
-                    nbytes,
-                    aws_region_name,
-                    aws_access_key_id,
-                    aws_secret_access_key,
-                    aws_session_token,
-                )
+        return cls(
+            _get_remote_module().RemoteFile.open_s3_url(
+                url,
+                nbytes,
+                aws_region_name,
+                aws_access_key_id,
+                aws_secret_access_key,
+                aws_endpoint_url,
+                aws_session_token,
             )
-        if parsed_result.scheme == "s3":
-            return cls(
-                _get_remote_module().RemoteFile.open_s3_from_s3_url(
-                    url,
-                    nbytes,
-                    aws_region_name,
-                    aws_access_key_id,
-                    aws_secret_access_key,
-                    aws_endpoint_url,
-                    aws_session_token,
-                )
-            )
-        raise ValueError(f"Unsupported protocol: {url}")
+        )
 
     @classmethod
-    def open_s3_public(cls, url: str, nbytes: Optional[int] = None) -> RemoteFile:
+    def open_s3_public(
+        cls,
+        url: str,
+        nbytes: Optional[int] = None,
+        aws_region_name: Optional[str] = None,
+        aws_endpoint_url: Optional[str] = None,
+    ) -> RemoteFile:
         """Open a publicly accessible AWS S3 file.
 
         Parameters
         ----------
         url
-             URL to the remote file.
+            URL to the remote file, in any form that `RemoteFile.open_s3_url()`
+            accepts.
         nbytes
             The size of the file. If None, KvikIO will ask the server
             for the file size.
+        aws_region_name
+            Used only if `url` is a S3 url. The AWS region, such as "us-east-1". If
+            None, the value of the `AWS_DEFAULT_REGION` environment variable is used.
+        aws_endpoint_url
+            Used only if `url` is a S3 url. Overwrite the endpoint url (including the
+            protocol part) by using the scheme:
+            "<aws_endpoint_url>/<bucket_name>/<object_name>". If None, the value of
+            the `AWS_ENDPOINT_URL` environment variable is used.
         """
-        return cls(_get_remote_module().RemoteFile.open_s3_public(url, nbytes))
+        return cls(
+            _get_remote_module().RemoteFile.open_s3_public(
+                url, nbytes, aws_region_name, aws_endpoint_url
+            )
+        )
 
     @classmethod
     def open_s3_presigned_url(

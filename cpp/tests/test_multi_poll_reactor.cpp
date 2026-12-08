@@ -9,7 +9,6 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 
 #include <gmock/gmock.h>
@@ -50,7 +49,7 @@ TEST(RemoteIOBackendParse, recognized_names_multi_poll)
 
 TEST(RemoteIOBackendParse, unset_returns_default)
 {
-  unsetenv(std::string{backend_env}.c_str());
+  kvikio::test::EnvVarContext ctx{{backend_env, std::nullopt}};
   EXPECT_EQ(kvikio::getenv_or(backend_env, kvikio::RemoteIOBackend::EASY_THREADPOOL),
             kvikio::RemoteIOBackend::EASY_THREADPOOL);
   EXPECT_EQ(kvikio::getenv_or(backend_env, kvikio::RemoteIOBackend::MULTI_POLL),
