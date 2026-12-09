@@ -908,10 +908,14 @@ std::size_t RemoteHandle::read_impl(void* buf,
     }
     throw;
   }
-  KVIKIO_EXPECT(static_cast<std::size_t>(ctx.offset) == size,
-                "the server sent " + std::to_string(ctx.offset) + " of the " +
-                  std::to_string(size) + " requested bytes",
+  if (static_cast<std::size_t>(ctx.offset) != size) {
+    long http_code{0};
+    curl.getinfo(CURLINFO_RESPONSE_CODE, &http_code);
+    KVIKIO_FAIL("the server sent " + std::to_string(ctx.offset) + " of the " +
+                  std::to_string(size) + " requested bytes, with HTTP status " +
+                  std::to_string(http_code),
                 std::runtime_error);
+  }
   return size;
 }
 

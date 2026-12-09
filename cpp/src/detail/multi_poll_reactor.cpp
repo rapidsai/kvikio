@@ -379,10 +379,14 @@ void MultiPollReactor::settle_transfer(std::unique_ptr<RemoteMultiTransfer> tran
   std::exception_ptr error;
   try {
     if (result == CURLE_OK && !transfer->ctx.overflow_error) {
-      KVIKIO_EXPECT(static_cast<std::size_t>(transfer->ctx.offset) == transfer->ctx.size,
-                    "the server sent " + std::to_string(transfer->ctx.offset) + " of the " +
-                      std::to_string(transfer->ctx.size) + " requested bytes",
+      if (static_cast<std::size_t>(transfer->ctx.offset) != transfer->ctx.size) {
+        long http_code{0};
+        transfer->curl->getinfo(CURLINFO_RESPONSE_CODE, &http_code);
+        KVIKIO_FAIL("the server sent " + std::to_string(transfer->ctx.offset) + " of the " +
+                      std::to_string(transfer->ctx.size) + " requested bytes, with HTTP status " +
+                      std::to_string(http_code),
                     std::runtime_error);
+      }
       if (transfer->is_device) { stage_device_copy(*transfer); }
       // Before the aggregate, which may make the caller's future ready.
       transfer->physical_recorder->finish(transfer->ctx.size);

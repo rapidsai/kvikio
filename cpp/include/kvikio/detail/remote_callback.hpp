@@ -35,8 +35,8 @@ struct CallbackContext {
   bool overflow_error{false};  ///< Set when the server returned more than `size`.
   BounceBufferH2D* bounce_buffer{nullptr};  ///< Used by `callback_device_memory` (easy-path).
   void* pinned_buffer{nullptr};  ///< Used by `callback_pinned_buffer` (multi-poll device-path).
-  CurlHandle* curl{nullptr};   ///< The curl handle of this transfer. Set by `attach()`.
-  long rejected_http_code{0};  ///< The HTTP code that `check_http_code()` rejected, or 0.
+  CurlHandle* curl{nullptr};     ///< The curl handle of this transfer. Set by `attach()`.
+  long rejected_http_code{0};    ///< The HTTP code that `check_http_code()` rejected, or 0.
 
   // Default-constructible so the multi-handle backend can build a `RemoteMultiTransfer`
   // and fill `buf`/`size` once the surrounding sub-range has been computed.
