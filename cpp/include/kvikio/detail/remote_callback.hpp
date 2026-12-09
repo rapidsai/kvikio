@@ -6,6 +6,10 @@
 
 #include <cstddef>
 
+namespace kvikio {
+class CurlHandle;
+}  // namespace kvikio
+
 namespace kvikio::detail {
 
 // Defined in cpp/src/remote_handle.cpp. Only used by callback_device_memory(). The host path leaves
@@ -31,6 +35,8 @@ struct CallbackContext {
   bool overflow_error{false};  ///< Set when the server returned more than `size`.
   BounceBufferH2D* bounce_buffer{nullptr};  ///< Used by `callback_device_memory` (easy-path).
   void* pinned_buffer{nullptr};  ///< Used by `callback_pinned_buffer` (multi-poll device-path).
+  CurlHandle* curl{nullptr};     ///< The curl handle of this transfer. Set by `attach()`.
+  long rejected_http_code{0};    ///< The HTTP code that `check_http_code()` rejected, or 0.
 
   // Default-constructible so the multi-handle backend can build a `RemoteMultiTransfer`
   // and fill `buf`/`size` once the surrounding sub-range has been computed.
@@ -44,6 +50,35 @@ struct CallbackContext {
    */
   void reset_for_retry() noexcept;
 };
+
+/**
+ * @brief Store `curl` in `ctx.curl`, and make libcurl pass `ctx` to the write callback.
+ *
+ * Calling this function ensures that the write callback can read the HTTP code through `ctx.curl`.
+ *
+ * @param ctx The context of the transfer.
+ * @param curl The curl handle of the transfer.
+ */
+void attach(CallbackContext& ctx, CurlHandle& curl);
+
+/**
+ * @brief Check that the HTTP code of the response is 2xx (Successful) or 0.
+ *
+ * Our curl handle is configured with `CURLOPT_FAILONERROR`, which fails a transfer for a code of
+ * 400 or more. For a curl handle that is not configured to follow redirection, a 3xx (Redirection)
+ * code would cause libcurl to pass the body of the response to the write callback. That body is not
+ * file data.
+ *
+ * This function is called inside the write callbacks on the first chunk of a response, where
+ * `ctx->offset` is 0.
+ *
+ * @note libcurl reports 0 when there is no HTTP code, as for a `file://` URL.
+ *
+ * @param ctx The context of the transfer, with `ctx->curl` set. On failure, this function stores
+ * the code in `ctx->rejected_http_code`.
+ * @return True if the HTTP code is 2xx (Successful) or 0; false otherwise.
+ */
+bool check_http_code(CallbackContext* ctx) noexcept;
 
 /**
  * @brief Copy with non-temporal stores, which skip fetching the destination cache lines.
@@ -83,7 +118,8 @@ void copy_received_data(std::byte* dst,
  * @param size Size of each element (always 1 per libcurl convention).
  * @param nmemb Number of bytes received
  * @param context Pointer to a `CallbackContext`.
- * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` on overflow.
+ * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` if `check_http_code()` fails or on
+ * overflow.
  */
 std::size_t callback_host_memory(char* data, std::size_t size, std::size_t nmemb, void* context);
 
@@ -97,7 +133,8 @@ std::size_t callback_host_memory(char* data, std::size_t size, std::size_t nmemb
  * @param size Size of each element (always 1 per libcurl convention).
  * @param nmemb Number of bytes received
  * @param context Pointer to a `CallbackContext` with a non-null `bounce_buffer`.
- * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` on overflow.
+ * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` if `check_http_code()` fails or on
+ * overflow.
  */
 std::size_t callback_device_memory(char* data, std::size_t size, std::size_t nmemb, void* context);
 
@@ -116,7 +153,8 @@ std::size_t callback_device_memory(char* data, std::size_t size, std::size_t nme
  * @param size Size of each element (always 1 per libcurl convention).
  * @param nmemb Number of bytes received.
  * @param context Pointer to a `CallbackContext` with a non-null `pinned_buffer`.
- * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` on overflow.
+ * @return Number of bytes consumed, or `CURL_WRITEFUNC_ERROR` if `check_http_code()` fails or on
+ * overflow.
  */
 std::size_t callback_pinned_buffer(char* data, std::size_t size, std::size_t nmemb, void* context);
 

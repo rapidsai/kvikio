@@ -1,3 +1,56 @@
+# kvikio 26.12.00 (9 Dec 2026)
+
+### 🚨 Breaking Changes
+* Make MULTI_POLL the default remote I/O backend by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1104
+### 🐛 Bug Fixes
+* Revert "Build the bundled libcurl without default CA paths to keep the CA store cached" by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1081
+* Fix the CI error arising from `test_http_io_under_shared_queue` by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1082
+* Disable module scanning in Python cmakelists by @wence- in https://github.com/rapidsai/kvikio/pull/1097
+* Fix Python test startup crash with pytest 9.2.0 by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1106
+* Fix `cuMemcpyBatchAsync` with `cuMemHostRegister`-ed host memory on WSL2 by @bdice in https://github.com/rapidsai/kvikio/pull/1108
+* Wait for mock S3 server readiness before running tests by @msarahan in https://github.com/rapidsai/kvikio/pull/1115
+* Avoid CMake 4.5 CUDA target export incompatibility by @vyasr in https://github.com/rapidsai/kvikio/pull/1119
+* Revert curl 8.23 update for conda by @msarahan in https://github.com/rapidsai/kvikio/pull/1127
+### 📖 Documentation
+* ci: add Python security and bugbear checks by @msarahan in https://github.com/rapidsai/kvikio/pull/1094
+### 🚀 New Features
+### 🛠️ Improvements
+* CI: Migrate custom jobs to RTX PRO 6000 by @bdice in https://github.com/rapidsai/kvikio/pull/1060
+* Share DNS caches among easy handles to prevent DNS storm by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1051
+* Add physical observations by @madsbk in https://github.com/rapidsai/kvikio/pull/1050
+* docs-build: switch to RTX Pro 6000 by @jameslamb in https://github.com/rapidsai/kvikio/pull/1066
+* Forward merge release/26.10 by @TomAugspurger in https://github.com/rapidsai/kvikio/pull/1069
+* Remote batch API (1/n): Add shim for async batch memcpy by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1055
+* RM unused version-map parameter from GHA workflows by @josephine-wolf-oberholtzer in https://github.com/rapidsai/kvikio/pull/1075
+* Remote batch API (2/n): Implement transfer plan that coalesces and splits HTTP requests by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1056
+* Use new `verify-dependencies` hook from pre-commit-hooks by @KyleFromNVIDIA in https://github.com/rapidsai/kvikio/pull/1077
+* Update Doxygen to 1.18.0 by @vuule in https://github.com/rapidsai/kvikio/pull/1073
+* Add to MULTI_POLL backend the execution-time dispatch pattern SHARED_QUEUE by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1062
+* Build the bundled libcurl without default CA paths to keep the CA store cached by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1080
+* Seed pre-commit cache from main builds by @bdice in https://github.com/rapidsai/kvikio/pull/1086
+* Remote I/O egress controls and retryable transport failures by @karthikeyann in https://github.com/rapidsai/kvikio/pull/1052
+* ci: use proxy cache for pypi.anaconda.org, remove pip indices from dependencies.yaml by @jameslamb in https://github.com/rapidsai/kvikio/pull/1090
+* Drop Python 3.11 support by @jameslamb in https://github.com/rapidsai/kvikio/pull/1092
+* Raise cuda-core minimum to 1.0 by @vyasr in https://github.com/rapidsai/kvikio/pull/1089
+* Upgrade conda builds to latest rattler-build by @vyasr in https://github.com/rapidsai/kvikio/pull/1095
+* Remove temporary rattler-build installer by @vyasr in https://github.com/rapidsai/kvikio/pull/1096
+* Remove CI telemetry setup and reporting by @msarahan in https://github.com/rapidsai/kvikio/pull/1099
+* Use rapids-github-fetch in ci/check_style.sh by @bdice in https://github.com/rapidsai/kvikio/pull/1098
+* Deprecate multi-poll dispatch getter/setter by @kingcrimsontianyu in https://github.com/rapidsai/kvikio/pull/1088
+* Use new `constraints` type from DFG by @KyleFromNVIDIA in https://github.com/rapidsai/kvikio/pull/1100
+* Remove `constraints` argument from `rapids-generate-pip-constraints` by @KyleFromNVIDIA in https://github.com/rapidsai/kvikio/pull/1103
+* Build and test with CUDA 13.4.3 by @jameslamb in https://github.com/rapidsai/kvikio/pull/1105
+* ci: Revert matrix_type overrides in for CUDA 13.4 by @jameslamb in https://github.com/rapidsai/kvikio/pull/1109
+* switch from moto[server] to moto[s3] by @jameslamb in https://github.com/rapidsai/kvikio/pull/1112
+* Update cURL pin by @msarahan in https://github.com/rapidsai/kvikio/pull/1083
+* Pin wheel OpenSSL to 3.5.10 (LTS) by @nv-adi-bot in https://github.com/rapidsai/kvikio/pull/1143
+
+## New Contributors
+* @karthikeyann made their first contribution in https://github.com/rapidsai/kvikio/pull/1052
+* @nv-adi-bot made their first contribution in https://github.com/rapidsai/kvikio/pull/1143
+
+**Full Changelog**: https://github.com/rapidsai/kvikio/compare/v26.12.00a...release/26.12
+
 # kvikio 26.10.00 (7 Oct 2026)
 
 ### 🐛 Bug Fixes
