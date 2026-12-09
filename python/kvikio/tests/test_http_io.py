@@ -376,26 +376,26 @@ def test_no_range_support(http_server, tmpdir, xp):
     "backend",
     [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
 )
-def test_read_follows_redirect(tmpdir, backend):
-    a = np.arange(100, dtype="uint8")
+def test_read_follows_redirect(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
     a.tofile(tmpdir / "a")
-    b = np.empty_like(a)
+    b = xp.empty_like(a)
     with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
         with kvikio.defaults.set("remote_io_backend", backend):
             with kvikio.RemoteFile.open_http(f"{server.url}/redirect/a") as f:
                 assert f.nbytes() == a.nbytes
                 assert f.read(b) == a.nbytes
-    np.testing.assert_array_equal(a, b)
+    xp.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize(
     "backend",
     [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
 )
-def test_read_rejects_unfollowed_redirect(tmpdir, backend):
-    a = np.arange(100, dtype="uint8")
+def test_read_rejects_unfollowed_redirect(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
     a.tofile(tmpdir / "a")
-    b = np.empty_like(a)
+    b = xp.empty_like(a)
     with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
         with kvikio.defaults.set("remote_io_backend", backend):
             # The presigned URL endpoint does not follow redirects. `nbytes` skips its
@@ -420,10 +420,10 @@ def test_size_query_rejects_unfollowed_redirect(tmpdir):
     "backend",
     [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
 )
-def test_short_read_raises(tmpdir, backend):
-    a = np.arange(100, dtype="uint8")
+def test_short_read_raises(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
     a.tofile(tmpdir / "a")
-    b = np.empty_like(a)
+    b = xp.empty_like(a)
     with LocalHttpServer(tmpdir, max_lifetime=60, handler=ShortBodyHandler) as server:
         with kvikio.defaults.set("remote_io_backend", backend):
             with kvikio.RemoteFile.open_http(f"{server.url}/a") as f:
