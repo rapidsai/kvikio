@@ -408,6 +408,14 @@ def test_read_rejects_unfollowed_redirect(tmpdir, backend):
                     f.read(b)
 
 
+def test_size_query_rejects_unfollowed_redirect(tmpdir):
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        # The S3 public endpoint does not follow redirects. Without `nbytes`, opening
+        # the file sends a HEAD request for its size.
+        with pytest.raises(RuntimeError, match="the server returned HTTP status 302"):
+            kvikio.RemoteFile.open_s3_public(f"{server.url}/redirect/a")
+
+
 @pytest.mark.parametrize(
     "backend",
     [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
