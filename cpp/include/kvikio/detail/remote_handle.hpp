@@ -17,8 +17,10 @@ namespace kvikio::detail {
  * work for `S3EndpointWithPresignedUrl`, because AWS S3 does not allow a `HEAD` request with a
  * presigned URL.
  *
- * @param endpoint The remote endpoint. Its `setopt()` sets the URL and any headers of the request.
+ * @param endpoint The remote endpoint. Its `setopt()` sets the URL and any headers of the request,
+ * and whether the request follows redirects.
  * @return The file size in bytes.
+ * @exception std::runtime_error if the HTTP status of the response is not 2xx (Successful).
  */
 std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint);
 

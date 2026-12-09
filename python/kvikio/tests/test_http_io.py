@@ -4,6 +4,7 @@
 
 import ctypes
 import http
+import io
 import re
 import time
 from http.server import SimpleHTTPRequestHandler
@@ -12,6 +13,7 @@ from typing import Literal
 import numpy as np
 import pytest
 import utils
+from RangeHTTPServer import RangeRequestHandler, parse_byte_range
 
 import kvikio
 import kvikio.defaults
@@ -154,6 +156,45 @@ class PartialBodyHandler(SimpleHTTPRequestHandler):
         outputfile.write(data[: len(data) // 2])
         outputfile.flush()
         time.sleep(self.stall_duration)
+
+
+class RedirectHandler(RangeRequestHandler):
+    """
+    An HTTP handler that redirects a request for the URL path `/redirect/<path>` to
+    `/<path>` on the same server, with a 302 (found). This handler's 302 has a short
+    text body. A client that does not follow the redirect receives this text instead of
+    the file data.
+    """
+
+    def send_head(self):
+        prefix = "/redirect"
+        if not self.path.startswith(prefix + "/"):
+            return super().send_head()
+        body = b"Found. Redirecting to " + self.path[len(prefix) :].encode()
+        # This branch skips `RangeRequestHandler.send_head()`, which sets `self.range`.
+        # `None` makes the inherited `copyfile()` send the whole redirect body.
+        self.range = None
+        self.send_response(http.HTTPStatus.FOUND)
+        self.send_header("Location", self.path[len(prefix) :])
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return io.BytesIO(body)
+
+
+class ShortBodyHandler(RangeRequestHandler):
+    """
+    An HTTP handler that responds to a range request with only the first half of the
+    range.
+    """
+
+    def send_head(self):
+        if "Range" in self.headers:
+            first, last = parse_byte_range(self.headers["Range"])
+            half_last = first + (last - first + 1) // 2 - 1
+            del self.headers["Range"]
+            self.headers["Range"] = f"bytes={first}-{half_last}"
+        return super().send_head()
 
 
 @pytest.fixture
@@ -329,6 +370,68 @@ def test_no_range_support(http_server, tmpdir, xp):
             OverflowError, match="maybe the server doesn't support file ranges?"
         ):
             f.read(b, size=10, file_offset=10)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
+)
+def test_read_follows_redirect(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
+    a.tofile(tmpdir / "a")
+    b = xp.empty_like(a)
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        with kvikio.defaults.set("remote_io_backend", backend):
+            with kvikio.RemoteFile.open_http(f"{server.url}/redirect/a") as f:
+                assert f.nbytes() == a.nbytes
+                assert f.read(b) == a.nbytes
+    xp.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
+)
+def test_read_rejects_unfollowed_redirect(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
+    a.tofile(tmpdir / "a")
+    b = xp.empty_like(a)
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        with kvikio.defaults.set("remote_io_backend", backend):
+            # The presigned URL endpoint does not follow redirects. `nbytes` skips its
+            # size query.
+            url = f"{server.url}/redirect/a"
+            with kvikio.RemoteFile.open_s3_presigned_url(url, nbytes=a.nbytes) as f:
+                with pytest.raises(
+                    RuntimeError, match="the server returned HTTP status 302"
+                ):
+                    f.read(b)
+
+
+def test_size_query_rejects_unfollowed_redirect(tmpdir):
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=RedirectHandler) as server:
+        # The S3 public endpoint does not follow redirects. Without `nbytes`, opening
+        # the file sends a HEAD request for its size.
+        with pytest.raises(RuntimeError, match="the server returned HTTP status 302"):
+            kvikio.RemoteFile.open_s3_public(f"{server.url}/redirect/a")
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [kvikio.RemoteIOBackend.MULTI_POLL, kvikio.RemoteIOBackend.EASY_THREADPOOL],
+)
+def test_short_read_raises(tmpdir, xp, backend):
+    a = xp.arange(100, dtype="uint8")
+    a.tofile(tmpdir / "a")
+    b = xp.empty_like(a)
+    with LocalHttpServer(tmpdir, max_lifetime=60, handler=ShortBodyHandler) as server:
+        with kvikio.defaults.set("remote_io_backend", backend):
+            with kvikio.RemoteFile.open_http(f"{server.url}/a") as f:
+                with pytest.raises(
+                    RuntimeError,
+                    match="the server sent 50 of the 100 requested bytes",
+                ):
+                    f.read(b)
 
 
 def test_retry_http_503_ok(tmpdir, xp):

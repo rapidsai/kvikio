@@ -141,6 +141,12 @@ std::size_t AzureBlobSharedKeyEndpoint::get_file_size()
     detail::ScopedTimer const probe{detail::count_remote_size_probe};
     curl.perform();
   }
+  long http_code{0};
+  curl.getinfo(CURLINFO_RESPONSE_CODE, &http_code);
+  KVIKIO_EXPECT(http_code >= 200 && http_code < 300,
+                "cannot get size of " + str() + ", the server returned HTTP status " +
+                  std::to_string(http_code),
+                std::runtime_error);
   curl_off_t content_length{};
   curl.getinfo(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &content_length);
   KVIKIO_EXPECT(content_length >= 0,

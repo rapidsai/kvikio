@@ -226,6 +226,12 @@ class S3Endpoint : public RemoteEndpoint {
    * `aws_endpoint_url`. Both parameters have the same type. Beware that a call that mistakenly
    * swaps them would still compile.
    *
+   * @note This endpoint does not follow HTTP redirects. Use the Region-specific endpoint of the
+   * bucket. For other endpoints, such as the legacy global endpoint
+   * "https://<bucket_name>.s3.amazonaws.com", S3 may reply with a redirect, which KvikIO reports as
+   * an error. See "Legacy global endpoint" in
+   * <https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html>.
+   *
    * @param url The URL of the S3 file. It starts with "http://" or "https://", or has the form
    * "s3://<bucket>/<object>" or "s3a://<bucket>/<object>". The last two forms are turned into an
    * HTTP URL by `S3Endpoint::url_from_bucket_and_object()`.
@@ -304,6 +310,9 @@ class S3PublicEndpoint : public RemoteEndpoint {
  public:
   /**
    * @brief Create a public S3 endpoint from a URL.
+   *
+   * @note This endpoint does not follow HTTP redirects. See the note on the URL constructor of
+   * `S3Endpoint`.
    *
    * @param url The URL of the S3 file, in any form that `S3Endpoint` accepts.
    * @param aws_region Used only for the "s3://" and "s3a://" forms of `url`. If `url` starts

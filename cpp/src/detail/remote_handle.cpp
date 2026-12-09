@@ -23,11 +23,16 @@ std::size_t get_file_size_using_head_impl(RemoteEndpoint& endpoint)
 
   endpoint.setopt(curl);
   curl.setopt(CURLOPT_NOBODY, 1L);
-  curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
   {
     detail::ScopedTimer const probe{detail::count_remote_size_probe};
     curl.perform();
   }
+  long http_code{0};
+  curl.getinfo(CURLINFO_RESPONSE_CODE, &http_code);
+  KVIKIO_EXPECT(http_code >= 200 && http_code < 300,
+                "cannot get size of " + endpoint.str() + ", the server returned HTTP status " +
+                  std::to_string(http_code),
+                std::runtime_error);
   curl_off_t cl;
   curl.getinfo(CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl);
   KVIKIO_EXPECT(
