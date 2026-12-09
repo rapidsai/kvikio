@@ -35,9 +35,7 @@ struct CallbackContext {
   bool overflow_error{false};  ///< Set when the server returned more than `size`.
   BounceBufferH2D* bounce_buffer{nullptr};  ///< Used by `callback_device_memory` (easy-path).
   void* pinned_buffer{nullptr};  ///< Used by `callback_pinned_buffer` (multi-poll device-path).
-  CurlHandle* curl{nullptr};   ///< The curl handle of this transfer, used to read the HTTP code. It
-                               ///< must be set before the transfer starts, because
-                               ///< `check_http_code()` dereferences it.
+  CurlHandle* curl{nullptr};   ///< The curl handle of this transfer. Set by `attach()`.
   long rejected_http_code{0};  ///< The HTTP code that `check_http_code()` rejected, or 0.
 
   // Default-constructible so the multi-handle backend can build a `RemoteMultiTransfer`
@@ -52,6 +50,16 @@ struct CallbackContext {
    */
   void reset_for_retry() noexcept;
 };
+
+/**
+ * @brief Store `curl` in `ctx.curl`, and make libcurl pass `ctx` to the write callback.
+ *
+ * Calling this function ensures that the write callback can read the HTTP code through `ctx.curl`.
+ *
+ * @param ctx The context of the transfer.
+ * @param curl The curl handle of the transfer.
+ */
+void attach(CallbackContext& ctx, CurlHandle& curl);
 
 /**
  * @brief Check the HTTP code of the response before its body is copied.

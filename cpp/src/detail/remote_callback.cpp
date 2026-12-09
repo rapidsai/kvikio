@@ -147,6 +147,12 @@ void CallbackContext::reset_for_retry() noexcept
   rejected_http_code = 0;
 }
 
+void attach(CallbackContext& ctx, CurlHandle& curl)
+{
+  ctx.curl = &curl;
+  curl.setopt(CURLOPT_WRITEDATA, static_cast<void*>(&ctx));
+}
+
 bool check_http_code(CallbackContext* ctx) noexcept
 {
   long http_code{0};

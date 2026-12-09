@@ -878,8 +878,7 @@ std::size_t RemoteHandle::read_impl(void* buf,
     curl.setopt(CURLOPT_WRITEFUNCTION, detail::callback_device_memory);
   }
   detail::CallbackContext ctx{buf, size};
-  ctx.curl = &curl;
-  curl.setopt(CURLOPT_WRITEDATA, &ctx);
+  detail::attach(ctx, curl);
 
   try {
     if (is_host_mem) {
@@ -1050,8 +1049,7 @@ std::future<std::size_t> RemoteHandle::pread(void* buf,
       transfer->device_dst = cur_buf;
       transfer->curl->setopt(CURLOPT_WRITEFUNCTION, &detail::callback_pinned_buffer);
     }
-    transfer->ctx.curl = transfer->curl.get();
-    transfer->curl->setopt(CURLOPT_WRITEDATA, static_cast<void*>(&transfer->ctx));
+    detail::attach(transfer->ctx, *transfer->curl);
     transfers.push_back(std::move(transfer));
     cur_buf += subrange_size;
     cur_off += subrange_size;
