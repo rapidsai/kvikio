@@ -78,6 +78,7 @@ void WebHdfsEndpoint::setopt(CurlHandle& curl)
   KVIKIO_NVTX_FUNC_RANGE();
   curl.setopt(CURLOPT_URL, _url.c_str());
   curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
+  curl.setopt(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 }
 
 std::size_t WebHdfsEndpoint::get_file_size()
@@ -92,6 +93,7 @@ std::size_t WebHdfsEndpoint::get_file_size()
   CurlHandle curl(LibCurl::instance().get_handle());
   curl.setopt(CURLOPT_URL, ss.str().c_str());
   curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
+  curl.setopt(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 
   std::string response;
   curl.setopt(CURLOPT_WRITEDATA, static_cast<void*>(&response));

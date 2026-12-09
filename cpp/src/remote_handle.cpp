@@ -374,6 +374,7 @@ void HttpEndpoint::setopt(CurlHandle& curl)
 {
   curl.setopt(CURLOPT_URL, _url.c_str());
   curl.setopt(CURLOPT_FOLLOWLOCATION, 1L);
+  curl.setopt(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 }
 
 void S3Endpoint::setopt(CurlHandle& curl)
