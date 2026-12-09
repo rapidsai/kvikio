@@ -103,6 +103,7 @@ repos:
             Makefile$|
             pom[.]xml$
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-codeowners
         args: [--fix, --project-prefix=kvikio]
       - id: verify-hardcoded-version
