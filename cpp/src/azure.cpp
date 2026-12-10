@@ -36,18 +36,12 @@ namespace {
  * @brief Turn an Azure Blob URL of another form into the form
  * `https://<account>.blob.core.windows.net/<container>/<blob>`.
  *
- * The other forms are:
- * - `https://<account>.dfs.core.windows.net/<container>/<blob>`, the Data Lake Storage URL. Blob
- *   APIs read the same files as Data Lake Storage APIs, on the `blob` host.
- * - `az://<container>/<blob>`, also with the scheme `adl`, `azure`, `abfs` or `abfss`. The URL has
- *   no account. Therefore the account comes from `account_name`.
- * - `abfss://<container>@<account>.dfs.core.windows.net/<blob>`, also with the scheme `abfs` or
- *   with `blob` in place of `dfs`. The account comes from the URL, and `account_name` is ignored.
+ * `AzureBlobSharedKeyEndpoint::is_url_valid()` lists the other forms.
  *
  * Both `abfs` and `abfss` become HTTPS. The Hadoop ABFS driver, where these schemes come from, also
  * uses HTTPS for `abfs` by default.
  *
- * @param url A URL. A URL of another form is returned unchanged.
+ * @param url A URL. A URL that has none of these forms is returned unchanged.
  * @param account_name The storage account name. If nullopt, the value of the
  * `AZURE_STORAGE_ACCOUNT_NAME` or `AZURE_STORAGE_ACCOUNT` environment variable is used.
  * @return The https URL.
@@ -59,20 +53,20 @@ std::string to_https_blob_url(std::string url, std::optional<std::string> accoun
 {
   std::regex static const data_lake_pattern{R"(^https://([^./]+)\.dfs\.core\.windows\.net(/.*)$)",
                                             std::regex_constants::icase};
-  std::regex static const with_account_pattern{
+  std::regex static const abfs_url_with_account_pattern{
     R"(^abfss?://([^/@]+)@([^./]+)\.(?:dfs|blob)\.core\.windows\.net(/.*)$)",
     std::regex_constants::icase};
-  std::regex static const without_account_pattern{R"(^(?:az|adl|azure|abfss?)://([^/@]+)(/.*)$)",
-                                                  std::regex_constants::icase};
+  std::regex static const url_without_account_pattern{
+    R"(^(?:az|adl|azure|abfss?)://([^/@]+)(/.*)$)", std::regex_constants::icase};
   std::smatch match;
   if (std::regex_match(url, match, data_lake_pattern)) {
     return std::format("https://{}.blob.core.windows.net{}", match[1].str(), match[2].str());
   }
-  if (std::regex_match(url, match, with_account_pattern)) {
+  if (std::regex_match(url, match, abfs_url_with_account_pattern)) {
     return std::format(
       "https://{}.blob.core.windows.net/{}{}", match[2].str(), match[1].str(), match[3].str());
   }
-  if (std::regex_match(url, match, without_account_pattern)) {
+  if (std::regex_match(url, match, url_without_account_pattern)) {
     if (!account_name.has_value()) {
       auto [env_var_name, env_account_name, is_set] =
         getenv_or({"AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT"}, std::string{});
@@ -155,7 +149,7 @@ bool is_blob_url_valid(std::string const& url)
 // The error message of both constructors for a URL that `parse_blob_url()` rejects.
 constexpr char const* invalid_blob_url_message =
   "Invalid Azure Blob URL. It must have the form "
-  "https://<account>.blob.core.windows.net/<container>/<blob> with no query, or a short form "
+  "https://<account>.blob.core.windows.net/<container>/<blob> with no query, or another form "
   "listed in is_url_valid(). An account name has 3 to 24 lowercase letters and digits.";
 
 }  // namespace

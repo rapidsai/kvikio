@@ -22,7 +22,7 @@ namespace kvikio {
 class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
  private:
   // The URL in the form `https://<account>.blob.core.windows.net/<container>/<blob>`. The
-  // constructor turns a short form into this form.
+  // constructor turns the other forms listed in `is_url_valid()` into this form.
   std::string _url;
   // The URL that is sent, with special characters in the path encoded.
   std::string _encoded_url;
@@ -67,9 +67,9 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    * and no error is raised. If not given, the value of the `AZURE_STORAGE_ACCOUNT_NAME` (Rust crate
    * object_store) or `AZURE_STORAGE_ACCOUNT` (Azure CLI) environment variable is used.
    * @exception std::invalid_argument if `url` is not valid for this endpoint, if `url` has no
-   * account and no account name is given or set, if no account key is given or set, if two
-   * environment variables for the same value have different values, or if the account key is
-   * empty or not valid base64.
+   * account and no account name is given or set, if no account key is given or set, if the
+   * environment variables for the account key, or those for the account name, are set to different
+   * values, or if the account key is empty or not valid base64.
    */
   explicit AzureBlobSharedKeyEndpoint(std::string url,
                                       std::optional<std::string> account_key  = std::nullopt,
@@ -125,7 +125,10 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    * - `abfss://<container>@<account>.dfs.core.windows.net/<blob>`, also with the scheme `abfs` or
    *   with `blob` in place of `dfs`
    *
-   * Both `abfs` and `abfss` mean HTTPS. These forms are currently not accepted:
+   * The last two forms, whose scheme is not `https`, are called short forms. Both `abfs` and
+   * `abfss` mean HTTPS.
+   *
+   * These forms are currently not accepted:
    * - Other Azure clouds, such as `https://<account>.blob.core.chinacloudapi.cn/...`
    * - Custom domains
    * - The path-style URLs of the Azurite emulator, such as
@@ -147,7 +150,7 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
 class AzureBlobOAuthEndpoint : public RemoteEndpoint {
  private:
   // The URL in the form `https://<account>.blob.core.windows.net/<container>/<blob>`. The
-  // constructor turns a short form into this form.
+  // constructor turns the other forms listed in `is_url_valid()` into this form.
   std::string _url;
   // The URL that is sent, with special characters in the path encoded.
   std::string _encoded_url;

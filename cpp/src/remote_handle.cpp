@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -224,10 +225,10 @@ char const* get_remote_endpoint_type_name(RemoteEndpointType remote_endpoint_typ
     case RemoteEndpointType::S3: return "S3";
     case RemoteEndpointType::S3_PUBLIC: return "S3 public";
     case RemoteEndpointType::S3_PRESIGNED_URL: return "S3 with presigned URL";
-    case RemoteEndpointType::WEBHDFS: return "WebHDFS";
-    case RemoteEndpointType::HTTP: return "HTTP";
     case RemoteEndpointType::AZURE_BLOB_SHARED_KEY: return "Azure Blob with Shared Key";
     case RemoteEndpointType::AZURE_BLOB_OAUTH: return "Azure Blob with OAuth";
+    case RemoteEndpointType::WEBHDFS: return "WebHDFS";
+    case RemoteEndpointType::HTTP: return "HTTP";
     case RemoteEndpointType::AUTO: return "AUTO";
     default:
       KVIKIO_FAIL("Unknown RemoteEndpointType: " +
@@ -247,12 +248,10 @@ std::vector<RemoteEndpointType> const& get_default_allow_list()
   static std::vector const res{RemoteEndpointType::S3,
                                RemoteEndpointType::S3_PUBLIC,
                                RemoteEndpointType::S3_PRESIGNED_URL,
-                               RemoteEndpointType::WEBHDFS,
-                               RemoteEndpointType::HTTP,
-                               // TODO: Move these entries before HTTP once AUTO mode supports
-                               // Azure Blob URLs.
+                               RemoteEndpointType::AZURE_BLOB_OAUTH,
                                RemoteEndpointType::AZURE_BLOB_SHARED_KEY,
-                               RemoteEndpointType::AZURE_BLOB_OAUTH};
+                               RemoteEndpointType::WEBHDFS,
+                               RemoteEndpointType::HTTP};
   return res;
 }
 
@@ -272,14 +271,6 @@ std::unique_ptr<RemoteEndpoint> create_endpoint_from_type(std::string const& url
       if (!S3EndpointWithPresignedUrl::is_url_valid(url)) { return nullptr; }
       return std::make_unique<S3EndpointWithPresignedUrl>(url);
 
-    case RemoteEndpointType::WEBHDFS:
-      if (!WebHdfsEndpoint::is_url_valid(url)) { return nullptr; }
-      return std::make_unique<WebHdfsEndpoint>(url);
-
-    case RemoteEndpointType::HTTP:
-      if (!HttpEndpoint::is_url_valid(url)) { return nullptr; }
-      return std::make_unique<HttpEndpoint>(url);
-
     case RemoteEndpointType::AZURE_BLOB_SHARED_KEY:
       if (!AzureBlobSharedKeyEndpoint::is_url_valid(url)) { return nullptr; }
       return std::make_unique<AzureBlobSharedKeyEndpoint>(url);
@@ -288,43 +279,52 @@ std::unique_ptr<RemoteEndpoint> create_endpoint_from_type(std::string const& url
       if (!AzureBlobOAuthEndpoint::is_url_valid(url)) { return nullptr; }
       return std::make_unique<AzureBlobOAuthEndpoint>(url);
 
+    case RemoteEndpointType::WEBHDFS:
+      if (!WebHdfsEndpoint::is_url_valid(url)) { return nullptr; }
+      return std::make_unique<WebHdfsEndpoint>(url);
+
+    case RemoteEndpointType::HTTP:
+      if (!HttpEndpoint::is_url_valid(url)) { return nullptr; }
+      return std::make_unique<HttpEndpoint>(url);
+
     default: return nullptr;
   }
+}
+
+bool uses_credential(RemoteEndpointType type)
+{
+  return type == RemoteEndpointType::S3 || type == RemoteEndpointType::AZURE_BLOB_SHARED_KEY ||
+         type == RemoteEndpointType::AZURE_BLOB_OAUTH;
 }
 
 std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_endpoint_impl(
   std::string const& url,
   std::vector<RemoteEndpointType> const& allow_list,
-  bool probe_s3_connectivity)
+  bool probe_connectivity)
 {
   KVIKIO_EXPECT(
     detail::UrlParser::extract_component(url, CURLUPART_SCHEME, CURLU_NON_SUPPORT_SCHEME)
       .has_value(),
     "Missing scheme in URL.");
 
+  std::exception_ptr last_error;
   for (auto const& type : allow_list) {
     try {
       auto endpoint = create_endpoint_from_type(url, type);
       if (endpoint == nullptr) { continue; }
 
       std::optional<std::size_t> probed_nbytes = std::nullopt;
-      if (probe_s3_connectivity && type == RemoteEndpointType::S3) {
-        // Check connectivity for the credential-based S3 endpoint and reuse this size in
-        // RemoteHandle::open to avoid a second HEAD request.
+      if (probe_connectivity && uses_credential(type)) {
+        // RemoteHandle::open() reuses this size and therefore sends no second HEAD request.
         probed_nbytes = endpoint->get_file_size();
       }
       return {std::move(endpoint), probed_nbytes};
     } catch (...) {
-      // If the credential-based S3 endpoint cannot be used to access the URL, try using
-      // S3 public endpoint instead when it is in the allowlist.
-      if (type == RemoteEndpointType::S3 &&
-          std::find(allow_list.begin(), allow_list.end(), RemoteEndpointType::S3_PUBLIC) !=
-            allow_list.end()) {
-        return {std::make_unique<S3PublicEndpoint>(url), std::nullopt};
-      }
-      throw;
+      // This type is skipped. Its error is thrown below if no later type takes the URL.
+      last_error = std::current_exception();
     }
   }
+  if (last_error) { std::rethrow_exception(last_error); }
   KVIKIO_FAIL("Unsupported endpoint URL.", std::runtime_error);
 }
 }  // namespace

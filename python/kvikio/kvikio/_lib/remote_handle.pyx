@@ -25,6 +25,8 @@ cdef extern from "<kvikio/remote_handle.hpp>" namespace "kvikio" nogil:
         S3
         S3_PUBLIC
         S3_PRESIGNED_URL
+        AZURE_BLOB_SHARED_KEY
+        AZURE_BLOB_OAUTH
         WEBHDFS
         HTTP
     cdef cppclass cpp_RemoteEndpoint "kvikio::RemoteEndpoint":

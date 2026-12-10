@@ -14,6 +14,29 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def no_aws_or_azure_env_vars(monkeypatch):
+    """Start every test with none of the AWS and Azure environment variables set.
+
+    A test then sets only the variables it is about. Without this, a variable
+    that is already set on the machine that runs the tests could change a result.
+    """
+    for name in (
+        "AWS_DEFAULT_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_ENDPOINT_URL",
+        "AZURE_STORAGE_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
+        "AZURE_STORAGE_ACCESS_KEY",
+        "AZURE_STORAGE_KEY",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_ACCOUNT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def aws_env(monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
@@ -44,6 +67,25 @@ def test_infer_remote_endpoint_type(aws_env):
     )
 
 
+def test_infer_remote_endpoint_type_azure(monkeypatch):
+    url = "https://myaccount.blob.core.windows.net/mycontainer/myblob"
+
+    # A made-up account key. No request is sent. Therefore any valid base64 text
+    # works.
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "Zm9v")
+    assert (
+        kvikio.infer_remote_endpoint_type(url)
+        == kvikio.RemoteEndpointType.AZURE_BLOB_SHARED_KEY
+    )
+
+    # With a token set as well, OAuth is tried before Shared Key.
+    monkeypatch.setenv("AZURE_STORAGE_TOKEN", "made-up-token")
+    assert (
+        kvikio.infer_remote_endpoint_type(url)
+        == kvikio.RemoteEndpointType.AZURE_BLOB_OAUTH
+    )
+
+
 def test_infer_remote_endpoint_type_invalid_url():
     with pytest.raises(RuntimeError, match="Bad scheme"):
         kvikio.infer_remote_endpoint_type("example.com/path")
@@ -52,18 +94,13 @@ def test_infer_remote_endpoint_type_invalid_url():
         kvikio.infer_remote_endpoint_type("unsupported://example.com/path")
 
 
-def test_infer_remote_endpoint_type_throws_for_s3_url_without_region(monkeypatch):
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+def test_infer_remote_endpoint_type_throws_for_s3_url_without_region():
     with pytest.raises(ValueError, match="must provide `aws_region`"):
         kvikio.infer_remote_endpoint_type("s3://bucket-name/object-key-name")
 
 
 def test_infer_remote_endpoint_type_returns_s3_public_without_credentials(monkeypatch):
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
-    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     url = "s3://bucket-name/object-key-name"
     assert kvikio.infer_remote_endpoint_type(url) == kvikio.RemoteEndpointType.S3_PUBLIC
 
@@ -79,10 +116,9 @@ def test_infer_remote_endpoint_type_returns_s3_public_without_credentials(monkey
 
 
 def test_open_s3_public_with_endpoint_url_and_region(monkeypatch):
-    # Without the arguments below, these environment variables would give the URL
+    # Without the arguments below, this environment variable would give the URL
     # "https://bucket-name.s3.us-east-1.amazonaws.com/object-key-name".
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     url = "s3://bucket-name/object-key-name"
     expected_url = "http://127.0.0.1:9000/bucket-name/object-key-name"
     with kvikio.RemoteFile.open_s3_public(
