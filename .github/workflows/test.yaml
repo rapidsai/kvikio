@@ -26,7 +26,6 @@ permissions: {}
 
 jobs:
   cpp-tests:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -42,7 +41,8 @@ jobs:
       sha: ${{ inputs.sha }}
       matrix_type: nightly
   python-tests:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     permissions:
       actions: read
       contents: read
@@ -64,7 +64,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: read
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     with:
       build_type: ${{ inputs.build_type }}
@@ -74,7 +73,6 @@ jobs:
       script: ci/test_wheel.sh
       matrix_type: nightly
   conda-java-tests:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read

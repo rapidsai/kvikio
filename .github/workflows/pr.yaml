@@ -26,7 +26,6 @@ jobs:
       - wheel-cpp-build
       - wheel-python-build
       - wheel-python-tests
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -58,7 +57,6 @@ jobs:
           repo: ${{ github.repository }}
           target-branch: ${{ fromJSON(steps.get-pr-info.outputs.pr-info).base.ref }}
   changed-files:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -182,7 +180,6 @@ jobs:
           - '!java/**'
           - '!notebooks/**'
   checks:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -197,7 +194,6 @@ jobs:
       pre-commit-cache-read-only: true
   conda-cpp-build:
     needs: [build-details, checks]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -213,7 +209,6 @@ jobs:
       matrix_type: pull-request
   conda-cpp-tests:
     needs: [conda-cpp-build, changed-files]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -228,7 +223,6 @@ jobs:
       matrix_type: pull-request
   conda-java-tests:
     needs: conda-cpp-build
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -244,7 +238,6 @@ jobs:
       script: "ci/test_java.sh"
   conda-python-build:
     needs: [build-details, conda-cpp-build]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -261,7 +254,8 @@ jobs:
       matrix_type: pull-request
   conda-python-tests:
     needs: [conda-python-build, changed-files]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     permissions:
       actions: read
       contents: read
@@ -284,7 +278,6 @@ jobs:
       matrix_type: pull-request
   docs-build:
     needs: [docs-build-matrix, conda-python-build, changed-files]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -333,7 +326,6 @@ jobs:
       docs-projects: kvikio
       dry-run: true
   devcontainer:
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -356,7 +348,6 @@ jobs:
         sccache --show-adv-stats;
   wheel-cpp-build:
     needs: [build-details]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -375,7 +366,6 @@ jobs:
       matrix_type: pull-request
   wheel-python-build:
     needs: [build-details, wheel-cpp-build]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
@@ -395,7 +385,6 @@ jobs:
       matrix_type: pull-request
   wheel-python-tests:
     needs: [wheel-python-build, changed-files]
-    secrets: inherit # zizmor: ignore[secrets-inherit]
     permissions:
       actions: read
       contents: read
