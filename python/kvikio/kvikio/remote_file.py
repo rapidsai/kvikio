@@ -375,13 +375,32 @@ class RemoteFile:
         url : str
             The URL of the remote file. Supported formats include:
 
-            - S3 with credentials
-            - S3 for public access
-            - S3 presigned URL
-            - Azure Blob with Shared Key
-            - Azure Blob with OAuth
-            - WebHDFS
-            - HTTP/HTTPS
+            - S3 with credentials, and S3 for public access:
+
+              - "s3://<bucket>/<object>" or "s3a://<bucket>/<object>"
+              - "https://<bucket>.s3.<region>.amazonaws.com/<object>"
+              - "https://s3.<region>.amazonaws.com/<bucket>/<object>"
+
+              The two "https" forms are also accepted without ".<region>", and with
+              "s3-<region>" in place of "s3.<region>".
+
+            - S3 presigned URL: one of the "https" forms above, with a query that
+              contains "X-Amz-Algorithm" and "X-Amz-Signature".
+            - Azure Blob with Shared Key, and Azure Blob with OAuth. The URL has no
+              query:
+
+              - "https://<account>.blob.core.windows.net/<container>/<blob>"
+              - "https://<account>.dfs.core.windows.net/<container>/<blob>", the Data
+                Lake Storage URL
+              - "abfss://<container>@<account>.dfs.core.windows.net/<blob>", also with
+                the scheme "abfs" or with "blob" in place of "dfs"
+              - "az://<container>/<blob>", also with the scheme "adl", "azure", "abfs"
+                or "abfss". The account name comes from the environment variable
+                ``AZURE_STORAGE_ACCOUNT_NAME`` or ``AZURE_STORAGE_ACCOUNT``.
+
+            - WebHDFS: "http://<host>:<port>/webhdfs/v1/<path>" or the same with
+              "https"
+            - HTTP/HTTPS: any other URL that starts with "http://" or "https://"
         remote_endpoint_type : RemoteEndpointType, optional
             The type of remote endpoint. Default is :class:`RemoteEndpointType.AUTO`
             which automatically detects the endpoint type from the URL. Can be
