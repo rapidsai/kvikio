@@ -49,7 +49,7 @@ namespace {
  * is given or set in these environment variables, or if these environment variables have different
  * values.
  */
-std::string azure_url_to_http_url(std::string url, std::optional<std::string> account_name)
+std::string azure_url_to_https_url(std::string url, std::optional<std::string> account_name)
 {
   std::regex static const data_lake_pattern{R"(^https://([^./]+)\.dfs\.core\.windows\.net(/.*)$)",
                                             std::regex_constants::icase};
@@ -143,7 +143,7 @@ bool is_blob_url_valid(std::string const& url)
 {
   // A short form without an account gets the account from outside the URL. A valid stand-in
   // account lets this function check the rest of the URL. The constructors check the real account.
-  return parse_blob_url(azure_url_to_http_url(url, "account")).has_value();
+  return parse_blob_url(azure_url_to_https_url(url, "account")).has_value();
 }
 
 // The error message of both constructors for a URL that `parse_blob_url()` rejects.
@@ -158,7 +158,7 @@ AzureBlobSharedKeyEndpoint::AzureBlobSharedKeyEndpoint(std::string url,
                                                        std::optional<std::string> account_key,
                                                        std::optional<std::string> account_name)
   : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_SHARED_KEY},
-    _url{azure_url_to_http_url(std::move(url), std::move(account_name))}
+    _url{azure_url_to_https_url(std::move(url), std::move(account_name))}
 {
   KVIKIO_NVTX_FUNC_RANGE();
   auto blob_url = parse_blob_url(_url);
@@ -254,7 +254,7 @@ AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url,
                                                std::optional<std::string> token,
                                                std::optional<std::string> account_name)
   : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_OAUTH},
-    _url{azure_url_to_http_url(std::move(url), std::move(account_name))}
+    _url{azure_url_to_https_url(std::move(url), std::move(account_name))}
 {
   KVIKIO_NVTX_FUNC_RANGE();
   auto blob_url = parse_blob_url(_url);
