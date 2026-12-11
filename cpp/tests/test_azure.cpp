@@ -48,7 +48,7 @@ class AzureTest : public testing::Test {
 
 TEST_F(AzureTest, shared_key_is_url_valid_accepts_blob_urls)
 {
-  for (std::string const& url : {
+  for (auto const& url : {
          blob_url,
          // A blob name can contain `/`.
          std::string{"https://myaccount.blob.core.windows.net/mycontainer/mydir/myblob"},
@@ -59,20 +59,20 @@ TEST_F(AzureTest, shared_key_is_url_valid_accepts_blob_urls)
 
 TEST_F(AzureTest, shared_key_is_url_valid_rejects_other_urls)
 {
-  for (std::string const url : {
+  for (auto const& url : {
          // The scheme is not `https`.
-         "http://myaccount.blob.core.windows.net/mycontainer/myblob",
+         std::string{"http://myaccount.blob.core.windows.net/mycontainer/myblob"},
          // The URL has a query.
-         "https://myaccount.blob.core.windows.net/mycontainer/myblob?comp=list",
+         std::string{"https://myaccount.blob.core.windows.net/mycontainer/myblob?comp=list"},
          // The host is not `<account>.blob.core.windows.net`.
-         "https://example.com/mycontainer/myblob",
+         std::string{"https://example.com/mycontainer/myblob"},
          // The account name has fewer than 3 characters.
-         "https://ab.blob.core.windows.net/mycontainer/myblob",
+         std::string{"https://ab.blob.core.windows.net/mycontainer/myblob"},
          // The account name has a character other than a lowercase letter or a digit.
-         "https://my-account.blob.core.windows.net/mycontainer/myblob",
+         std::string{"https://my-account.blob.core.windows.net/mycontainer/myblob"},
          // The path has no blob name.
-         "https://myaccount.blob.core.windows.net/mycontainer",
-         "https://myaccount.blob.core.windows.net/mycontainer/",
+         std::string{"https://myaccount.blob.core.windows.net/mycontainer"},
+         std::string{"https://myaccount.blob.core.windows.net/mycontainer/"},
        }) {
     EXPECT_FALSE(AzureBlobSharedKeyEndpoint::is_url_valid(url)) << url;
   }
@@ -155,16 +155,16 @@ TEST_F(AzureTest, open_with_oauth_type)
 TEST_F(AzureTest, other_url_forms_become_https_blob_urls)
 {
   std::string const account_name{"myaccount"};
-  for (std::string const url : {"az://mycontainer/myblob",
-                                "adl://mycontainer/myblob",
-                                "azure://mycontainer/myblob",
-                                "abfs://mycontainer/myblob",
-                                "abfss://mycontainer/myblob"}) {
+  for (auto const& url : {std::string{"az://mycontainer/myblob"},
+                          std::string{"adl://mycontainer/myblob"},
+                          std::string{"azure://mycontainer/myblob"},
+                          std::string{"abfs://mycontainer/myblob"},
+                          std::string{"abfss://mycontainer/myblob"}}) {
     EXPECT_EQ(AzureBlobOAuthEndpoint(url, access_token, account_name).str(), blob_url) << url;
   }
 
   // These URLs have an account. Therefore the account name "otheraccount" is ignored.
-  for (std::string const url : {
+  for (auto const& url : {
          blob_url,
          std::string{"https://myaccount.dfs.core.windows.net/mycontainer/myblob"},
          std::string{"abfss://mycontainer@myaccount.dfs.core.windows.net/myblob"},
@@ -178,14 +178,14 @@ TEST_F(AzureTest, other_url_forms_become_https_blob_urls)
   EXPECT_TRUE(AzureBlobSharedKeyEndpoint::is_url_valid(short_url));
   EXPECT_TRUE(AzureBlobOAuthEndpoint::is_url_valid(short_url));
 
-  for (std::string const url : {
+  for (auto const& url : {
          // The path has no blob name.
-         "az://mycontainer",
-         "az://mycontainer/",
+         std::string{"az://mycontainer"},
+         std::string{"az://mycontainer/"},
          // The URL has a query.
-         "az://mycontainer/myblob?comp=list",
+         std::string{"az://mycontainer/myblob?comp=list"},
          // The account name has a character other than a lowercase letter or a digit.
-         "abfss://mycontainer@my-account.dfs.core.windows.net/myblob",
+         std::string{"abfss://mycontainer@my-account.dfs.core.windows.net/myblob"},
        }) {
     EXPECT_FALSE(AzureBlobOAuthEndpoint::is_url_valid(url)) << url;
   }
