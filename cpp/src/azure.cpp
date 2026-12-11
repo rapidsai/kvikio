@@ -32,6 +32,66 @@ namespace kvikio {
 
 namespace {
 
+/**
+ * @brief Convert an Azure Blob URL of any form listed in
+ * `AzureBlobSharedKeyEndpoint::is_url_valid()` into the form
+ * `https://<account>.blob.core.windows.net/<container>/<blob>`.
+ *
+ * Upper case in the scheme and in `blob.core.windows.net` or `dfs.core.windows.net` becomes lower
+ * case. The account, the container and the blob are kept as given.
+ *
+ * Both `abfs` and `abfss` become HTTPS. The Hadoop ABFS driver, where these schemes come from, also
+ * uses HTTPS for `abfs` by default.
+ *
+ * @param url A URL. A URL that has none of these forms is returned unchanged.
+ * @param account_name The storage account name. If nullopt, the value of the
+ * `AZURE_STORAGE_ACCOUNT_NAME` or `AZURE_STORAGE_ACCOUNT` environment variable is used.
+ * @return The https URL.
+ * @exception std::invalid_argument if `url` is a short form without an account and no account name
+ * is given or set in these environment variables, or if these environment variables have different
+ * values.
+ */
+std::string azure_url_to_https_url(std::string url, std::optional<std::string> account_name)
+{
+  // https://<account>.blob.core.windows.net/<container>/<blob>
+  std::regex static const https_url_pattern{
+    R"(^https://([^./]+)\.(?:blob|dfs)\.core\.windows\.net(/.*)$)", std::regex_constants::icase};
+
+  // abfss://<container>@<account>.dfs.core.windows.net/<blob>
+  std::regex static const short_form_with_account_pattern{
+    R"(^(?:az|abfss?)://([^/@]+)@([^./]+)\.(?:blob|dfs)\.core\.windows\.net(/.*)$)",
+    std::regex_constants::icase};
+
+  // abfss://<container>/<blob>
+  std::regex static const short_form_without_account_pattern{
+    R"(^(?:az|adl|azure|abfss?)://([^/@]+)(/.*)$)", std::regex_constants::icase};
+
+  std::smatch match;
+  if (std::regex_match(url, match, https_url_pattern)) {
+    return std::format("https://{}.blob.core.windows.net{}", match[1].str(), match[2].str());
+  }
+  if (std::regex_match(url, match, short_form_with_account_pattern)) {
+    return std::format(
+      "https://{}.blob.core.windows.net/{}{}", match[2].str(), match[1].str(), match[3].str());
+  }
+  if (std::regex_match(url, match, short_form_without_account_pattern)) {
+    if (!account_name.has_value()) {
+      auto [env_var_name, env_account_name, is_set] =
+        getenv_or({"AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT"}, std::string{});
+      KVIKIO_EXPECT(is_set,
+                    "Azure Blob: must provide `account_name` for a URL without an account if "
+                    "neither AZURE_STORAGE_ACCOUNT_NAME nor AZURE_STORAGE_ACCOUNT is set.",
+                    std::invalid_argument);
+      account_name = std::move(env_account_name);
+    }
+    return std::format("https://{}.blob.core.windows.net/{}{}",
+                       account_name.value(),
+                       match[1].str(),
+                       match[2].str());
+  }
+  return url;
+}
+
 /// The parts of an Azure Blob URL that the Azure Blob endpoints need.
 struct BlobUrl {
   std::string encoded_url;
@@ -44,7 +104,7 @@ struct BlobUrl {
  *
  * @param url A URL.
  * @return The parts of `url`, or std::nullopt if `url` does not have the form
- * `https://<account>.blob.core.windows.net/<container>/<blob>` or if it has a query.
+ * `https://<account>.blob.core.windows.net/<container>/<blob>` or if it has a query or a port.
  */
 std::optional<BlobUrl> parse_blob_url(std::string const& url)
 {
@@ -58,8 +118,9 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
   // A URL with a query is rejected. `detail::azure_shared_key_headers()` can't sign a query.
   // `AzureBlobOAuthEndpoint` could send one, but rejects it to keep the URL rules of the two
   // endpoints identical.
+  // A URL with a port is rejected too. Azure Blob Storage serves `https` on the default port.
   if (components.scheme != "https" || !components.host.has_value() ||
-      !components.path.has_value() || components.query.has_value()) {
+      !components.path.has_value() || components.query.has_value() || components.port.has_value()) {
     return std::nullopt;
   }
 
@@ -81,18 +142,38 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
                  .encoded_path = std::move(encoded_path)};
 }
 
+/**
+ * @brief Whether a URL is valid for the Azure Blob endpoints.
+ *
+ * @param url A URL.
+ * @return Boolean answer.
+ */
+bool is_blob_url_valid(std::string const& url)
+{
+  // Pass in a stand-in account name in case the URL takes the short form which lacks the account
+  // field.
+  return parse_blob_url(azure_url_to_https_url(url, "account")).has_value();
+}
+
+constexpr char const* invalid_blob_url_message =
+  "Invalid Azure Blob URL. It must have no query, no port, and one of these forms: "
+  "https://<account>.blob.core.windows.net/<container>/<blob>, "
+  "https://<account>.dfs.core.windows.net/<container>/<blob>, "
+  "abfss://<container>/<blob> (or with the scheme abfs, az, adl or azure), "
+  "abfss://<container>@<account>.dfs.core.windows.net/<blob> (or with the scheme abfs or az, or "
+  "with blob in place of dfs). An account name has 3 to 24 lowercase letters and digits.";
+
 }  // namespace
 
 AzureBlobSharedKeyEndpoint::AzureBlobSharedKeyEndpoint(std::string url,
-                                                       std::optional<std::string> account_key)
-  : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_SHARED_KEY}, _url{std::move(url)}
+                                                       std::optional<std::string> account_key,
+                                                       std::optional<std::string> account_name)
+  : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_SHARED_KEY},
+    _url{azure_url_to_https_url(std::move(url), std::move(account_name))}
 {
   KVIKIO_NVTX_FUNC_RANGE();
   auto blob_url = parse_blob_url(_url);
-  KVIKIO_EXPECT(blob_url.has_value(),
-                "Invalid Azure Blob URL. It must have the form "
-                "https://<account>.blob.core.windows.net/<container>/<blob>, with no query.",
-                std::invalid_argument);
+  KVIKIO_EXPECT(blob_url.has_value(), invalid_blob_url_message, std::invalid_argument);
   _encoded_url  = std::move(blob_url->encoded_url);
   _account      = std::move(blob_url->account);
   _encoded_path = std::move(blob_url->encoded_path);
@@ -172,23 +253,23 @@ void AzureBlobSharedKeyEndpoint::setup_range_request(CurlHandle& curl,
 bool AzureBlobSharedKeyEndpoint::is_url_valid(std::string const& url) noexcept
 {
   try {
-    return parse_blob_url(url).has_value();
+    return is_blob_url_valid(url);
   } catch (...) {
-    // `parse_blob_url()` returns std::nullopt for a URL that libcurl cannot parse. In theory it may
-    // throw `std::regex_error` or `std::bad_alloc`.
+    // `parse_blob_url()` returns std::nullopt for a URL that libcurl cannot parse. In theory
+    // `is_blob_url_valid()` may throw `std::regex_error` or `std::bad_alloc`.
     return false;
   }
 }
 
-AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url, std::optional<std::string> token)
-  : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_OAUTH}, _url{std::move(url)}
+AzureBlobOAuthEndpoint::AzureBlobOAuthEndpoint(std::string url,
+                                               std::optional<std::string> token,
+                                               std::optional<std::string> account_name)
+  : RemoteEndpoint{RemoteEndpointType::AZURE_BLOB_OAUTH},
+    _url{azure_url_to_https_url(std::move(url), std::move(account_name))}
 {
   KVIKIO_NVTX_FUNC_RANGE();
   auto blob_url = parse_blob_url(_url);
-  KVIKIO_EXPECT(blob_url.has_value(),
-                "Invalid Azure Blob URL. It must have the form "
-                "https://<account>.blob.core.windows.net/<container>/<blob>, with no query.",
-                std::invalid_argument);
+  KVIKIO_EXPECT(blob_url.has_value(), invalid_blob_url_message, std::invalid_argument);
   _encoded_url = std::move(blob_url->encoded_url);
 
   auto const access_token = detail::unwrap_or_env(
@@ -233,10 +314,10 @@ void AzureBlobOAuthEndpoint::setup_range_request(CurlHandle& curl,
 bool AzureBlobOAuthEndpoint::is_url_valid(std::string const& url) noexcept
 {
   try {
-    return parse_blob_url(url).has_value();
+    return is_blob_url_valid(url);
   } catch (...) {
-    // `parse_blob_url()` returns std::nullopt for a URL that libcurl cannot parse. In theory it may
-    // throw `std::regex_error` or `std::bad_alloc`.
+    // `parse_blob_url()` returns std::nullopt for a URL that libcurl cannot parse. In theory
+    // `is_blob_url_valid()` may throw `std::regex_error` or `std::bad_alloc`.
     return false;
   }
 }

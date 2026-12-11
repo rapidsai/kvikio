@@ -1,7 +1,7 @@
 Remote File
 ===========
 
-KvikIO provides direct access to remote files, including AWS S3, WebHDFS, and generic HTTP/HTTPS.
+KvikIO provides direct access to remote files, including AWS S3, Azure Blob Storage, WebHDFS, and generic HTTP/HTTPS.
 
 Example
 -------

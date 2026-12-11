@@ -127,8 +127,9 @@ class RemoteHandleTest : public testing::Test {
         // Test unified interface
         {
           // Here we pass the 1-byte argument to RemoteHandle::open. For all endpoints except
-          // kvikio::RemoteEndpointType::S3 in AUTO mode, this prevents querying the file size and
-          // sending requests to the server, thus allowing us to use dummy URLs for testing.
+          // kvikio::RemoteEndpointType::S3 and the two Azure Blob types in AUTO mode, this prevents
+          // querying the file size and sending requests to the server, thus allowing us to use
+          // dummy URLs for testing.
           // For kvikio::RemoteEndpointType::S3 with AUTO, RemoteHandle::open sends a HEAD request
           // as a connectivity check (and reuses that size when nbytes is not provided). It will
           // fail on the syntactically valid dummy URL, and kvikio::RemoteEndpointType::S3_PUBLIC
@@ -163,6 +164,13 @@ class RemoteHandleTest : public testing::Test {
   }
 
   std::vector<std::pair<std::string, kvikio::RemoteEndpointType>> _sample_urls;
+
+ private:
+  kvikio::test::EnvVarContext _no_aws_env_vars{{"AWS_DEFAULT_REGION", std::nullopt},
+                                               {"AWS_ACCESS_KEY_ID", std::nullopt},
+                                               {"AWS_SECRET_ACCESS_KEY", std::nullopt},
+                                               {"AWS_SESSION_TOKEN", std::nullopt},
+                                               {"AWS_ENDPOINT_URL", std::nullopt}};
 };
 
 TEST_F(RemoteHandleTest, s3_endpoint_constructor)
@@ -188,8 +196,7 @@ TEST_F(RemoteHandleTest, s3_endpoints_accept_s3_and_s3a_urls)
 {
   kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
                                           {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
-                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"},
-                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secret_access_key"}};
   std::string const expected_url{"https://bucket-name.s3.my-region.amazonaws.com/object-key-name"};
   for (std::string const url :
        {"s3://bucket-name/object-key-name", "s3a://bucket-name/object-key-name"}) {
@@ -423,18 +430,13 @@ TEST_F(RemoteHandleTest, test_infer_remote_endpoint_type)
 
 TEST_F(RemoteHandleTest, infer_remote_endpoint_type_throws_for_s3_url_without_region)
 {
-  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", std::nullopt},
-                                          {"AWS_ENDPOINT_URL", std::nullopt}};
   EXPECT_THAT([] { kvikio::infer_remote_endpoint_type("s3://bucket-name/object-key-name"); },
               ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `aws_region`")));
 }
 
 TEST_F(RemoteHandleTest, infer_remote_endpoint_type_returns_s3_public_without_credentials)
 {
-  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"},
-                                          {"AWS_ACCESS_KEY_ID", std::nullopt},
-                                          {"AWS_SECRET_ACCESS_KEY", std::nullopt},
-                                          {"AWS_ENDPOINT_URL", std::nullopt}};
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my-region"}};
   std::string const url{"s3://bucket-name/object-key-name"};
   EXPECT_EQ(kvikio::infer_remote_endpoint_type(url), kvikio::RemoteEndpointType::S3_PUBLIC);
 
