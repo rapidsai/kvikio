@@ -387,15 +387,15 @@ class RemoteFile:
             - S3 presigned URL: one of the "https" forms above, with a query that
               contains "X-Amz-Algorithm" and "X-Amz-Signature".
             - Azure Blob with Shared Key, and Azure Blob with OAuth. The URL has no
-              query:
+              query and no port:
 
               - "https://<account>.blob.core.windows.net/<container>/<blob>"
               - "https://<account>.dfs.core.windows.net/<container>/<blob>", the Data
                 Lake Storage URL
               - "abfss://<container>@<account>.dfs.core.windows.net/<blob>", also with
-                the scheme "abfs" or with "blob" in place of "dfs"
-              - "az://<container>/<blob>", also with the scheme "adl", "azure", "abfs"
-                or "abfss". The account name comes from the environment variable
+                the scheme "abfs" or "az", or with "blob" in place of "dfs"
+              - "abfss://<container>/<blob>", also with the scheme "abfs", "az", "adl"
+                or "azure". The account name comes from the environment variable
                 ``AZURE_STORAGE_ACCOUNT_NAME`` or ``AZURE_STORAGE_ACCOUNT``.
 
             - WebHDFS: "http://<host>:<port>/webhdfs/v1/<path>" or the same with

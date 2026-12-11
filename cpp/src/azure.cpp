@@ -33,10 +33,12 @@ namespace kvikio {
 namespace {
 
 /**
- * @brief Turn an Azure Blob URL of another form into the form
+ * @brief Convert an Azure Blob URL of any form listed in
+ * `AzureBlobSharedKeyEndpoint::is_url_valid()` into the form
  * `https://<account>.blob.core.windows.net/<container>/<blob>`.
  *
- * `AzureBlobSharedKeyEndpoint::is_url_valid()` lists the other forms.
+ * Upper case in the scheme and in `blob.core.windows.net` or `dfs.core.windows.net` becomes lower
+ * case. The account, the container and the blob are kept as given.
  *
  * Both `abfs` and `abfss` become HTTPS. The Hadoop ABFS driver, where these schemes come from, also
  * uses HTTPS for `abfs` by default.
@@ -51,22 +53,28 @@ namespace {
  */
 std::string azure_url_to_https_url(std::string url, std::optional<std::string> account_name)
 {
-  std::regex static const data_lake_pattern{R"(^https://([^./]+)\.dfs\.core\.windows\.net(/.*)$)",
-                                            std::regex_constants::icase};
-  std::regex static const abfs_url_with_account_pattern{
-    R"(^abfss?://([^/@]+)@([^./]+)\.(?:dfs|blob)\.core\.windows\.net(/.*)$)",
+  // https://<account>.blob.core.windows.net/<container>/<blob>
+  std::regex static const https_url_pattern{
+    R"(^https://([^./]+)\.(?:blob|dfs)\.core\.windows\.net(/.*)$)", std::regex_constants::icase};
+
+  // abfss://<container>@<account>.dfs.core.windows.net/<blob>
+  std::regex static const short_form_with_account_pattern{
+    R"(^(?:az|abfss?)://([^/@]+)@([^./]+)\.(?:blob|dfs)\.core\.windows\.net(/.*)$)",
     std::regex_constants::icase};
-  std::regex static const url_without_account_pattern{
+
+  // abfss://<container>/<blob>
+  std::regex static const short_form_without_account_pattern{
     R"(^(?:az|adl|azure|abfss?)://([^/@]+)(/.*)$)", std::regex_constants::icase};
+
   std::smatch match;
-  if (std::regex_match(url, match, data_lake_pattern)) {
+  if (std::regex_match(url, match, https_url_pattern)) {
     return std::format("https://{}.blob.core.windows.net{}", match[1].str(), match[2].str());
   }
-  if (std::regex_match(url, match, abfs_url_with_account_pattern)) {
+  if (std::regex_match(url, match, short_form_with_account_pattern)) {
     return std::format(
       "https://{}.blob.core.windows.net/{}{}", match[2].str(), match[1].str(), match[3].str());
   }
-  if (std::regex_match(url, match, url_without_account_pattern)) {
+  if (std::regex_match(url, match, short_form_without_account_pattern)) {
     if (!account_name.has_value()) {
       auto [env_var_name, env_account_name, is_set] =
         getenv_or({"AZURE_STORAGE_ACCOUNT_NAME", "AZURE_STORAGE_ACCOUNT"}, std::string{});
@@ -96,7 +104,7 @@ struct BlobUrl {
  *
  * @param url A URL.
  * @return The parts of `url`, or std::nullopt if `url` does not have the form
- * `https://<account>.blob.core.windows.net/<container>/<blob>` or if it has a query.
+ * `https://<account>.blob.core.windows.net/<container>/<blob>` or if it has a query or a port.
  */
 std::optional<BlobUrl> parse_blob_url(std::string const& url)
 {
@@ -110,8 +118,9 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
   // A URL with a query is rejected. `detail::azure_shared_key_headers()` can't sign a query.
   // `AzureBlobOAuthEndpoint` could send one, but rejects it to keep the URL rules of the two
   // endpoints identical.
+  // A URL with a port is rejected too. Azure Blob Storage serves `https` on the default port.
   if (components.scheme != "https" || !components.host.has_value() ||
-      !components.path.has_value() || components.query.has_value()) {
+      !components.path.has_value() || components.query.has_value() || components.port.has_value()) {
     return std::nullopt;
   }
 
@@ -141,16 +150,18 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
  */
 bool is_blob_url_valid(std::string const& url)
 {
-  // A short form without an account gets the account from outside the URL. A valid stand-in
-  // account lets this function check the rest of the URL. The constructors check the real account.
+  // Pass in a stand-in account name in case the URL takes the short form which lacks the account
+  // field.
   return parse_blob_url(azure_url_to_https_url(url, "account")).has_value();
 }
 
-// The error message of both constructors for a URL that `parse_blob_url()` rejects.
 constexpr char const* invalid_blob_url_message =
-  "Invalid Azure Blob URL. It must have the form "
-  "https://<account>.blob.core.windows.net/<container>/<blob> with no query, or another form "
-  "listed in is_url_valid(). An account name has 3 to 24 lowercase letters and digits.";
+  "Invalid Azure Blob URL. It must have no query, no port, and one of these forms: "
+  "https://<account>.blob.core.windows.net/<container>/<blob>, "
+  "https://<account>.dfs.core.windows.net/<container>/<blob>, "
+  "abfss://<container>/<blob> (or with the scheme abfs, az, adl or azure), "
+  "abfss://<container>@<account>.dfs.core.windows.net/<blob> (or with the scheme abfs or az, or "
+  "with blob in place of dfs). An account name has 3 to 24 lowercase letters and digits.";
 
 }  // namespace
 

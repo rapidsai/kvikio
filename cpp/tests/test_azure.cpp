@@ -173,8 +173,6 @@ TEST_F(AzureTest, other_url_forms_become_https_blob_urls)
     EXPECT_EQ(AzureBlobOAuthEndpoint(url, access_token, "otheraccount").str(), blob_url) << url;
   }
 
-  // Both endpoints turn a URL into the https form with the same function. Therefore one short
-  // form is enough for the Shared Key endpoint, and for `is_url_valid()` of each endpoint.
   std::string const short_url{"az://mycontainer/myblob"};
   EXPECT_EQ(AzureBlobSharedKeyEndpoint(short_url, account_key, account_name).str(), blob_url);
   EXPECT_TRUE(AzureBlobSharedKeyEndpoint::is_url_valid(short_url));

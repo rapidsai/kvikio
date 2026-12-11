@@ -16,11 +16,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def no_aws_or_azure_env_vars(monkeypatch):
-    """Start every test with none of the AWS and Azure environment variables set.
-
-    A test then sets only the variables it is about. Without this, a variable
-    that is already set on the machine that runs the tests could change a result.
-    """
+    """Start every test with none of the AWS and Azure environment variables set."""
     for name in (
         "AWS_DEFAULT_REGION",
         "AWS_ACCESS_KEY_ID",
