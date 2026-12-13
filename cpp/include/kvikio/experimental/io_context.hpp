@@ -1,0 +1,293 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <concepts>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+#include <cuda.h>
+
+#include <kvikio/experimental/detail/async.hpp>
+#include <kvikio/experimental/io_types.hpp>
+#include <kvikio/shim/utils.hpp>
+
+/**
+ * @file io_context.hpp
+ * @brief Low-level asynchronous I/O API (`kvikio::experimental`).
+ *
+ * Operations return move-only lazy stdexec senders: calls validate synchronously and submit no
+ * work until connected and started; destroying an unstarted sender or operation state has no side
+ * effects and never dereferences borrowed arrays or data buffers. Validation/unsupported errors
+ * throw synchronously (`std::invalid_argument`, `std::system_error`, `NotImplementedError`);
+ * post-`start()` failures complete via `set_error`. I/O senders observe the receiver's
+ * `stop_token` and complete with `set_stopped` after in-flight I/O drains (`close()` is not
+ * cancellable). Unstarted senders created before `close()` complete with `set_stopped` if started
+ * afterwards.
+ *
+ * Lifetimes & allocation budget:
+ * - Single-slice `read()`/`write()` copy the slice struct by value; `batch_read()`, `write(span)`,
+ *   and `ReadSlice::host_chunks` borrow backing arrays without copying. If started, keep borrowed
+ *   arrays (original address, unmodified), `IoContext`, `user_data`, CUDA streams, and target
+ *   buffers alive until terminal completion (see `batch_read()` for early host-chunk reuse on
+ *   local `io_uring`). Senders retain the opened `IoObject` state, so external handles may be
+ *   dropped after the call. Use `stdexec::let_value` when returning senders over local arrays.
+ * - On local `io_uring`, single reads and scatter `batch_read()` ops up to 16 chunks (without
+ *   `> 1 GiB` contiguous chunk-ready tracking) perform zero heap allocations across call, connect,
+ *   stop subscription, start, and completion (including short-read resumption). Wider scatter ops
+ *   grow per-slot `iovec` storage once up to `IOV_MAX`; `> 1 GiB` contiguous slices with
+ *   `on_chunk_ready` allocate one per-batch atomic counter array at call time.
+ *
+ * @warning Inline callbacks (`set_value`, `set_error`, `set_stopped`, `ReadyChunkCallback`, and
+ * inline continuations) run on a reactor worker thread or on the submitting thread (empty reads,
+ * pre-stopped, synchronous rejections, already-drained `close()`). Never block, run heavy CPU
+ * work, destroy this `IoContext` (or drop its last owner), or synchronously wait on it inside any
+ * inline callback; asynchronously starting `close()` and self-destroying the current operation
+ * state at terminal completion are supported. Use `stdexec::continues_on(...)` before blocking or
+ * destroying the context.
+ *
+ * Current capability matrix (experimental — names and signatures may change):
+ * - Implemented: local `io_uring` read-only `open()`, host `read()`/`batch_read()`
+ *   (`DirectIoPolicy::AUTO` only; use `IoUringOptions::use_direct_io = false` for buffered reads),
+ *   `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback, `stop_token`, `close()`.
+ * - Not yet implemented (`NotImplementedError`): GPU `device_buffer` reads, `HostStagingOptions`
+ *   pools, `reactor_groups`, writable `open()`, `write()`, `flush()`, per-request `DirectIoPolicy`
+ *   overrides, `POSIX_LIBCURL`, and remote URI schemes.
+ */
+
+namespace kvikio::experimental {
+
+namespace detail {
+class ObjectImpl;
+class IoContextImpl;
+struct IoContextAccess;
+}  // namespace detail
+
+/**
+ * @brief Options of an `IoContext`, fixed for its lifetime.
+ */
+struct IoContextOptions {
+  TransportPolicy transport{TransportPolicy::PREFER_IO_URING};  ///< transport selection policy
+  IoUringOptions io_uring{};                                    ///< local io_uring settings
+  HostStagingOptions host_staging{};                            ///< default host staging settings
+  /// Reactors per GPU; empty: `io_uring.num_reactors` reactors shared by all I/O.
+  std::vector<ReactorGroup> reactor_groups{};
+  /// Where blocking I/O runs; KvikIO's default I/O scheduler when unset.
+  std::optional<stdexec::task_scheduler> scheduler{};
+};
+
+/**
+ * @brief Options of `IoContext::read` and `IoContext::batch_read`.
+ */
+struct ReadOptions {
+  IoPriority priority{IoPriority::AUTO};  ///< request queue priority
+  /// Scheduler for blocking I/O (defaults to the context's scheduler; unused by non-blocking
+  /// transports).
+  std::optional<stdexec::task_scheduler> scheduler{};
+  DirectIoPolicy direct_io{DirectIoPolicy::AUTO};  ///< direct I/O vs page-cache policy
+  GdsPolicy gds{GdsPolicy::AUTO};                  ///< GPUDirect Storage policy
+  /// CUDA stream for device transfers (null = legacy default stream; ignored for host-only I/O).
+  /// `CU_STREAM_PER_THREAD` binds on the `start()` thread; pass an explicit stream across threads.
+  CUstream stream{nullptr};
+  /// Target GPU device ID (-1 resolves from the device pointer; ignored for host-only I/O).
+  int device_id{-1};
+};
+
+/**
+ * @brief Options of `IoContext::write`.
+ */
+struct WriteOptions {
+  IoPriority priority{IoPriority::AUTO};  ///< request queue priority
+  /// Scheduler override for blocking transports (inherits context scheduler when unset).
+  std::optional<stdexec::task_scheduler> scheduler{};
+  DirectIoPolicy direct_io{DirectIoPolicy::AUTO};  ///< direct I/O vs page-cache policy
+  GdsPolicy gds{GdsPolicy::AUTO};                  ///< GPUDirect Storage policy
+  /// Follow the write with one `fdatasync` before reporting success.
+  bool flush{false};
+  /// CUDA stream for device transfers (same semantics as `ReadOptions::stream`).
+  CUstream stream{nullptr};
+  /// Source GPU device ID (-1 resolves from the device pointer; ignored for host-only I/O).
+  int device_id{-1};
+};
+
+/// Lazy sender of the byte count of a read or a write.
+using BytesSender = detail::BasicSender<std::size_t,
+                                        detail::BytesRequestDesc,
+                                        detail::bytes_inline_op_size,
+                                        &detail::AsyncOp::start_bytes>;
+/// Lazy sender of the end of a `close()` drain or a `flush()`.
+using DoneSender = detail::BasicSender<void, std::monostate, 0, &detail::AsyncOp::start_done>;
+
+/**
+ * @brief Handle to an object opened by an `IoContext`.
+ *
+ * Cheap to copy; all copies refer to the same open. Bound to the `IoContext` that opened it:
+ * passing an `IoObject` to a different `IoContext` throws `std::invalid_argument` (metadata
+ * queries such as `size()`, `identity()`, and `path()` remain valid even after the owning context
+ * closes).
+ */
+class KVIKIO_EXPORT IoObject {
+ public:
+  /// Construct an empty handle.
+  IoObject() noexcept = default;
+
+  /**
+   * @brief The known length in bytes: the length at open for a read-only object, and the largest
+   * end of a completed write for a writable one.
+   */
+  [[nodiscard]] std::size_t size() const noexcept;
+
+  /// Whether the object was opened for writing.
+  [[nodiscard]] bool writable() const noexcept;
+
+  /**
+   * @brief Opaque binary identity token captured at open (may contain NUL bytes; use `.size()`,
+   * not C-string APIs). Empty if not reusable across opens (writable, weak/missing ETag, or empty).
+   *
+   * Valid while this `IoObject` (or any copy) lives: use for zero-copy lookup/hashing, and copy
+   * into a `std::string` if a cache entry outlives the handle. For local read-only files this is an
+   * open-time metadata snapshot (`device`, `inode`, `size`, `ctime`) — reads do not re-validate
+   * against external in-place overwrites of the same inode.
+   */
+  [[nodiscard]] std::string_view identity() const noexcept;
+
+  /// The normalized object path (for local files, with any `file:` URI scheme stripped and
+  /// percent-decoded); empty for a default-constructed `IoObject`. Valid while this `IoObject`
+  /// (or any copy) lives.
+  [[nodiscard]] std::string_view path() const noexcept;
+
+  /// Whether this handle names an opened object.
+  explicit operator bool() const noexcept { return _impl != nullptr; }
+
+ private:
+  friend class IoContext;
+  friend class detail::IoContextImpl;
+  IoObject(std::shared_ptr<detail::ObjectImpl const> impl, std::uint64_t owner_id) noexcept;
+
+  std::shared_ptr<detail::ObjectImpl const> _impl;
+  std::uint64_t _owner_id{0};
+};
+
+/**
+ * @brief Context for the low-level asynchronous I/O API.
+ *
+ * Owns its transport resources (threads, rings, host staging). Thread-safe across concurrent calls;
+ * serves any number of opened objects and multiple independent contexts may coexist.
+ */
+class KVIKIO_EXPORT IoContext {
+ public:
+  /**
+   * @brief Select and start the transport.
+   *
+   * @param options Transport, reactor, staging, and scheduler configuration.
+   * @throws std::invalid_argument for invalid options.
+   * @throws std::system_error if the selected transport is unavailable (e.g. `EPERM`, `ENOSYS`, or
+   * `ENOTSUP` when built without io_uring).
+   * @throws NotImplementedError for options not yet implemented.
+   */
+  explicit IoContext(IoContextOptions options = {});
+
+  /**
+   * @brief Close the context and wait for all in-flight I/O and worker threads to drain.
+   *
+   * Wait can be indefinite if the kernel never confirms completion. Must not be called from this
+   * context's worker threads or any inline completion callback (see file-level `@warning`).
+   */
+  ~IoContext();
+
+  IoContext(IoContext const&)            = delete;
+  IoContext& operator=(IoContext const&) = delete;
+  IoContext(IoContext&&)                 = delete;
+  IoContext& operator=(IoContext&&)      = delete;
+
+  /// The transport the context selected.
+  [[nodiscard]] TransportKind transport() const noexcept;
+
+  /**
+   * @brief Open a local regular file (bare path or strict `file:` URI) bound to this `IoContext`.
+   *
+   * Read-only opens keep reading the original inode after path rename/replacement. Bare paths are
+   * not percent-decoded; `file:` URIs require an absolute path, empty or `localhost` authority, and
+   * percent-encoding for characters outside RFC 3986 path grammar (including spaces, `?`, `#`).
+   *
+   * @throws std::system_error with open errno (`ENOENT`, `EACCES`, ...) or `EINVAL` for
+   * non-regular files / invalid `file:` URIs.
+   * @throws NotImplementedError for writable opens or remote URI schemes.
+   */
+  [[nodiscard]] IoObject open(std::string_view path, OpenOptions const& options = {});
+
+  /**
+   * @brief Read one contiguous slice of `object` (copies `slice` by value; rejects `host_chunks`).
+   *
+   * Exact read: completes with `slice.range.size`, throws `std::invalid_argument` if past `size()`,
+   * and fails with `EIO` on post-open truncation. Empty ranges at or before `size()` return 0.
+   */
+  [[nodiscard]] BytesSender read(IoObject const& object,
+                                 ReadSlice const& slice,
+                                 ReadOptions const& options = {});
+
+  /**
+   * @brief Read several exact ranges of `object` at once, borrowing `slices` and `host_chunks`.
+   *
+   * Rejects rvalue non-`borrowed_range` containers at compile time. Any slice past `size()` throws
+   * for the whole batch; an empty batch completes with 0. See `ReadyChunkCallback` for
+   * `on_chunk_ready` invocation order and early host-chunk reuse semantics on local `io_uring`.
+   */
+  [[nodiscard]] BytesSender batch_read(IoObject const& object,
+                                       std::span<ReadSlice const> slices,
+                                       ReadOptions const& options        = {},
+                                       ReadyChunkCallback on_chunk_ready = {});
+
+  /// Reject rvalue owning containers whose `ReadSlice` storage would dangle before completion.
+  template <std::ranges::contiguous_range Range>
+  requires(!std::ranges::borrowed_range<Range> &&
+           std::same_as<std::remove_cv_t<std::ranges::range_value_t<Range>>, ReadSlice>) BytesSender
+    batch_read(IoObject const&, Range&&, ReadOptions const& = {}, ReadyChunkCallback = {}) = delete;
+
+  /// Write one slice (copied by value) to a writable `object`.
+  [[nodiscard]] BytesSender write(IoObject const& object,
+                                  WriteSlice const& slice,
+                                  WriteOptions const& options = {});
+
+  /// Write non-overlapping `slices` (borrowed until completion) to a writable `object`.
+  [[nodiscard]] BytesSender write(IoObject const& object,
+                                  std::span<WriteSlice const> slices,
+                                  WriteOptions const& options = {});
+
+  /// Reject rvalue owning containers whose `WriteSlice` storage would dangle before completion.
+  template <std::ranges::contiguous_range Range>
+  requires(!std::ranges::borrowed_range<Range> &&
+           std::same_as<std::remove_cv_t<std::ranges::range_value_t<Range>>, WriteSlice>)
+    BytesSender write(IoObject const&, Range&&, WriteOptions const& = {}) = delete;
+
+  /// Make every write completed before `start()` durable (`fdatasync`).
+  [[nodiscard]] DoneSender flush(IoObject const& object);
+
+  /**
+   * @brief Stop accepting new requests, cancel unstarted work, and drain accepted in-flight I/O.
+   *
+   * Admission closes at `start()` (not cancellable; subsequent `open`/`read`/`write`/`flush` throw
+   * `std::logic_error`, while `close()` is idempotent). Once a worker observes shutdown it submits
+   * no further reads (including prepared SQEs, retries, and short-read continuations); already
+   * accepted reads finish normally with real errors beating cancellation. If the kernel never
+   * confirms an accepted read, the read and `close()` stay pending rather than return live memory.
+   * OS thread `join()` completes in `~IoContext()`. See file-level `@warning` for inline callbacks.
+   */
+  [[nodiscard]] DoneSender close();
+
+ private:
+  friend struct detail::IoContextAccess;
+  std::unique_ptr<detail::IoContextImpl> _impl;
+};
+
+}  // namespace kvikio::experimental

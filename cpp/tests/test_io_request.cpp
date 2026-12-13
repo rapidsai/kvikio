@@ -1,0 +1,1053 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// Concurrency stress tests for lock-free `RequestCore` and inline SBO `ReadOp` state transitions,
+// `stop_token` cancellation races, and concurrent `on_chunk_ready` push callbacks. Runs without
+// io_uring so weak-memory-model platforms (aarch64) and sanitizers (TSan) exercise every race
+// window directly.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include <stdexec/execution.hpp>
+
+#include <kvikio/error.hpp>
+#include <kvikio/experimental/io_context.hpp>
+
+#include "experimental/intrusive_mpsc_queue.hpp"
+#include "experimental/object.hpp"
+#include "experimental/read_request.hpp"
+#include "experimental/request.hpp"
+#include "experimental/transport.hpp"
+#include "utils/io_test_utils.hpp"
+
+namespace kx = kvikio::experimental;
+namespace kd = kvikio::experimental::detail;
+
+namespace {
+
+constexpr auto wait_timeout = std::chrono::seconds{10};
+
+class DummyObject final : public kd::ObjectImpl {
+ public:
+  explicit DummyObject(std::size_t bytes) : ObjectImpl{Kind::LOCAL_FILE, "dummy"}, _size{bytes} {}
+  [[nodiscard]] std::size_t size() const noexcept override { return _size; }
+  [[nodiscard]] bool writable() const noexcept override { return false; }
+  [[nodiscard]] std::string_view identity() const noexcept override { return {}; }
+
+ private:
+  std::size_t _size;
+};
+
+/// Captures the submitted request state without spawning threads so tests drive concurrent
+/// completions directly from barrier-synchronized worker threads.
+class CaptureTransport final : public kd::Transport {
+ public:
+  [[nodiscard]] bool accepts(kd::ObjectImpl const&) const noexcept override { return true; }
+  [[nodiscard]] std::size_t max_contiguous_read_op_bytes() const noexcept override
+  {
+    return max_op_bytes;
+  }
+  [[nodiscard]] std::shared_ptr<kd::ObjectImpl const> open(std::string_view,
+                                                           kx::OpenOptions const&) override
+  {
+    throw std::logic_error("unused");
+  }
+  void submit(kd::RequestCore& owner,
+              kd::ObjectImpl const&,
+              kd::SliceObserver* observer,
+              std::span<kx::ReadSlice const> slices,
+              std::size_t,
+              std::size_t non_empty_slices,
+              kx::IoPriority,
+              std::span<kd::RequestNode>) override
+  {
+    ++submit_count;
+    last_owner    = &owner;
+    last_observer = observer;
+    last_slices   = slices;
+    owner.set_initial_tasks(non_empty_slices);
+  }
+  void wake() noexcept override { ++wake_count; }
+  void request_stop() noexcept override {}
+  void join() noexcept override {}
+  [[nodiscard]] bool on_worker_thread() const noexcept override { return false; }
+
+  std::size_t max_op_bytes{kd::max_contiguous_read_op_bytes};
+  std::size_t submit_count{0};
+  std::atomic<std::size_t> wake_count{0};
+  kd::RequestCore* last_owner{nullptr};
+  kd::SliceObserver* last_observer{nullptr};
+  std::span<kx::ReadSlice const> last_slices{};
+};
+
+/// Minimal mutex-free waiter so weak-memory ordering relies purely on `ReadOp`'s atomics.
+template <class T>
+struct SpinWaiter : kd::Waiter<T> {
+  std::atomic<int> notifications{0};
+
+  SpinWaiter() noexcept { this->notify = &SpinWaiter::on_notify; }
+
+  static void on_notify(kd::WaiterBase* base) noexcept
+  {
+    auto& self = static_cast<SpinWaiter&>(static_cast<kd::Waiter<T>&>(*base));
+    self.notifications.fetch_add(1, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool wait_once(std::chrono::milliseconds timeout = wait_timeout) const noexcept
+  {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    while (notifications.load(std::memory_order_acquire) == 0) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::yield();
+    }
+    return true;
+  }
+};
+
+/// RAII holder owning an inline SBO `ReadOp` directly inside aligned storage.
+struct InlineReadHolder {
+  alignas(std::max_align_t) std::byte storage[kd::bytes_inline_op_size];
+  kd::InlineOp* op{nullptr};
+
+  explicit InlineReadHolder(kd::BytesRequestDesc&& desc) noexcept
+  {
+    auto* const fn = desc.emplace.value;
+    op             = fn(std::move(desc), storage, sizeof(storage));
+  }
+  ~InlineReadHolder() noexcept
+  {
+    if (op != nullptr) { op->destroy(); }
+  }
+  InlineReadHolder(InlineReadHolder const&)            = delete;
+  InlineReadHolder& operator=(InlineReadHolder const&) = delete;
+};
+
+[[nodiscard]] std::uint64_t payload_word(std::size_t round,
+                                         std::size_t chunk_id,
+                                         std::size_t word_index) noexcept
+{
+  return (static_cast<std::uint64_t>(round + 1) << 32) ^
+         (static_cast<std::uint64_t>(chunk_id + 1) * 0x9E3779B97F4A7C15ULL) ^
+         static_cast<std::uint64_t>(word_index);
+}
+
+void write_payload(void* data, std::size_t words, std::size_t round, std::size_t chunk_id) noexcept
+{
+  auto* out = static_cast<std::uint64_t*>(data);
+  for (std::size_t i = 0; i < words; ++i) {
+    out[i] = payload_word(round, chunk_id, i);
+  }
+}
+
+[[nodiscard]] bool verify_payload(void const* data,
+                                  std::size_t words,
+                                  std::size_t round,
+                                  std::size_t chunk_id) noexcept
+{
+  auto const* in = static_cast<std::uint64_t const*>(data);
+  for (std::size_t i = 0; i < words; ++i) {
+    if (in[i] != payload_word(round, chunk_id, i)) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] std::error_code extract_error_code(std::exception_ptr const& error)
+{
+  if (error == nullptr) return {};
+  try {
+    std::rethrow_exception(error);
+  } catch (std::system_error const& e) {
+    return e.code();
+  } catch (...) {
+  }
+  return {};
+}
+
+}  // namespace
+
+TEST(IoRequestConcurrencyTest, concurrent_push_callback_preserves_every_chunk_before_completion)
+{
+  constexpr std::size_t num_rounds      = 1000;
+  constexpr std::size_t num_producers   = 4;
+  constexpr std::size_t scatter_chunks  = 8;
+  constexpr std::size_t words_per_chunk = 8;
+  constexpr std::size_t bytes_per_chunk = words_per_chunk * sizeof(std::uint64_t);
+  constexpr std::size_t total_chunks    = 2 + 2 * scatter_chunks;
+  constexpr std::size_t total_bytes     = total_chunks * bytes_per_chunk;
+  auto const object                     = std::make_shared<DummyObject>(total_bytes);
+
+  std::vector<std::uint64_t> buffers(total_chunks * words_per_chunk, 0);
+  std::vector<kx::HostChunk> scatter_a(scatter_chunks);
+  std::vector<kx::HostChunk> scatter_b(scatter_chunks);
+  std::vector<kx::ReadSlice> slices(num_producers);
+
+  // Slice 0: contiguous (id 0). Slice 1: 8 scatter chunks (ids 1..8).
+  // Slice 2: contiguous (id 9). Slice 3: 8 scatter chunks (ids 10..17).
+  slices[0] = kx::ReadSlice{{0, bytes_per_chunk}, buffers.data(), {}, {}, 0};
+  for (std::size_t i = 0; i < scatter_chunks; ++i) {
+    auto const id = 1 + i;
+    scatter_a[i]  = kx::HostChunk{
+       {id * bytes_per_chunk, bytes_per_chunk}, buffers.data() + id * words_per_chunk, id};
+  }
+  slices[1] =
+    kx::ReadSlice{{bytes_per_chunk, scatter_chunks * bytes_per_chunk}, nullptr, scatter_a, {}, 0};
+  auto const slice2_id = 1 + scatter_chunks;
+  slices[2]            = kx::ReadSlice{{slice2_id * bytes_per_chunk, bytes_per_chunk},
+                            buffers.data() + slice2_id * words_per_chunk,
+                                       {},
+                                       {},
+                            slice2_id};
+  for (std::size_t i = 0; i < scatter_chunks; ++i) {
+    auto const id = slice2_id + 1 + i;
+    scatter_b[i]  = kx::HostChunk{
+       {id * bytes_per_chunk, bytes_per_chunk}, buffers.data() + id * words_per_chunk, id};
+  }
+  slices[3] = kx::ReadSlice{{(slice2_id + 1) * bytes_per_chunk, scatter_chunks * bytes_per_chunk},
+                            nullptr,
+                            scatter_b,
+                            {},
+                            0};
+
+  struct CallbackState {
+    std::array<std::atomic<int>, total_chunks> counts{};
+    std::atomic<std::size_t> bad_payloads{0};
+    std::size_t round{0};
+
+    static void invoke(std::span<kx::ReadyChunk const> ready, void* user) noexcept
+    {
+      auto* self = static_cast<CallbackState*>(user);
+      for (auto const& chunk : ready) {
+        if (chunk.id >= total_chunks ||
+            chunk.range != (kx::ByteRange{chunk.id * bytes_per_chunk, bytes_per_chunk}) ||
+            !verify_payload(chunk.data, words_per_chunk, self->round, chunk.id)) {
+          self->bad_payloads.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          self->counts[chunk.id].fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+  };
+
+  CaptureTransport transport;
+  CallbackState callback_state;
+  kd::RequestCore* request    = nullptr;
+  kd::SliceObserver* observer = nullptr;
+  std::span<kx::ReadSlice const> active_slices;
+  std::size_t current_round = 0;
+
+  std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_producers + 1)};
+  std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_producers + 1)};
+
+  std::vector<std::thread> producers;
+  producers.reserve(num_producers);
+  for (std::size_t worker = 0; worker < num_producers; ++worker) {
+    producers.emplace_back([&, worker] {
+      for (std::size_t round = 0; round < num_rounds; ++round) {
+        start_barrier.arrive_and_wait();
+        auto const& slice = active_slices[worker];
+        if (slice.host_chunks.empty()) {
+          write_payload(slice.host_buffer, words_per_chunk, current_round, slice.id);
+          observer->on_slice_progress(worker, slice, slice.range, {}, true);
+        } else {
+          for (auto const& chunk : slice.host_chunks) {
+            write_payload(chunk.data, words_per_chunk, current_round, chunk.id);
+          }
+          observer->on_slice_progress(
+            worker, slice, slice.range, kd::ChunkRange{0, scatter_chunks}, true);
+        }
+        request->on_complete();
+        end_barrier.arrive_and_wait();
+      }
+    });
+  }
+
+  for (std::size_t round = 0; round < num_rounds; ++round) {
+    current_round        = round;
+    callback_state.round = round;
+    std::fill(buffers.begin(), buffers.end(), 0);
+    for (auto& count : callback_state.counts) {
+      count.store(0, std::memory_order_relaxed);
+    }
+
+    auto desc =
+      kd::prepare_read_desc(transport,
+                            nullptr,
+                            object,
+                            slices,
+                            false,
+                            kx::IoPriority::HIGH,
+                            kx::ReadyChunkCallback{&CallbackState::invoke, &callback_state});
+    InlineReadHolder holder{std::move(desc)};
+
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    request       = transport.last_owner;
+    observer      = transport.last_observer;
+    active_slices = transport.last_slices;
+
+    start_barrier.arrive_and_wait();
+
+    ASSERT_TRUE(waiter.wait_once()) << "lost completion in round " << round;
+    EXPECT_EQ(waiter.notifications.load(std::memory_order_acquire), 1);
+    ASSERT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, total_bytes);
+    EXPECT_EQ(callback_state.bad_payloads.load(std::memory_order_relaxed), 0);
+    for (std::size_t i = 0; i < total_chunks; ++i) {
+      EXPECT_EQ(callback_state.counts[i].load(std::memory_order_relaxed), 1)
+        << "chunk " << i << " count mismatch in round " << round;
+    }
+
+    end_barrier.arrive_and_wait();
+  }
+
+  for (auto& producer : producers) {
+    producer.join();
+  }
+}
+
+TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_free)
+{
+  constexpr std::size_t num_rounds      = 1500;
+  constexpr std::size_t num_producers   = 2;
+  constexpr std::size_t words_per_slice = 4;
+  constexpr std::size_t bytes_per_slice = words_per_slice * sizeof(std::uint64_t);
+  constexpr std::size_t total_bytes     = num_producers * bytes_per_slice;
+  auto const object                     = std::make_shared<DummyObject>(total_bytes);
+
+  std::vector<std::uint64_t> buffers(num_producers * words_per_slice, 0);
+  std::vector<kx::ReadSlice> slices(num_producers);
+  for (std::size_t i = 0; i < num_producers; ++i) {
+    slices[i] = kx::ReadSlice{
+      {i * bytes_per_slice, bytes_per_slice}, buffers.data() + i * words_per_slice, {}, {}, i};
+  }
+
+  CaptureTransport transport;
+  kd::RequestCore* request = nullptr;
+  std::span<kx::ReadSlice const> active_slices;
+  stdexec::inplace_stop_source* active_stop_source = nullptr;
+  std::size_t current_round                        = 0;
+
+  // Participants: 2 producers + 1 stop_source requester + main.
+  std::barrier start_barrier{4};
+  std::barrier end_barrier{4};
+
+  std::vector<std::thread> threads;
+  for (std::size_t worker = 0; worker < num_producers; ++worker) {
+    threads.emplace_back([&, worker] {
+      for (std::size_t round = 0; round < num_rounds; ++round) {
+        start_barrier.arrive_and_wait();
+        auto const& slice = active_slices[worker];
+        if ((current_round % 2) == 1 && worker == 1) {
+          request->report_error(std::make_error_code(std::errc::io_error));
+        } else {
+          write_payload(slice.host_buffer, words_per_slice, current_round, worker);
+          request->on_complete();
+        }
+        end_barrier.arrive_and_wait();
+      }
+    });
+  }
+
+  // Races `stop_source.request_stop()` against worker completion and `~stop_callback()` inside
+  // `BasicSender::Operation::on_notify`.
+  threads.emplace_back([&] {
+    for (std::size_t round = 0; round < num_rounds; ++round) {
+      start_barrier.arrive_and_wait();
+      active_stop_source->request_stop();
+      end_barrier.arrive_and_wait();
+    }
+  });
+
+  for (std::size_t round = 0; round < num_rounds; ++round) {
+    current_round = round;
+    std::fill(buffers.begin(), buffers.end(), 0);
+    auto desc =
+      kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
+
+    stdexec::inplace_stop_source stop_source;
+    active_stop_source = &stop_source;
+    auto op =
+      kvikio::test::start_with_stop(kx::BytesSender{std::move(desc)}, stop_source.get_token());
+    request       = transport.last_owner;
+    active_slices = transport.last_slices;
+
+    start_barrier.arrive_and_wait();
+
+    auto const& outcome = op.wait(wait_timeout);
+    ASSERT_TRUE(outcome.ready()) << "lost completion in round " << round;
+    if ((round % 2) == 0) {
+      EXPECT_TRUE(outcome.succeeded() || outcome.stopped()) << outcome.what();
+      if (outcome.succeeded()) { EXPECT_EQ(*outcome.value, total_bytes); }
+    } else {
+      EXPECT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR) << outcome.what();
+      EXPECT_EQ(outcome.error_code(), std::errc::io_error) << outcome.what();
+    }
+
+    end_barrier.arrive_and_wait();
+  }
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST(IoRequestConcurrencyTest, concurrent_report_error_from_many_workers_preserves_valid_first)
+{
+  constexpr std::size_t num_rounds  = 1000;
+  constexpr std::size_t num_workers = 6;
+  constexpr std::array<std::errc, num_workers> injected{std::errc::io_error,
+                                                        std::errc::bad_file_descriptor,
+                                                        std::errc::permission_denied,
+                                                        std::errc::not_enough_memory,
+                                                        std::errc::invalid_argument,
+                                                        std::errc::no_space_on_device};
+  std::set<std::error_code> valid_codes;
+  for (auto const code : injected) {
+    valid_codes.insert(std::make_error_code(code));
+  }
+
+  auto const object = std::make_shared<DummyObject>(num_workers * 64);
+  std::vector<std::uint8_t> buffer(num_workers * 64, 0);
+  std::vector<kx::ReadSlice> slices(num_workers);
+  for (std::size_t i = 0; i < num_workers; ++i) {
+    slices[i] = kx::ReadSlice{{i * 64, 64}, buffer.data() + i * 64, {}, {}, i};
+  }
+
+  CaptureTransport transport;
+  kd::RequestCore* request = nullptr;
+
+  std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
+  std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
+
+  std::vector<std::thread> threads;
+  for (std::size_t worker = 0; worker < num_workers; ++worker) {
+    threads.emplace_back([&, worker] {
+      for (std::size_t round = 0; round < num_rounds; ++round) {
+        start_barrier.arrive_and_wait();
+        request->report_error(std::make_error_code(injected[worker]));
+        end_barrier.arrive_and_wait();
+      }
+    });
+  }
+
+  for (std::size_t round = 0; round < num_rounds; ++round) {
+    auto desc =
+      kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
+    InlineReadHolder holder{std::move(desc)};
+
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    request = transport.last_owner;
+
+    start_barrier.arrive_and_wait();
+
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.notifications.load(std::memory_order_acquire), 1);
+    ASSERT_EQ(waiter.result, kd::Outcome::ERROR);
+    auto const code = extract_error_code(waiter.error);
+    EXPECT_TRUE(valid_codes.contains(code)) << code.message();
+    EXPECT_EQ(transport.wake_count.exchange(0), 1);
+
+    end_barrier.arrive_and_wait();
+  }
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST(IoRequestConcurrencyTest, add_tasks_expansion_and_settle_release_sequence_stress)
+{
+  constexpr std::size_t num_rounds      = 1000;
+  constexpr std::size_t num_workers     = 4;
+  constexpr std::size_t sub_per_worker  = 4;
+  constexpr std::size_t total_subtasks  = num_workers * sub_per_worker;
+  constexpr std::size_t words_per_slice = sub_per_worker;
+  constexpr std::size_t bytes_per_slice = words_per_slice * sizeof(std::uint64_t);
+  constexpr std::size_t total_bytes     = num_workers * bytes_per_slice;
+  auto const object                     = std::make_shared<DummyObject>(total_bytes);
+
+  std::vector<std::uint64_t> buffers(total_subtasks, 0);
+  std::vector<kx::ReadSlice> slices(num_workers);
+  for (std::size_t i = 0; i < num_workers; ++i) {
+    slices[i] = kx::ReadSlice{
+      {i * bytes_per_slice, bytes_per_slice}, buffers.data() + i * words_per_slice, {}, {}, i};
+  }
+
+  CaptureTransport transport;
+  kd::RequestCore* request  = nullptr;
+  std::size_t current_round = 0;
+
+  std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
+  std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
+
+  std::vector<std::thread> workers;
+  workers.reserve(num_workers);
+  for (std::size_t worker = 0; worker < num_workers; ++worker) {
+    workers.emplace_back([&, worker] {
+      for (std::size_t round = 0; round < num_rounds; ++round) {
+        start_barrier.arrive_and_wait();
+        // Expand 1 initial credit into `sub_per_worker` credits, write each word, and settle.
+        request->add_tasks(sub_per_worker - 1);
+        for (std::size_t sub = 0; sub < sub_per_worker; ++sub) {
+          auto const slot = worker * sub_per_worker + sub;
+          buffers[slot]   = payload_word(current_round, slot, 0);
+          request->on_complete();
+        }
+        end_barrier.arrive_and_wait();
+      }
+    });
+  }
+
+  for (std::size_t round = 0; round < num_rounds; ++round) {
+    current_round = round;
+    std::fill(buffers.begin(), buffers.end(), 0);
+    auto desc =
+      kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
+    InlineReadHolder holder{std::move(desc)};
+
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    request = transport.last_owner;
+
+    start_barrier.arrive_and_wait();
+
+    ASSERT_TRUE(waiter.wait_once()) << "lost completion in round " << round;
+    ASSERT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, total_bytes);
+    for (std::size_t slot = 0; slot < total_subtasks; ++slot) {
+      EXPECT_EQ(buffers[slot], payload_word(round, slot, 0))
+        << "missing release-sequence visibility for slot " << slot << " in round " << round;
+    }
+
+    end_barrier.arrive_and_wait();
+  }
+
+  for (auto& worker : workers) {
+    worker.join();
+  }
+}
+
+TEST(IoRequestConcurrencyTest, pre_stopped_and_closed_complete_inline_without_submitting)
+{
+  auto const object = std::make_shared<DummyObject>(64);
+  std::vector<std::uint8_t> buffer(64, 0xEE);
+  std::vector<kx::ReadSlice> const slices{kx::ReadSlice{{0, 64}, buffer.data()}};
+
+  CaptureTransport transport;
+  struct TestGate final : kd::SubmitGate {
+  } gate;
+
+  // Pre-stopped token short-circuits without calling Transport::submit.
+  {
+    auto desc =
+      kd::prepare_read_desc(transport, &gate, object, slices, false, kx::IoPriority::HIGH);
+    stdexec::inplace_stop_source stop_source;
+    stop_source.request_stop();
+    auto const outcome =
+      kvikio::test::wait_for_with_stop(kx::BytesSender{std::move(desc)}, stop_source.get_token());
+    EXPECT_TRUE(outcome.stopped());
+    EXPECT_EQ(transport.submit_count, 0);
+  }
+
+  // Context closed between sender creation and start() short-circuits with set_stopped.
+  {
+    auto desc =
+      kd::prepare_read_desc(transport, &gate, object, slices, false, kx::IoPriority::HIGH);
+    EXPECT_TRUE(gate.close_gate());
+    auto const outcome = kvikio::test::wait_for(kx::BytesSender{std::move(desc)});
+    EXPECT_TRUE(outcome.stopped());
+    EXPECT_EQ(transport.submit_count, 0);
+  }
+}
+
+TEST(IoRequestConcurrencyTest, error_beats_cancellation_and_fatal_error_escalates)
+{
+  auto const object = std::make_shared<DummyObject>(128);
+  std::vector<std::uint8_t> buffer(128, 0);
+  std::vector<kx::ReadSlice> const slices{
+    kx::ReadSlice{{0, 64}, buffer.data()},
+    kx::ReadSlice{{64, 64}, buffer.data() + 64},
+  };
+
+  CaptureTransport transport;
+  // 1. Cancellation recorded before an in-flight real EIO must not hide the EIO.
+  {
+    auto desc =
+      kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
+    auto op = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
+    transport.last_owner->report_error(std::make_error_code(std::errc::operation_canceled));
+    EXPECT_EQ(transport.wake_count.load(), 1);
+    transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
+    auto const& outcome = op.wait(wait_timeout);
+    ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_EQ(outcome.error_code(), std::errc::io_error);
+    EXPECT_EQ(transport.wake_count.exchange(0), 1);
+  }
+
+  // 2. A fatal error (e.g., fatal CUDA failure) escalates over an earlier normal error.
+  {
+    auto desc =
+      kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
+    auto op = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
+    transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
+    EXPECT_EQ(transport.wake_count.load(), 1);
+    transport.last_owner->report_error(std::make_error_code(std::errc::device_or_resource_busy),
+                                       true);
+    EXPECT_EQ(transport.wake_count.load(), 1);
+    auto const& outcome = op.wait(wait_timeout);
+    ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_EQ(outcome.error_code(), std::errc::device_or_resource_busy);
+  }
+
+  // 3. A lone-credit failure skips waking the transport pool, whereas an external stop still wakes.
+  {
+    transport.wake_count.store(0);
+    auto desc = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      std::span<kx::ReadSlice const>{slices}.first(1),
+                                      true,
+                                      kx::IoPriority::HIGH);
+    auto op   = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
+    transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
+    auto const& outcome = op.wait(wait_timeout);
+    ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_EQ(outcome.error_code(), std::errc::io_error);
+    EXPECT_EQ(transport.wake_count.load(), 0);
+  }
+  {
+    transport.wake_count.store(0);
+    stdexec::inplace_stop_source stop_source;
+    auto desc = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      std::span<kx::ReadSlice const>{slices}.first(1),
+                                      true,
+                                      kx::IoPriority::HIGH);
+    auto op =
+      kvikio::test::start_with_stop(kx::BytesSender{std::move(desc)}, stop_source.get_token());
+    stop_source.request_stop();
+    EXPECT_EQ(transport.wake_count.load(), 1);
+    transport.last_owner->report_error(std::make_error_code(std::errc::operation_canceled));
+    EXPECT_TRUE(op.wait(wait_timeout).stopped());
+    EXPECT_EQ(transport.wake_count.load(), 1);
+  }
+}
+
+#ifndef NDEBUG
+TEST(IoRequestConcurrencyTest, debug_hash_detects_named_field_mutations)
+{
+  std::array<std::uint8_t, 128> buf{};
+  std::array<kx::HostChunk, 2> chunks{
+    kx::HostChunk{{0, 64}, buf.data(), 1},
+    kx::HostChunk{{64, 64}, buf.data() + 64, 2},
+  };
+  std::array<kx::ReadSlice, 1> slices{kx::ReadSlice{{0, 128}, nullptr, chunks}};
+  auto const baseline = kd::hash_read_slices(slices);
+
+  chunks[1].id = 99;
+  EXPECT_NE(kd::hash_read_slices(slices), baseline);
+  chunks[1].id = 2;
+  EXPECT_EQ(kd::hash_read_slices(slices), baseline);
+
+  slices[0].range.size = 64;
+  EXPECT_NE(kd::hash_read_slices(slices), baseline);
+}
+#endif
+
+// -------------------------------------------------------------------------------------------------
+// IntrusiveMpscQueue unit and lock-free concurrency stress tests (no io_uring required)
+
+namespace {
+
+struct TestQueueNode {
+  TestQueueNode* next{nullptr};
+  std::size_t producer{0};
+  std::size_t seq{0};
+  std::uint64_t payload{0};
+};
+
+}  // namespace
+
+TEST(IntrusiveMpscQueueTest, fifo_order_and_idempotent_close)
+{
+  kd::IntrusiveMpscQueue<TestQueueNode> queue;
+  std::array<TestQueueNode, 8> nodes{};
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    nodes[i].seq = i;
+  }
+
+  // Starts closed.
+  EXPECT_FALSE(queue.is_open());
+  EXPECT_EQ(queue.peek_state_seq_cst(), kd::IntrusiveMpscQueue<TestQueueNode>::State::CLOSED);
+  EXPECT_FALSE(queue.try_push(&nodes[0]));
+  EXPECT_EQ(queue.drain_fifo(), nullptr);
+  EXPECT_EQ(queue.close(), nullptr);
+  EXPECT_EQ(queue.size_approx(), 0);
+
+  // Open, push 5, drain in strict FIFO order.
+  queue.open();
+  EXPECT_TRUE(queue.is_open());
+  EXPECT_EQ(queue.peek_state_seq_cst(), kd::IntrusiveMpscQueue<TestQueueNode>::State::EMPTY);
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_TRUE(queue.try_push(&nodes[i]));
+  }
+  EXPECT_EQ(queue.size_approx(), 5);
+  EXPECT_EQ(queue.peek_state_seq_cst(), kd::IntrusiveMpscQueue<TestQueueNode>::State::NON_EMPTY);
+
+  auto* drained = queue.drain_fifo();
+  EXPECT_EQ(queue.size_approx(), 0);
+  std::size_t expected = 0;
+  while (drained != nullptr) {
+    auto* const next = drained->next;
+    drained->next    = nullptr;
+    EXPECT_EQ(drained->seq, expected++);
+    drained = next;
+  }
+  EXPECT_EQ(expected, 5);
+  EXPECT_EQ(queue.drain_fifo(), nullptr);
+
+  // Push 3 more, then close() steals all stranded nodes in FIFO order and is idempotent.
+  for (std::size_t i = 5; i < 8; ++i) {
+    EXPECT_TRUE(queue.try_push(&nodes[i]));
+  }
+  EXPECT_EQ(queue.size_approx(), 3);
+  auto* stranded = queue.close();
+  EXPECT_FALSE(queue.is_open());
+  EXPECT_EQ(queue.size_approx(), 0);
+  expected = 5;
+  while (stranded != nullptr) {
+    auto* const next = stranded->next;
+    stranded->next   = nullptr;
+    EXPECT_EQ(stranded->seq, expected++);
+    stranded = next;
+  }
+  EXPECT_EQ(expected, 8);
+
+  // Subsequent operations on a closed queue are safe no-ops / rejections.
+  nodes[0].next = &nodes[1];
+  EXPECT_FALSE(queue.try_push(&nodes[0]));
+  EXPECT_EQ(nodes[0].next, &nodes[1]);
+  EXPECT_EQ(queue.drain_fifo(), nullptr);
+  EXPECT_EQ(queue.close(), nullptr);
+  EXPECT_EQ(queue.size_approx(), 0);
+}
+
+TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stress)
+{
+  constexpr std::size_t num_rounds         = 200;
+  constexpr std::size_t num_producers      = 4;
+  constexpr std::size_t nodes_per_producer = 128;
+  constexpr std::size_t total_nodes        = num_producers * nodes_per_producer;
+
+  std::vector<TestQueueNode> nodes(total_nodes);
+  std::vector<std::uint8_t> seen(total_nodes, 0);
+
+  for (std::size_t round = 0; round < num_rounds; ++round) {
+    kd::IntrusiveMpscQueue<TestQueueNode> queue;
+    queue.open();
+    alignas(64) std::atomic<std::uint32_t> wake{0};
+    auto notify_if_sleeping = [&]() noexcept {
+      if (wake.load(std::memory_order_seq_cst) != 0 &&
+          wake.exchange(0, std::memory_order_acq_rel) != 0) {
+        wake.notify_one();
+      }
+    };
+
+    std::fill(seen.begin(), seen.end(), 0);
+    std::atomic<std::size_t> accepted{0};
+    std::atomic<std::size_t> rejected{0};
+    std::atomic<std::size_t> drained_count{0};
+    std::atomic<std::size_t> order_errors{0};
+    std::atomic<std::size_t> payload_errors{0};
+    std::atomic<std::size_t> duplicate_errors{0};
+    std::atomic<std::size_t> producers_done{0};
+
+    bool const race_close = (round % 2) == 1;
+    std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_producers + 2)};
+    std::array<std::size_t, num_producers> expected_seq{};
+
+    auto consume_chain = [&](TestQueueNode* head, std::atomic<std::size_t>& counter) {
+      while (head != nullptr) {
+        auto* const next    = head->next;
+        head->next          = nullptr;
+        auto const prod_idx = head->producer;
+        auto const seq      = head->seq;
+        if (head->payload != payload_word(round, prod_idx, seq)) {
+          payload_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (seq != expected_seq[prod_idx]++) {
+          order_errors.fetch_add(1, std::memory_order_relaxed);
+        }
+        auto const index = prod_idx * nodes_per_producer + seq;
+        if (seen[index]++ != 0) { duplicate_errors.fetch_add(1, std::memory_order_relaxed); }
+        counter.fetch_add(1, std::memory_order_relaxed);
+        head = next;
+      }
+    };
+
+    // Single consumer exercising the Dekker sleep/wakeup handshake.
+    std::thread consumer([&] {
+      start_barrier.arrive_and_wait();
+
+      for (;;) {
+        if (auto* batch = queue.drain_fifo(); batch != nullptr) {
+          consume_chain(batch, drained_count);
+          continue;
+        }
+        if (!queue.is_open()) break;
+
+        wake.store(1, std::memory_order_seq_cst);
+        auto const state = queue.peek_state_seq_cst();
+        if (state != kd::IntrusiveMpscQueue<TestQueueNode>::State::EMPTY) {
+          wake.store(0, std::memory_order_relaxed);
+          if (state == kd::IntrusiveMpscQueue<TestQueueNode>::State::CLOSED) break;
+          continue;
+        }
+        wake.wait(1, std::memory_order_acquire);
+      }
+    });
+
+    // Multi-threaded producers pushing concurrently.
+    std::vector<std::thread> producers;
+    producers.reserve(num_producers);
+    for (std::size_t prod_idx = 0; prod_idx < num_producers; ++prod_idx) {
+      producers.emplace_back([&, prod_idx] {
+        start_barrier.arrive_and_wait();
+        for (std::size_t seq = 0; seq < nodes_per_producer; ++seq) {
+          auto& node    = nodes[prod_idx * nodes_per_producer + seq];
+          node.next     = nullptr;
+          node.producer = prod_idx;
+          node.seq      = seq;
+          node.payload  = payload_word(round, prod_idx, seq);
+          if (queue.try_push(&node)) {
+            accepted.fetch_add(1, std::memory_order_relaxed);
+            notify_if_sleeping();
+          } else {
+            rejected.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        producers_done.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    start_barrier.arrive_and_wait();
+
+    // Even rounds: let all producers finish, then close (exercises full wakeups without racing).
+    // Odd rounds: race close() directly against active pushers and consumer.
+    if (!race_close) {
+      while (producers_done.load(std::memory_order_acquire) < num_producers) {
+        std::this_thread::yield();
+      }
+    } else if ((round % 4) == 3) {
+      std::this_thread::yield();
+    }
+    auto* stranded = queue.close();
+    notify_if_sleeping();
+
+    for (auto& producer : producers) {
+      producer.join();
+    }
+    consumer.join();
+
+    // Drain stranded nodes in FIFO order (consumer has joined so `expected_seq` / `seen` are
+    // uncontended; continuing `expected_seq` verifies strict contiguous FIFO across drain ->
+    // close).
+    std::atomic<std::size_t> stranded_count{0};
+    consume_chain(stranded, stranded_count);
+
+    ASSERT_EQ(order_errors.load(), 0) << "round " << round;
+    ASSERT_EQ(payload_errors.load(), 0) << "round " << round;
+    ASSERT_EQ(duplicate_errors.load(), 0) << "round " << round;
+    ASSERT_EQ(accepted.load() + rejected.load(), total_nodes) << "round " << round;
+    ASSERT_EQ(drained_count.load() + stranded_count.load(), accepted.load()) << "round " << round;
+    ASSERT_EQ(queue.size_approx(), 0) << "round " << round;
+    if (!race_close) { ASSERT_EQ(accepted.load(), total_nodes) << "round " << round; }
+  }
+}
+
+TEST(IoRequestTest, contiguous_slice_split_across_multiple_ops_publishes_once_all_bytes_arrive)
+{
+  constexpr std::size_t segment_bytes = 64;
+  constexpr std::size_t num_segments  = 4;
+  constexpr std::size_t slice_bytes   = segment_bytes * num_segments;
+
+  CaptureTransport transport;
+  transport.max_op_bytes = segment_bytes;
+  auto object            = std::make_shared<DummyObject const>(slice_bytes);
+  std::vector<std::byte> buf(slice_bytes);
+  std::array<kx::ReadSlice, 1> const slices{
+    kx::ReadSlice{{0, slice_bytes}, buf.data(), {}, nullptr, 77}};
+
+  struct ReadyRecord {
+    std::atomic<std::size_t> calls{0};
+    std::atomic<std::size_t> last_bytes{0};
+    std::atomic<std::uint64_t> last_id{0};
+  } record;
+
+  kx::ReadyChunkCallback const callback{
+    [](std::span<kx::ReadyChunk const> chunks, void* user) noexcept {
+      auto* rec = static_cast<ReadyRecord*>(user);
+      for (auto const& c : chunks) {
+        rec->last_bytes.store(c.range.size, std::memory_order_relaxed);
+        rec->last_id.store(c.id, std::memory_order_relaxed);
+        rec->calls.fetch_add(1, std::memory_order_acq_rel);
+      }
+    },
+    &record};
+
+  auto desc = kd::prepare_read_desc(
+    transport, nullptr, object, slices, false, kx::IoPriority::HIGH, callback);
+  InlineReadHolder holder{std::move(desc)};
+  SpinWaiter<std::size_t> waiter;
+  holder.op->start_bytes(waiter);
+
+  ASSERT_NE(transport.last_owner, nullptr);
+  ASSERT_NE(transport.last_observer, nullptr);
+  transport.last_owner->add_tasks(num_segments - 1);
+
+  std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_segments)};
+  std::vector<std::thread> workers;
+  workers.reserve(num_segments);
+  for (std::size_t seg = 0; seg < num_segments; ++seg) {
+    workers.emplace_back([&, seg] {
+      start_barrier.arrive_and_wait();
+      transport.last_observer->on_slice_progress(
+        0, slices[0], kx::ByteRange{seg * segment_bytes, segment_bytes}, {}, true);
+      transport.last_owner->on_complete();
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  ASSERT_TRUE(waiter.wait_once());
+  EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+  ASSERT_TRUE(waiter.value.has_value());
+  EXPECT_EQ(*waiter.value, slice_bytes);
+  EXPECT_EQ(record.calls.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(record.last_bytes.load(std::memory_order_relaxed), slice_bytes);
+  EXPECT_EQ(record.last_id.load(std::memory_order_relaxed), 77);
+}
+
+TEST(IoRequestTest, basic_sender_enforces_receiver_of_and_handles_moved_from_start_safely)
+{
+  struct ValueOnlyBytesReceiver {
+    using receiver_concept = stdexec::receiver_t;
+    void set_value(std::size_t) && noexcept {}
+  };
+  struct ValueOnlyDoneReceiver {
+    using receiver_concept = stdexec::receiver_t;
+    void set_value() && noexcept {}
+  };
+  struct CapturingBytesReceiver {
+    using receiver_concept = stdexec::receiver_t;
+    std::exception_ptr* error{nullptr};
+    bool* got_value{nullptr};
+    bool* got_stopped{nullptr};
+    void set_value(std::size_t) && noexcept { *got_value = true; }
+    void set_error(std::exception_ptr e) && noexcept { *error = std::move(e); }
+    void set_stopped() && noexcept { *got_stopped = true; }
+  };
+  struct CapturingDoneReceiver {
+    using receiver_concept = stdexec::receiver_t;
+    std::exception_ptr* error{nullptr};
+    bool* got_value{nullptr};
+    bool* got_stopped{nullptr};
+    void set_value() && noexcept { *got_value = true; }
+    void set_error(std::exception_ptr e) && noexcept { *error = std::move(e); }
+    void set_stopped() && noexcept { *got_stopped = true; }
+  };
+
+  static_assert(!stdexec::sender_to<kx::BytesSender, ValueOnlyBytesReceiver>);
+  static_assert(!stdexec::sender_to<kx::DoneSender, ValueOnlyDoneReceiver>);
+  static_assert(stdexec::sender_to<kx::BytesSender, CapturingBytesReceiver>);
+  static_assert(stdexec::sender_to<kx::DoneSender, CapturingDoneReceiver>);
+
+  // Moved-from BytesSender: unstarted connect+destroy is a no-op; start() fails with logic_error.
+  {
+    CaptureTransport transport;
+    auto object = std::make_shared<DummyObject const>(64);
+    std::array<std::byte, 64> buf{};
+    std::array<kx::ReadSlice, 1> const slices{kx::ReadSlice{{0, 64}, buf.data()}};
+    kx::BytesSender original{
+      kd::prepare_read_desc(transport, nullptr, object, slices, true, kx::IoPriority::HIGH)};
+    kx::BytesSender moved{std::move(original)};
+    (void)moved;
+
+    std::exception_ptr err;
+    bool got_val     = false;
+    bool got_stopped = false;
+    {
+      auto op =
+        stdexec::connect(std::move(original), CapturingBytesReceiver{&err, &got_val, &got_stopped});
+      stdexec::start(op);
+    }
+    EXPECT_FALSE(got_val);
+    EXPECT_FALSE(got_stopped);
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::logic_error);
+  }
+
+  // Moved-from DoneSender: start() fails cleanly with logic_error instead of dereferencing null.
+  {
+    kx::DoneSender original{kd::SourceRef{}};
+    kx::DoneSender moved{std::move(original)};
+    (void)moved;
+
+    std::exception_ptr err;
+    bool got_val     = false;
+    bool got_stopped = false;
+    {
+      auto op =
+        stdexec::connect(std::move(original), CapturingDoneReceiver{&err, &got_val, &got_stopped});
+      stdexec::start(op);
+    }
+    EXPECT_FALSE(got_val);
+    EXPECT_FALSE(got_stopped);
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::logic_error);
+  }
+
+  // Generic errno errors reported through RequestCore surface as kvikio::GenericSystemError.
+  {
+    struct ErrorProbe final : kd::RequestCore {
+      std::exception_ptr captured;
+      ErrorProbe() { reset_core(64, 1); }
+      void resolved(std::exception_ptr error, bool) noexcept override
+      {
+        captured = std::move(error);
+      }
+    } probe;
+    probe.report_error(std::make_error_code(std::errc::io_error));
+    ASSERT_NE(probe.captured, nullptr);
+    try {
+      std::rethrow_exception(probe.captured);
+      ADD_FAILURE() << "expected GenericSystemError";
+    } catch (kvikio::GenericSystemError const& e) {
+      EXPECT_EQ(e.code(), std::errc::io_error);
+    }
+  }
+}
