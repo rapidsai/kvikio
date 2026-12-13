@@ -29,7 +29,7 @@ Create a KvikIO test.
 function(kvikio_add_test)
   cmake_parse_arguments(
     _KVIKIO # prefix
-    "" # optional
+    "NO_GPU" # options
     "NAME" # single value
     "SOURCES" # multi-value
     ${ARGN}
@@ -55,10 +55,14 @@ function(kvikio_add_test)
             CUDA::cudart_static $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
   )
 
+  set(_gpu_args "")
+  if(NOT _KVIKIO_NO_GPU)
+    set(_gpu_args GPUS 1)
+  endif()
+
   rapids_test_add(
     NAME ${_KVIKIO_NAME}
-    COMMAND ${_KVIKIO_NAME}
-    GPUS 1
+    COMMAND ${_KVIKIO_NAME} ${_gpu_args}
     INSTALL_COMPONENT_SET testing
   )
 endfunction()
@@ -166,6 +170,32 @@ kvikio_add_test(NAME CONCURRENT_REQUEST_LIMITER_TEST SOURCES test_concurrent_req
 kvikio_add_nsys_plugin_test(
   NAME NIC_MONITOR_TEST SOURCES test_nic_monitor.cpp PLUGIN_SOURCES nic/nic_monitor.cpp
 )
+
+if(_kvikio_build_experimental_io)
+  add_custom_target(kvikio_experimental_tests COMMENT "Build experimental I/O tests and examples")
+  add_custom_target(
+    kvikio_experimental_asan_tests
+    COMMENT "Build experimental I/O tests compatible with sanitizers and Debug builds"
+  )
+  add_custom_target(
+    kvikio_experimental_exp_only_tests
+    COMMENT "Build experimental I/O tests and examples without io_uring"
+  )
+
+  if(TARGET EXPERIMENTAL_IO_CONTEXT_EXAMPLE)
+    add_dependencies(kvikio_experimental_tests EXPERIMENTAL_IO_CONTEXT_EXAMPLE)
+    add_dependencies(kvikio_experimental_exp_only_tests EXPERIMENTAL_IO_CONTEXT_EXAMPLE)
+  endif()
+
+  kvikio_add_test(NAME IO_EXPERIMENTAL_BUILD_TEST NO_GPU SOURCES test_io_experimental_build.cpp)
+  if(KvikIO_IO_URING_SUPPORT)
+    target_link_libraries(IO_EXPERIMENTAL_BUILD_TEST PRIVATE PkgConfig::liburing)
+  endif()
+  set_tests_properties(IO_EXPERIMENTAL_BUILD_TEST PROPERTIES LABELS "experimental_io")
+  add_dependencies(kvikio_experimental_tests IO_EXPERIMENTAL_BUILD_TEST)
+  add_dependencies(kvikio_experimental_asan_tests IO_EXPERIMENTAL_BUILD_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests IO_EXPERIMENTAL_BUILD_TEST)
+endif()
 
 if(KvikIO_REMOTE_SUPPORT)
   kvikio_add_test(NAME HTTP_RETRY_TEST SOURCES test_http_retry.cpp utils/env.cpp)

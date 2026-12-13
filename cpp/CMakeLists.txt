@@ -66,6 +66,19 @@ option(KvikIO_BUILD_NSYS_PLUGIN "Configure CMake to build the Nsight Systems NIC
 # Off by default so that local and downstream source builds (CPM, vcpkg, ...) are not broken by new
 # warnings from a different compiler. KvikIO's own CI and package builds turn it on explicitly.
 option(KvikIO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for KvikIO's own targets" OFF)
+# Off by default so that default builds and packages do not pull stdexec or change libkvikio's ABI
+# until portable transports are ready. Enabling KvikIO_IO_URING_SUPPORT enables experimental I/O
+# automatically via the internal `_kvikio_build_experimental_io` flag without shadowing the cache.
+option(KvikIO_EXPERIMENTAL_IO "Build the experimental low-level asynchronous I/O API" OFF)
+# Off by default so that projects building KvikIO from source (and the default conda/wheel packages)
+# do not need liburing. KvikIO's io_uring C++ CI job turns it on explicitly.
+option(KvikIO_IO_URING_SUPPORT
+       "Build the io_uring transport of the low-level I/O API (requires liburing >= 2.3)" OFF
+)
+set(_kvikio_build_experimental_io OFF)
+if(KvikIO_EXPERIMENTAL_IO OR KvikIO_IO_URING_SUPPORT)
+  set(_kvikio_build_experimental_io ON)
+endif()
 
 # Warning flags for KvikIO's own targets (library, tests, benchmarks, examples, plugins). They are
 # applied as PRIVATE compile options, so they never propagate to consumers of kvikio::kvikio.
@@ -84,6 +97,10 @@ rapids_cmake_support_conda_env(conda_env MODIFY_PREFIX_PATH)
 
 # ##################################################################################################
 # * dependencies -----------------------------------------------------------------------------------
+
+# Set default install component before third-party includes so bundled dependencies (e.g. stdexec)
+# install into the `kvikio` component rather than `Unspecified`.
+set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME kvikio)
 
 rapids_cpm_init()
 
@@ -180,6 +197,18 @@ endif()
 
 include(cmake/thirdparty/get_thread_pool.cmake)
 
+if(_kvikio_build_experimental_io)
+  include(cmake/thirdparty/get_stdexec.cmake)
+endif()
+
+if(KvikIO_IO_URING_SUPPORT)
+  # Finding liburing requires pkg-config because it ships no CMake package. Version >= 2.3 is
+  # required because io_uring_reactor calls io_uring_get_events and io_uring_register_sync_cancel,
+  # which were first exported in 2.3.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing>=2.3)
+endif()
+
 # ##################################################################################################
 # * library targets --------------------------------------------------------------------------------
 
@@ -269,17 +298,29 @@ target_compile_options(kvikio PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FL
 # Notice, we do not link to cuda or cufile since KvikIO opens them manually using `dlopen()`.
 target_link_libraries(
   kvikio
-  PUBLIC Threads::Threads BS::thread_pool ${CMAKE_DL_LIBS} $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
+  PUBLIC Threads::Threads
+         BS::thread_pool
+         $<$<BOOL:${_kvikio_build_experimental_io}>:STDEXEC::stdexec>
+         ${CMAKE_DL_LIBS}
+         $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
          rapids_logger::rapids_logger
   PRIVATE $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
           $<$<BOOL:${KvikIO_REMOTE_SUPPORT}>:OpenSSL::Crypto>
 )
+
+if(KvikIO_IO_URING_SUPPORT)
+  # liburing is a link-only dependency of the static library (see the final code block of the
+  # package config).
+  target_link_libraries(kvikio PRIVATE PkgConfig::liburing)
+endif()
 
 target_compile_definitions(
   kvikio
   PUBLIC $<$<BOOL:${KvikIO_REMOTE_SUPPORT}>:KVIKIO_LIBCURL_FOUND>
          $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
          $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
+         $<$<BOOL:${_kvikio_build_experimental_io}>:KVIKIO_EXPERIMENTAL_IO_FOUND>
+         $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
 )
 
 set_target_properties(
@@ -336,15 +377,21 @@ rapids_cmake_install_lib_dir(lib_dir)
 include(CPack)
 include(GNUInstallDirs)
 
-set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME kvikio)
-
 install(
   TARGETS kvikio
   DESTINATION ${lib_dir}
   EXPORT kvikio-exports
 )
 
-install(DIRECTORY include/kvikio/ DESTINATION include/kvikio)
+if(_kvikio_build_experimental_io)
+  install(DIRECTORY include/kvikio/ DESTINATION include/kvikio)
+else()
+  install(
+    DIRECTORY include/kvikio/
+    DESTINATION include/kvikio
+    PATTERN "experimental" EXCLUDE
+  )
+endif()
 install(FILES ${KvikIO_BINARY_DIR}/include/kvikio/version_config.hpp DESTINATION include/kvikio)
 
 set(doc_string
@@ -357,6 +404,9 @@ set(final_code_string
     "
 set(KvikIO_CUFILE_SUPPORT [=[${cuFile_FOUND}]=])
 set(KvikIO_REMOTE_SUPPORT [=[${KvikIO_REMOTE_SUPPORT}]=])
+set(KvikIO_EXPERIMENTAL_IO [=[${_kvikio_build_experimental_io}]=])
+set(KvikIO_IO_URING_SUPPORT [=[${KvikIO_IO_URING_SUPPORT}]=])
+set(KvikIO_BUILT_SHARED [=[${BUILD_SHARED_LIBS}]=])
 "
 )
 string(
@@ -368,6 +418,12 @@ target_include_directories(kvikio::kvikio INTERFACE ${CUDAToolkit_INCLUDE_DIRS})
 
 if(KvikIO_CUFILE_SUPPORT AND NOT TARGET CUDA::cuFile)
   message(FATAL_ERROR "Compiled with cuFile support but cuFile not found")
+endif()
+
+# A static libkvikio with the io_uring transport links liburing into its consumers.
+if(KvikIO_IO_URING_SUPPORT AND NOT KvikIO_BUILT_SHARED AND NOT TARGET PkgConfig::liburing)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing>=2.3)
 endif()
 ]=]
 )
