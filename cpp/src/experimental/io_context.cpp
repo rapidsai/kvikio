@@ -25,6 +25,9 @@
 
 #include "experimental/async_utils.hpp"
 #include "experimental/io_context_impl.hpp"
+#ifdef KVIKIO_IO_URING_FOUND
+#include "experimental/io_uring/io_uring_transport.hpp"
+#endif
 #include "experimental/read_request.hpp"
 
 namespace kvikio::experimental {
@@ -261,9 +264,29 @@ IoContextImpl::IoContextImpl(IoContextOptions options)
         "kvikio: the POSIX_LIBCURL transport of IoContext is not implemented yet");
     case TransportPolicy::PREFER_IO_URING:
     case TransportPolicy::IO_URING: {
+#ifdef KVIKIO_IO_URING_FOUND
+      if (auto const error = probe_io_uring(); error != 0) {
+        bool const forbidden = error == EPERM || error == EACCES || error == ENOSYS;
+        std::string what     = io_uring_probe_error_hint(error);
+        if (forbidden && _options.transport == TransportPolicy::PREFER_IO_URING) {
+          what += " The POSIX and libcurl fallback of PREFER_IO_URING is not implemented yet.";
+        }
+        throw std::system_error(error, std::generic_category(), what);
+      }
+      _transport_kind = TransportKind::IO_URING;
+      _close          = new CloseState{_options.io_uring.num_reactors};
+      try {
+        _transport = make_io_uring_transport(_options.io_uring, _close);
+      } catch (...) {
+        _close->release();
+        throw;
+      }
+      _close->attach_transport(*_transport);
+#else
       throw std::system_error(ENOTSUP,
                               std::generic_category(),
                               "kvikio: built without io_uring support (KvikIO_IO_URING_SUPPORT)");
+#endif
       break;
     }
     default: throw_invalid("unknown IoContext transport policy");

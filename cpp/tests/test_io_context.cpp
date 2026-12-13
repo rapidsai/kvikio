@@ -1,0 +1,1376 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// Tests for kvikio::experimental::IoContext on the local io_uring transport (host reads).
+// Tests requiring io_uring skip when unavailable; seccomp refusal tests run in a child process.
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+// GCC 15 at -O1 (e.g. TSan) emits a false-positive -Wmaybe-uninitialized inside stdexec v0.11.0's
+// `__var::__variant::__destroy` when instantiating `stdexec::spawn_future`.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+#include <stdexec/execution.hpp>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <kvikio/error.hpp>
+#include <kvikio/experimental/io_context.hpp>
+
+#include "utils/child_process.hpp"
+#include "utils/io_test_utils.hpp"
+#include "utils/utils.hpp"
+
+namespace kx = kvikio::experimental;
+using kvikio::test::AlignedBuffer;
+using kvikio::test::holds_pattern;
+using kvikio::test::pattern_byte;
+using kvikio::test::PatternFile;
+
+namespace {
+
+class IoContextTest : public ::testing::Test {
+ protected:
+  void SetUp() override { KVIKIO_SKIP_WITHOUT_IO_URING(); }
+};
+
+/// Wait until @p predicate holds, up to @p timeout.
+template <class Predicate>
+bool eventually(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::seconds{10})
+{
+  auto const deadline = std::chrono::steady_clock::now() + timeout;
+  while (!predicate()) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  return true;
+}
+
+}  // namespace
+
+// -------------------------------------------------------------------------------------------------
+// Single reads
+
+TEST_F(IoContextTest, read_is_lazy_and_unstarted_senders_do_not_touch_buffers)
+{
+  PatternFile const file{(1 << 20) + 7};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  // Destroyed unstarted (unconnected & connected): zero I/O, untouched buffer.
+  {
+    AlignedBuffer untouched{4096, 0xEE};
+    auto s1 = context.read(object, {{0, 4096}, untouched.data()});
+    auto op = stdexec::connect(context.read(object, {{4096, 4096}, untouched.data()}),
+                               kvikio::test::TestReceiver<std::size_t>{
+                                 std::make_shared<kvikio::test::SharedOutcome<std::size_t>>()});
+    (void)s1;
+    (void)op;
+    EXPECT_TRUE(untouched.all(0xEE));
+  }
+
+  // Created sender submits only when started.
+  AlignedBuffer buffer{100'000, 0xEE};
+  auto sender = context.read(object, {{4099, 100'000}, buffer.data()});
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  EXPECT_TRUE(buffer.all(0xEE));
+  auto const result = kvikio::test::wait_for(std::move(sender));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_EQ(*result.value, 100'000);
+  EXPECT_TRUE(holds_pattern(buffer.data(), 4099, 100'000));
+}
+
+TEST_F(IoContextTest, read_past_the_known_length_throws_and_touches_nothing)
+{
+  PatternFile const file{8};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  ASSERT_EQ(object.size(), 8);
+  AlignedBuffer buffer{16, 0x5A};
+
+  EXPECT_THROW((void)context.read(object, {{6, 4}, buffer.data()}), std::invalid_argument);
+  EXPECT_THROW((void)context.read(object, {{9, 0}, buffer.data()}), std::invalid_argument);
+  EXPECT_THROW((void)context.read(object, {{SIZE_MAX, 2}, buffer.data()}), std::invalid_argument);
+  EXPECT_TRUE(buffer.all(0x5A));
+
+  // Trimmed to the length, the read is complete.
+  auto const tail = kvikio::test::wait_for(context.read(object, {{6, 2}, buffer.data()}));
+  ASSERT_TRUE(tail.succeeded()) << tail.what();
+  EXPECT_EQ(*tail.value, 2);
+  EXPECT_TRUE(holds_pattern(buffer.data(), 6, 2));
+
+  // An empty range at the end succeeds with 0.
+  auto const empty = kvikio::test::wait_for(context.read(object, {{8, 0}, nullptr}));
+  ASSERT_TRUE(empty.succeeded()) << empty.what();
+  EXPECT_EQ(*empty.value, 0);
+}
+
+TEST_F(IoContextTest, read_of_a_file_truncated_after_open_fails_with_eio)
+{
+  PatternFile const file{1 << 20};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  std::filesystem::resize_file(file.path(), 4096);
+  AlignedBuffer buffer{1 << 20};
+
+  auto const cut = kvikio::test::wait_for(context.read(object, {{0, 1 << 20}, buffer.data()}));
+  ASSERT_EQ(cut.how, decltype(cut)::Kind::ERROR);
+  EXPECT_EQ(cut.error_code(), std::errc::io_error) << cut.what();
+
+  // What is still in the file reads fine.
+  auto const kept = kvikio::test::wait_for(context.read(object, {{0, 4096}, buffer.data()}));
+  ASSERT_TRUE(kept.succeeded()) << kept.what();
+  EXPECT_TRUE(holds_pattern(buffer.data(), 0, 4096));
+}
+
+TEST_F(IoContextTest, unaligned_and_aligned_reads_return_the_same_bytes)
+{
+  PatternFile const file{3 * 4096 + 100};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  // Aligned offset, length and buffer qualify for O_DIRECT; the odd one goes through the page
+  // cache.
+  for (auto const range : {kx::ByteRange{4096, 2 * 4096}, kx::ByteRange{1, 3 * 4096 + 99}}) {
+    AlignedBuffer buffer{range.size};
+    auto const result = kvikio::test::wait_for(context.read(object, {range, buffer.data()}));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_TRUE(holds_pattern(buffer.data(), range.offset, range.size));
+  }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Opening objects
+
+TEST_F(IoContextTest, open_reports_size_and_a_reusable_identity)
+{
+  EXPECT_TRUE(kx::IoObject{}.identity().empty());
+  EXPECT_TRUE(kx::IoObject{}.path().empty());
+
+  PatternFile const file{12345};
+  PatternFile const other{12345};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  EXPECT_EQ(object.size(), 12345);
+  EXPECT_FALSE(object.writable());
+  EXPECT_EQ(object.path(), file.path());
+
+  auto const identity = object.identity();
+  EXPECT_FALSE(identity.empty());
+  // Two opens of the same unchanged file have equal identities; a distinct file does not.
+  EXPECT_EQ(context.open(file.path()).identity(), identity);
+  EXPECT_NE(context.open(other.path()).identity(), identity);
+}
+
+TEST_F(IoContextTest, an_open_object_keeps_reading_its_file_after_a_rename_or_a_replacement)
+{
+  PatternFile const file{8192};
+  kx::IoContext context;
+  auto const object   = context.open(file.path());
+  auto const identity = object.identity();
+
+  auto const moved = file.path() + ".moved";
+  std::filesystem::rename(file.path(), moved);
+  {
+    std::ofstream replacement(file.path(), std::ios::binary);
+    replacement << std::string(100, 'x');
+  }
+  // The handle still reads the original bytes, and its identity did not change.
+  AlignedBuffer buffer{8192};
+  auto const result = kvikio::test::wait_for(context.read(object, {{0, 8192}, buffer.data()}));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_TRUE(holds_pattern(buffer.data(), 0, 8192));
+  EXPECT_EQ(object.identity(), identity);
+  // The replacement is a different file and gets a different identity.
+  auto const replacement = context.open(file.path());
+  EXPECT_FALSE(replacement.identity().empty());
+  EXPECT_NE(replacement.identity(), identity);
+  // The moved path still holds the original bytes; a rename may update ctime, so its identity
+  // need not match the original handle.
+  auto const reopened = context.open(moved);
+  EXPECT_FALSE(reopened.identity().empty());
+  EXPECT_NE(reopened.identity(), replacement.identity());
+  std::filesystem::remove(moved);
+}
+
+TEST_F(IoContextTest, open_accepts_file_scheme_paths)
+{
+  PatternFile const file{100};
+  kx::IoContext context;
+  for (auto const& path :
+       {"file:" + file.path(), "file://" + file.path(), "FILE://localhost" + file.path()}) {
+    auto const object = context.open(path);
+    EXPECT_EQ(object.size(), 100) << path;
+    EXPECT_EQ(object.path(), file.path()) << path;
+  }
+
+  auto const expect_invalid = [&](std::string const& path) {
+    try {
+      (void)context.open(path);
+      ADD_FAILURE() << "expected GenericSystemError for " << path;
+    } catch (kvikio::GenericSystemError const& e) {
+      EXPECT_EQ(e.code(), std::errc::invalid_argument) << path;
+    }
+  };
+  for (auto const* path :
+       {"file:", "FILE:", "file://", "file:relative/path.bin", "file://fileserver"}) {
+    expect_invalid(path);
+  }
+  expect_invalid("file://fileserver" + file.path());
+  expect_invalid(file.path() + '\0' + "ignored");
+  for (auto const* suffix : {"%00ignored", "%ZZ", "%2"}) {
+    expect_invalid("file://" + file.path() + suffix);
+  }
+
+  // The same existing file must open by bare path and escaped URI, but not by a raw URI.
+  kvikio::test::TempDir dir;
+  for (auto const& [name, encoded] : {std::pair{"a+b?c", "a+b%3Fc"},
+                                      std::pair{"a#b", "a%23b"},
+                                      std::pair{"a b", "a%20b"},
+                                      std::pair{"a[b]", "a%5Bb%5D"}}) {
+    auto const literal = (dir.path() / name).string();
+    std::ofstream{literal} << "data";
+    auto const bare    = context.open(literal);
+    auto const escaped = context.open("file://" + (dir.path() / encoded).string());
+    EXPECT_EQ(escaped.path(), literal);
+    EXPECT_EQ(escaped.identity(), bare.identity());
+    expect_invalid("file://" + literal);
+  }
+
+  // Remote URI schemes (including underscore-separated internal schemes) must fail with
+  // NotImplementedError instead of falling through to ENOENT.
+  for (auto const* uri : {"s3://bucket/key.parquet",
+                          "rdma_s3://bucket/key.parquet",
+                          "https://example.com/file.bin",
+                          "http://example.com/file.bin",
+                          "gs://bucket/object",
+                          "az://container/blob",
+                          "hdfs://namenode/path"}) {
+    EXPECT_THROW((void)context.open(uri), kx::NotImplementedError) << uri;
+  }
+}
+
+TEST_F(IoContextTest, open_keeps_the_errno_of_a_missing_file_and_rejects_non_regular_files)
+{
+  kx::IoContext context;
+  kvikio::test::TempDir dir;
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.open((dir.path() / "missing").string()); },
+    std::errc::no_such_file_or_directory));
+  EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)context.open(dir.path().string()); },
+                                                std::errc::invalid_argument));
+  EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)context.open("/dev/null"); },
+                                                std::errc::invalid_argument));
+  auto const fifo = (dir.path() / "pipe.fifo").string();
+  ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+  EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)context.open(fifo); },
+                                                std::errc::invalid_argument));
+}
+
+TEST_F(IoContextTest, one_context_reads_many_files_concurrently)
+{
+  constexpr std::size_t n_files   = 8;
+  constexpr std::size_t n_threads = 4;
+  constexpr std::size_t bytes     = 256 * 1024 + 3;
+  std::vector<std::unique_ptr<PatternFile>> files;
+  for (std::size_t i = 0; i < n_files; ++i) {
+    files.push_back(std::make_unique<PatternFile>(bytes));
+  }
+  kx::IoContext context;
+  std::vector<kx::IoObject> objects;
+  for (auto const& file : files) {
+    objects.push_back(context.open(file->path()));
+  }
+  std::atomic<std::size_t> failures{0};
+  std::vector<std::thread> threads;
+  for (std::size_t thread_idx = 0; thread_idx < n_threads; ++thread_idx) {
+    threads.emplace_back([&, thread_idx] {
+      for (std::size_t round = 0; round < 8; ++round) {
+        for (std::size_t file_idx = 0; file_idx < n_files; ++file_idx) {
+          AlignedBuffer buffer{bytes};
+          auto const offset = (thread_idx * 4096 + round * 17) % 4096;
+          auto const size   = bytes - offset;
+          auto const result = kvikio::test::wait_for(
+            context.read(objects[file_idx], {{offset, size}, buffer.data()}));
+          if (!result.succeeded() || *result.value != size ||
+              !holds_pattern(buffer.data(), offset, size)) {
+            failures.fetch_add(1);
+          }
+        }
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Batch reads
+
+namespace {
+
+struct BatchFixture {
+  static constexpr std::size_t file_bytes = 6 * 65536 + 11;
+  PatternFile file{file_bytes};
+  AlignedBuffer contiguous{70000};
+  AlignedBuffer chunked{3 * 65536};
+  std::vector<kx::HostChunk> chunks;
+  std::vector<kx::ReadSlice> slices;
+
+  BatchFixture()
+  {
+    // Slice 0: one unaligned contiguous range. Slice 1: an aligned range in three chunks of
+    // its own buffer. Slice 2: empty.
+    for (std::size_t i = 0; i < 3; ++i) {
+      chunks.push_back(kx::HostChunk{
+        {65536 * (2 + i), 65536}, chunked.data() + i * 65536, 100 + static_cast<std::uint64_t>(i)});
+    }
+    slices.push_back(kx::ReadSlice{{13, 70000}, contiguous.data(), {}, {}, 7});
+    slices.push_back(kx::ReadSlice{{2 * 65536, 3 * 65536}, nullptr, chunks, {}, 0});
+    slices.push_back(kx::ReadSlice{{100, 0}, nullptr, {}, {}, 0});
+  }
+
+  [[nodiscard]] bool filled() const
+  {
+    return holds_pattern(contiguous.data(), 13, 70000) &&
+           holds_pattern(chunked.data(), 2 * 65536, 3 * 65536);
+  }
+};
+
+struct ChunkCollector {
+  std::mutex mutex;
+  std::map<std::uint64_t, kx::ReadyChunk> seen;
+  std::atomic<std::size_t> invocations{0};
+  std::atomic<std::size_t> duplicates{0};
+  std::atomic<std::size_t> bad_payloads{0};
+
+  static void on_ready(std::span<kx::ReadyChunk const> chunks, void* user) noexcept
+  {
+    auto* self = static_cast<ChunkCollector*>(user);
+    self->invocations.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lock(self->mutex);
+    for (auto const& chunk : chunks) {
+      if (!holds_pattern(chunk.data, chunk.range.offset, chunk.range.size)) {
+        self->bad_payloads.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (!self->seen.emplace(chunk.id, chunk).second) {
+        self->duplicates.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  [[nodiscard]] kx::ReadyChunkCallback callback() noexcept
+  {
+    return kx::ReadyChunkCallback{&ChunkCollector::on_ready, this};
+  }
+};
+
+}  // namespace
+
+TEST_F(IoContextTest, batch_read_fills_contiguous_and_chunked_targets)
+{
+  BatchFixture batch;
+  kx::IoContext context;
+  auto const object = context.open(batch.file.path());
+  auto const result = kvikio::test::wait_for(context.batch_read(object, batch.slices));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_EQ(*result.value, 70000 + 3 * 65536);
+  EXPECT_TRUE(batch.filled());
+}
+
+TEST_F(IoContextTest, batch_read_validates_slices_and_handles_empty_batch)
+{
+  BatchFixture batch;
+  kx::IoContext context;
+  auto const object = context.open(batch.file.path());
+
+  auto const empty = kvikio::test::wait_for(context.batch_read(object, {}));
+  ASSERT_TRUE(empty.succeeded()) << empty.what();
+  EXPECT_EQ(*empty.value, 0);
+
+  batch.slices.push_back(kx::ReadSlice{{BatchFixture::file_bytes - 4, 5}, batch.contiguous.data()});
+  EXPECT_THROW((void)context.batch_read(object, batch.slices), std::invalid_argument);
+  EXPECT_TRUE(batch.contiguous.all(0xEE) && batch.chunked.all(0xEE));
+
+  AlignedBuffer buf{65536, 0xEE};
+  std::vector<kx::HostChunk> gap{{{0, 4096}, buf.data(), 0}, {{8192, 4096}, buf.data(), 1}};
+  for (auto const& bad : {kx::ReadSlice{{0, 12288}, nullptr, gap},
+                          kx::ReadSlice{{0, 4096}, buf.data(), gap},
+                          kx::ReadSlice{{0, 4096}, nullptr, {}},
+                          kx::ReadSlice{{0, 0}, nullptr, gap}}) {
+    std::array<kx::ReadSlice, 1> const one{bad};
+    EXPECT_THROW((void)context.batch_read(object, one), std::invalid_argument);
+  }
+  EXPECT_TRUE(buf.all(0xEE));
+}
+
+TEST_F(IoContextTest, batch_read_on_chunk_ready_delivers_merged_chunks_once)
+{
+  // 1. Mixed contiguous + scatter batch notifies each target once before completion.
+  {
+    BatchFixture batch;
+    kx::IoContext context;
+    auto const object = context.open(batch.file.path());
+    ChunkCollector collector;
+    auto const result =
+      kvikio::test::wait_for(context.batch_read(object, batch.slices, {}, collector.callback()));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(*result.value, 70000 + 3 * 65536);
+    EXPECT_EQ(collector.duplicates.load(), 0);
+    EXPECT_EQ(collector.bad_payloads.load(), 0);
+    ASSERT_EQ(collector.seen.size(), 4);
+    EXPECT_EQ(collector.seen.at(7).slice_index, 0);
+    for (std::uint64_t id = 100; id < 103; ++id) {
+      EXPECT_EQ(collector.seen.at(id).slice_index, 1);
+      EXPECT_EQ(collector.seen.at(id).memory_kind, kvikio::MemoryKind::HOST);
+    }
+  }
+
+  // 2. 16 merged chunks arrive in a single batched callback invocation.
+  {
+    constexpr std::size_t num_chunks  = 16;
+    constexpr std::size_t chunk_bytes = 4096;
+    constexpr std::size_t total_bytes = num_chunks * chunk_bytes;
+    PatternFile const file{total_bytes};
+    AlignedBuffer buffer{total_bytes};
+    std::vector<kx::HostChunk> chunks;
+    chunks.reserve(num_chunks);
+    for (std::size_t i = 0; i < num_chunks; ++i) {
+      chunks.push_back({{i * chunk_bytes, chunk_bytes}, buffer.data() + i * chunk_bytes, 1000 + i});
+    }
+    std::array<kx::ReadSlice, 1> const slices{kx::ReadSlice{{0, total_bytes}, nullptr, chunks}};
+    kx::IoContext context;
+    ChunkCollector collector;
+    auto const result = kvikio::test::wait_for(
+      context.batch_read(context.open(file.path()), slices, {}, collector.callback()));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(collector.invocations.load(), 1);
+    EXPECT_EQ(collector.seen.size(), num_chunks);
+    EXPECT_EQ(collector.duplicates.load() + collector.bad_payloads.load(), 0);
+  }
+}
+
+TEST_F(IoContextTest, failed_and_truncated_batches_publish_filled_prefix_before_error)
+{
+  // Multi-slice truncation and single merged-scatter-slice truncation both publish filled prefixes.
+  constexpr std::size_t chunk_bytes = 4096;
+  PatternFile const file{2 * chunk_bytes};
+  AlignedBuffer buf{2 * chunk_bytes, 0xEE};
+  kx::IoContextOptions opts;
+  opts.io_uring.num_reactors = 1;
+  kx::IoContext context{opts};
+  auto const object = context.open(file.path());
+  std::filesystem::resize_file(file.path(), chunk_bytes);
+
+  std::array<kx::ReadSlice, 2> const two_slices{
+    kx::ReadSlice{{0, chunk_bytes}, buf.data(), {}, {}, 1},
+    kx::ReadSlice{{chunk_bytes, chunk_bytes}, buf.data() + chunk_bytes, {}, {}, 2},
+  };
+  std::array<kx::HostChunk, 2> const scatter{
+    kx::HostChunk{{0, chunk_bytes}, buf.data(), 1},
+    kx::HostChunk{{chunk_bytes, chunk_bytes}, buf.data() + chunk_bytes, 2},
+  };
+  std::array<kx::ReadSlice, 1> const merged{kx::ReadSlice{{0, 2 * chunk_bytes}, nullptr, scatter}};
+
+  for (auto const slices :
+       {std::span<kx::ReadSlice const>{two_slices}, std::span<kx::ReadSlice const>{merged}}) {
+    ChunkCollector collector;
+    auto const result =
+      kvikio::test::wait_for(context.batch_read(object, slices, {}, collector.callback()));
+    ASSERT_EQ(result.how, decltype(result)::Kind::ERROR);
+    EXPECT_EQ(result.error_code(), std::errc::io_error);
+    EXPECT_EQ(collector.duplicates.load() + collector.bad_payloads.load(), 0);
+    ASSERT_EQ(collector.seen.size(), 1);
+    EXPECT_EQ(collector.seen.at(1).id, 1);
+    EXPECT_TRUE(holds_pattern(buf.data(), 0, chunk_bytes));
+  }
+}
+
+TEST_F(IoContextTest, batch_read_concurrent_callback_and_stop_token_stress)
+{
+  constexpr std::size_t num_slices       = 16;
+  constexpr std::size_t chunks_per_slice = 4;
+  constexpr std::size_t total_chunks     = num_slices * chunks_per_slice;
+  constexpr std::size_t chunk_bytes      = 4096;
+  constexpr std::size_t total_bytes      = total_chunks * chunk_bytes;
+  PatternFile const file{total_bytes};
+  AlignedBuffer buffer{total_bytes};
+
+  std::vector<kx::HostChunk> chunks;
+  chunks.reserve(total_chunks);
+  std::vector<kx::ReadSlice> slices;
+  slices.reserve(num_slices);
+  for (std::size_t s = 0; s < num_slices; ++s) {
+    auto const first = chunks.size();
+    for (std::size_t c = 0; c < chunks_per_slice; ++c) {
+      auto const id = s * chunks_per_slice + c;
+      chunks.push_back(
+        kx::HostChunk{{id * chunk_bytes, chunk_bytes}, buffer.data() + id * chunk_bytes, id});
+    }
+    slices.push_back(
+      kx::ReadSlice{{s * chunks_per_slice * chunk_bytes, chunks_per_slice * chunk_bytes},
+                    nullptr,
+                    std::span<kx::HostChunk const>{chunks.data() + first, chunks_per_slice}});
+  }
+
+  kx::IoContextOptions context_options;
+  context_options.io_uring.num_reactors = 4;
+  kx::IoContext context{context_options};
+  auto const object = context.open(file.path());
+
+  for (std::size_t round = 0; round < 40; ++round) {
+    std::fill_n(buffer.data(), total_bytes, static_cast<std::uint8_t>(0xEE));
+    ChunkCollector collector;
+    stdexec::inplace_stop_source stop_source;
+    auto op = kvikio::test::start_with_stop(
+      context.batch_read(object, slices, {}, collector.callback()), stop_source.get_token());
+
+    bool const with_cancel = (round % 2) == 1;
+    if (with_cancel) { stop_source.request_stop(); }
+
+    auto const& comp = op.wait();
+    EXPECT_EQ(collector.duplicates.load(), 0);
+    EXPECT_EQ(collector.bad_payloads.load(), 0);
+    if (!with_cancel) {
+      ASSERT_TRUE(comp.succeeded()) << comp.what();
+      EXPECT_EQ(*comp.value, total_bytes);
+      EXPECT_EQ(collector.seen.size(), total_chunks);
+    } else {
+      EXPECT_TRUE(comp.succeeded() || comp.stopped()) << comp.what();
+      if (comp.succeeded()) {
+        EXPECT_EQ(*comp.value, total_bytes);
+        EXPECT_EQ(collector.seen.size(), total_chunks);
+      }
+    }
+  }
+}
+
+TEST_F(IoContextTest, stop_token_cancels_pre_stopped_and_drains_in_flight_batch)
+{
+  constexpr std::size_t n_slices = 256;
+  constexpr std::size_t stride   = 64 * 1024;
+  PatternFile const file{n_slices * stride};
+  auto buffer = std::make_unique<AlignedBuffer>(n_slices * stride, 0xEE);
+  std::vector<kx::ReadSlice> slices;
+  slices.reserve(n_slices);
+  for (std::size_t i = 0; i < n_slices; ++i) {
+    slices.push_back(kx::ReadSlice{{i * stride, stride}, buffer->data() + i * stride});
+  }
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  // Already-stopped token completes with set_stopped without submitting any I/O.
+  {
+    stdexec::inplace_stop_source pre_stopped;
+    pre_stopped.request_stop();
+    auto const result =
+      kvikio::test::wait_for_with_stop(context.batch_read(object, slices), pre_stopped.get_token());
+    EXPECT_TRUE(result.stopped()) << result.what();
+    EXPECT_TRUE(buffer->all(0xEE));
+  }
+
+  // Requesting stop mid-flight drains all started I/O before completing so the buffer may go.
+  stdexec::inplace_stop_source stop_source;
+  auto op =
+    kvikio::test::start_with_stop(context.batch_read(object, slices), stop_source.get_token());
+  stop_source.request_stop();
+  auto const& result = op.wait();
+  EXPECT_TRUE(result.succeeded() || result.stopped()) << result.what();
+  buffer.reset();
+}
+
+// -------------------------------------------------------------------------------------------------
+// stdexec composition (sync_wait, when_all, continues_on, counting_scope / spawn_future)
+
+TEST_F(IoContextTest, stdexec_sync_wait_when_all_and_continues_on_work_natively)
+{
+  constexpr std::size_t piece = 65536;
+  PatternFile const file{4 * piece};
+  AlignedBuffer buf_a{piece};
+  AlignedBuffer buf_b{piece};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  // sync_wait + when_all
+  auto both =
+    stdexec::sync_wait(stdexec::when_all(context.read(object, {{0, piece}, buf_a.data()}),
+                                         context.read(object, {{piece, piece}, buf_b.data()})));
+  ASSERT_TRUE(both.has_value());
+  EXPECT_EQ(std::get<0>(*both), piece);
+  EXPECT_EQ(std::get<1>(*both), piece);
+  EXPECT_TRUE(holds_pattern(buf_a.data(), 0, piece));
+  EXPECT_TRUE(holds_pattern(buf_b.data(), piece, piece));
+
+  // continues_on transitions completion off the reactor worker thread.
+  stdexec::run_loop loop;
+  std::thread loop_thread([&] { loop.run(); });
+  auto const loop_tid = loop_thread.get_id();
+  std::thread::id then_tid{};
+  auto chained = stdexec::sync_wait(context.read(object, {{2 * piece, piece}, buf_a.data()}) |
+                                    stdexec::continues_on(loop.get_scheduler()) |
+                                    stdexec::then([&](std::size_t n) {
+                                      then_tid = std::this_thread::get_id();
+                                      return n;
+                                    }));
+  loop.finish();
+  loop_thread.join();
+  ASSERT_TRUE(chained.has_value());
+  EXPECT_EQ(std::get<0>(*chained), piece);
+  EXPECT_EQ(then_tid, loop_tid);
+
+  // when_all sibling failure propagates stop_token to cancel and drain the sibling read before
+  // returning.
+  std::filesystem::resize_file(file.path(), 2 * piece);
+  constexpr std::size_t n_large_slices = 32;
+  std::vector<kx::ReadSlice> large_slices;
+  AlignedBuffer large_buf{n_large_slices * piece};
+  for (std::size_t i = 0; i < n_large_slices; ++i) {
+    large_slices.push_back(kx::ReadSlice{{(i % 2) * piece, piece}, large_buf.data() + i * piece});
+  }
+  EXPECT_THROW((void)stdexec::sync_wait(
+                 stdexec::when_all(context.batch_read(object, large_slices),
+                                   context.read(object, {{3 * piece, piece}, buf_b.data()}))),
+               std::system_error);
+}
+
+TEST_F(IoContextTest, stdexec_spawn_future_supports_eager_submission_and_abandon_cancel)
+{
+  constexpr std::size_t bytes = 100'000;
+  PatternFile const file{(1 << 20) + 7};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  AlignedBuffer buffer{bytes, 0xEE};
+  AlignedBuffer abandoned_buf{bytes, 0xEE};
+
+  stdexec::counting_scope scope;
+
+  // Eager submission via spawn_future: I/O runs before the returned sender is awaited, and can be
+  // chained with `| stdexec::then(...)`.
+  auto inflight =
+    stdexec::spawn_future(context.read(object, {{4099, bytes}, buffer.data()}), scope.get_token());
+  ASSERT_TRUE(eventually([&] { return holds_pattern(buffer.data(), 4099, bytes); }));
+
+  auto result =
+    stdexec::sync_wait(std::move(inflight) | stdexec::then([](std::size_t n) { return n + 1; }));
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(std::get<0>(*result), bytes + 1);
+
+  // Abandoning an eager future requests stop and drains safely on scope.join().
+  {
+    auto dropped = stdexec::spawn_future(context.read(object, {{0, bytes}, abandoned_buf.data()}),
+                                         scope.get_token());
+    (void)dropped;
+  }
+  stdexec::sync_wait(scope.join());
+}
+
+// -------------------------------------------------------------------------------------------------
+// Closing, unstarted senders and lifetime
+
+TEST_F(IoContextTest, close_is_lazy_drains_and_rejects_later_calls)
+{
+  constexpr std::size_t n_reads = 64;
+  constexpr std::size_t bytes   = 64 * 1024;
+  PatternFile const file{n_reads * bytes};
+  AlignedBuffer buffer{n_reads * bytes, 0xEE};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  // Creating close() without starting it does not close the context.
+  auto close_sender = context.close();
+  auto probe        = kvikio::test::wait_for(context.read(object, {{0, 4096}, buffer.data()}));
+  ASSERT_TRUE(probe.succeeded()) << probe.what();
+
+  // A sender created before close() that is started afterwards completes with set_stopped.
+  AlignedBuffer late_buf{4096, 0xEE};
+  auto late_sender = context.read(object, {{0, 4096}, late_buf.data()});
+
+  std::vector<kvikio::test::Started<kx::BytesSender>> reads;
+  for (std::size_t i = 0; i < n_reads; ++i) {
+    reads.push_back(
+      kvikio::test::start(context.read(object, {{i * bytes, bytes}, buffer.data() + i * bytes})));
+  }
+
+  // close() is unstoppable: starting it with an already-stopped token still closes and drains.
+  stdexec::inplace_stop_source already_stopped;
+  already_stopped.request_stop();
+  auto const closed =
+    kvikio::test::wait_for_with_stop(std::move(close_sender), already_stopped.get_token());
+  ASSERT_TRUE(closed.succeeded()) << closed.what();
+
+  for (auto& read : reads) {
+    auto const& result = read.wait(std::chrono::milliseconds{0});
+    // Every read reached its terminal state before the close completed.
+    ASSERT_TRUE(result.ready());
+    EXPECT_TRUE(result.succeeded() || result.stopped()) << result.what();
+  }
+
+  auto const late = kvikio::test::wait_for(std::move(late_sender));
+  EXPECT_TRUE(late.stopped()) << late.what();
+  EXPECT_TRUE(late_buf.all(0xEE));
+
+  EXPECT_THROW((void)context.read(object, {{0, 1}, buffer.data()}), std::logic_error);
+  EXPECT_THROW((void)context.open(file.path()), std::logic_error);
+  // close() again completes at once once started.
+  EXPECT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
+}
+
+TEST_F(IoContextTest,
+       inline_completions_can_start_async_close_and_sender_outlives_external_io_object)
+{
+  constexpr std::size_t bytes = 4096;
+  PatternFile const file{bytes};
+  AlignedBuffer buf{bytes};
+
+  // Releasing external IoObject before start() still completes with exact bytes.
+  {
+    kx::IoContext context;
+    auto sender = [&] {
+      auto obj = context.open(file.path());
+      return context.read(obj, {{0, bytes}, buf.data()});
+    }();
+    auto const result = kvikio::test::wait_for(std::move(sender));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(*result.value, bytes);
+    EXPECT_TRUE(holds_pattern(buf.data(), 0, bytes));
+  }
+
+  // Empty read, pre-stopped read, and worker completion may all start `close()` asynchronously.
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode);
+    kx::IoContextOptions options;
+    options.io_uring.num_reactors = 1;
+    auto context                  = std::make_unique<kx::IoContext>(options);
+    auto const object             = context->open(file.path());
+    std::optional<kvikio::test::Started<kx::DoneSender>> close_op;
+    if (mode == 1) {
+      stdexec::inplace_stop_source stop;
+      stop.request_stop();
+      auto read_op = kvikio::test::start_with_stop(
+        stdexec::upon_stopped(context->read(object, {{0, bytes}, buf.data()}),
+                              [&] {
+                                close_op.emplace(context->close());
+                                return std::size_t{0};
+                              }),
+        stop.get_token());
+      ASSERT_TRUE(read_op.wait().succeeded());
+    } else {
+      kx::ReadSlice const slice =
+        mode == 0 ? kx::ReadSlice{{0, 0}, nullptr} : kx::ReadSlice{{0, bytes}, buf.data()};
+      auto read_op =
+        kvikio::test::start(stdexec::then(context->read(object, slice), [&](std::size_t n) {
+          close_op.emplace(context->close());
+          return n;
+        }));
+      ASSERT_TRUE(read_op.wait().succeeded());
+      EXPECT_EQ(*read_op.wait().value, slice.range.size);
+    }
+    ASSERT_TRUE(close_op && close_op->wait().succeeded());
+    context.reset();
+  }
+}
+
+TEST_F(IoContextTest, concurrent_close_and_start_serialize_without_race)
+{
+  PatternFile const file{4096};
+  for (int round = 0; round < 32; ++round) {
+    AlignedBuffer buffer{4096};
+    auto context      = std::make_unique<kx::IoContext>();
+    auto const object = context->open(file.path());
+    auto read_sender  = context->read(object, {{0, 4096}, buffer.data()});
+    auto c1           = context->close();
+    auto c2           = context->close();
+    std::atomic<bool> go{false};
+    std::thread reader([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      auto const outcome = kvikio::test::wait_for(std::move(read_sender));
+      EXPECT_TRUE(outcome.succeeded() || outcome.stopped()) << outcome.what();
+    });
+    std::thread closer1([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      EXPECT_TRUE(kvikio::test::wait_for(std::move(c1)).succeeded());
+    });
+    std::thread closer2([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      EXPECT_TRUE(kvikio::test::wait_for(std::move(c2)).succeeded());
+    });
+    go.store(true, std::memory_order_release);
+    closer1.join();
+    closer2.join();
+    reader.join();
+    context.reset();
+  }
+}
+
+TEST_F(IoContextTest, two_contexts_are_independent)
+{
+  PatternFile const file{65536};
+  AlignedBuffer buffer{65536};
+  kx::IoContext first;
+  kx::IoContext second;
+  auto const from_first  = first.open(file.path());
+  auto const from_second = second.open(file.path());
+  ASSERT_TRUE(kvikio::test::wait_for(first.close()).succeeded());
+  auto const result = kvikio::test::wait_for(second.read(from_second, {{0, 65536}, buffer.data()}));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_TRUE(holds_pattern(buffer.data(), 0, 65536));
+  // An IoObject is bound to the IoContext that opened it: metadata remains queryable after its
+  // owning context closes, while another IoContext rejects it with std::invalid_argument.
+  EXPECT_EQ(from_first.size(), 65536);
+  EXPECT_FALSE(from_first.identity().empty());
+  AlignedBuffer cross_buffer{64, 0xEE};
+  EXPECT_THROW((void)second.read(from_first, {{1, 10}, cross_buffer.data()}),
+               std::invalid_argument);
+  std::vector<kx::ReadSlice> const cross_slices{{{1, 10}, cross_buffer.data()}};
+  EXPECT_THROW((void)second.batch_read(from_first, cross_slices), std::invalid_argument);
+  EXPECT_TRUE(cross_buffer.all(0xEE));
+}
+
+TEST_F(IoContextTest, unimplemented_operations_and_empty_object_fail_synchronously)
+{
+  kvikio::test::TempDir dir;
+  auto const new_path = (dir.path() / "new.bin").string();
+  PatternFile const file{4096};
+  AlignedBuffer buf{4096, 0xEE};
+  kx::IoContext context;
+
+  // Empty IoObject rejects every operation.
+  kx::IoObject const empty_object;
+  std::array<kx::ReadSlice, 1> const one_read{kx::ReadSlice{{0, 1}, buf.data()}};
+  EXPECT_THROW((void)context.read(empty_object, one_read[0]), std::invalid_argument);
+  EXPECT_THROW((void)context.batch_read(empty_object, one_read), std::invalid_argument);
+  EXPECT_THROW((void)context.write(empty_object, {{0, 1}, buf.data()}), std::invalid_argument);
+  EXPECT_THROW((void)context.flush(empty_object), std::invalid_argument);
+
+  // Writable opens, writes, flushes, and device reads throw NotImplementedError synchronously.
+  kx::OpenOptions writable;
+  writable.write_mode = kx::WriteMode::CREATE_OR_TRUNCATE;
+  EXPECT_THROW((void)context.open(new_path, writable), kx::NotImplementedError);
+  EXPECT_FALSE(std::filesystem::exists(new_path));
+
+  auto const object = context.open(file.path());
+  kx::WriteSlice const ws{{0, 4096}, buf.data()};
+  std::array<kx::WriteSlice, 1> const ws_span{ws};
+  EXPECT_THROW((void)context.write(object, ws), kx::NotImplementedError);
+  EXPECT_THROW((void)context.write(object, ws_span), kx::NotImplementedError);
+  EXPECT_THROW((void)context.flush(object), kx::NotImplementedError);
+
+  kx::ReadSlice const dev_slice{{0, 4096}, nullptr, {}, buf.data()};
+  std::array<kx::ReadSlice, 1> const dev_span{dev_slice};
+  kx::ReadOptions dev_opts;
+  dev_opts.device_id = 0;
+  EXPECT_THROW((void)context.read(object, dev_slice, dev_opts), kx::NotImplementedError);
+  EXPECT_THROW((void)context.batch_read(object, dev_span, dev_opts), kx::NotImplementedError);
+  EXPECT_TRUE(buf.all(0xEE));
+}
+
+TEST_F(IoContextTest, options_are_checked_before_the_transport_starts)
+{
+  EXPECT_EQ(kx::HostStagingOptions{}.budget_bytes, 0);
+  kx::IoContextOptions none;
+  none.io_uring.num_reactors = 0;
+  EXPECT_THROW(kx::IoContext{none}, std::invalid_argument);
+  kx::IoContextOptions odd_block;
+  odd_block.host_staging.budget_bytes = std::size_t{64} << 20;
+  odd_block.host_staging.block_bytes  = 1000;
+  EXPECT_THROW(kx::IoContext{odd_block}, std::invalid_argument);
+  kx::IoContextOptions tiny_budget;
+  tiny_budget.host_staging.budget_bytes = 4096;
+  tiny_budget.host_staging.block_bytes  = 8192;
+  EXPECT_THROW(kx::IoContext{tiny_budget}, std::invalid_argument);
+  kx::IoContextOptions valid_budget;
+  valid_budget.host_staging.budget_bytes = std::size_t{64} << 20;
+  valid_budget.host_staging.block_bytes  = std::size_t{1} << 20;
+  EXPECT_THROW(kx::IoContext{valid_budget}, kx::NotImplementedError);
+  kx::IoContextOptions groups;
+  groups.reactor_groups.push_back(kx::ReactorGroup{0});
+  EXPECT_THROW(kx::IoContext{groups}, kx::NotImplementedError);
+  kx::IoContextOptions blocks;
+  std::vector<std::uint8_t> block(4096);
+  blocks.host_staging.blocks.push_back(block.data());
+  EXPECT_THROW(kx::IoContext{blocks}, kx::NotImplementedError);
+  kx::IoContextOptions blocks_bad_align     = blocks;
+  blocks_bad_align.host_staging.block_bytes = 1000;
+  EXPECT_THROW(kx::IoContext{blocks_bad_align}, std::invalid_argument);
+  kx::IoContextOptions budget_and_blocks      = blocks;
+  budget_and_blocks.host_staging.budget_bytes = std::size_t{64} << 20;
+  EXPECT_THROW(kx::IoContext{budget_and_blocks}, std::invalid_argument);
+  kx::IoContextOptions budget_and_owner;
+  budget_and_owner.host_staging.budget_bytes = std::size_t{64} << 20;
+  budget_and_owner.host_staging.blocks_owner = std::make_shared<int>(1);
+  EXPECT_THROW(kx::IoContext{budget_and_owner}, std::invalid_argument);
+  kx::IoContextOptions group_conflict;
+  kx::ReactorGroup conflicting_group{0};
+  conflicting_group.host_staging               = kx::HostStagingOptions{};
+  conflicting_group.host_staging->budget_bytes = std::size_t{64} << 20;
+  conflicting_group.host_staging->blocks.push_back(block.data());
+  group_conflict.reactor_groups.push_back(std::move(conflicting_group));
+  EXPECT_THROW(kx::IoContext{group_conflict}, std::invalid_argument);
+  kx::IoContextOptions blocks_owner_only;
+  blocks_owner_only.host_staging.blocks_owner = std::make_shared<int>(1);
+  EXPECT_THROW(kx::IoContext{blocks_owner_only}, kx::NotImplementedError);
+  kx::IoContextOptions posix_zero_reactors;
+  posix_zero_reactors.transport             = kx::TransportPolicy::POSIX_LIBCURL;
+  posix_zero_reactors.io_uring.num_reactors = 0;
+  EXPECT_THROW(kx::IoContext{posix_zero_reactors}, kx::NotImplementedError);
+  kx::IoContextOptions bad_transport;
+  bad_transport.transport = static_cast<kx::TransportPolicy>(99);
+  EXPECT_THROW(kx::IoContext{bad_transport}, std::invalid_argument);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Transport selection
+
+TEST_F(IoContextTest, default_context_prefers_and_uses_io_uring)
+{
+  auto const before = kvikio::test::thread_count();
+  kx::IoContext context;
+  EXPECT_EQ(context.transport(), kx::TransportKind::IO_URING);
+  EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
+  kx::IoContextOptions only;
+  only.transport = kx::TransportPolicy::IO_URING;
+  kx::IoContext io_uring{only};
+  EXPECT_EQ(io_uring.transport(), kx::TransportKind::IO_URING);
+}
+
+// The refusal tests do not skip: they forbid io_uring themselves, in a child process, before
+// anything in it probed.
+
+TEST(IoContextTransportTest, io_uring_and_prefer_io_uring_preserve_probe_errors)
+{
+#ifndef KVIKIO_IO_URING_FOUND
+  GTEST_SKIP() << "KvikIO was built without io_uring";
+#endif
+  if (!kvikio::test::in_child_process()) {
+    auto const status = kvikio::test::run_current_test_in_child();
+    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+    EXPECT_EQ(status, 0);
+    return;
+  }
+  // Inject EMFILE only for the probe so the exception runtime can still open descriptors.
+  // The next filter changes the error; a transient result must not mask it.
+  if (!kvikio::test::deny_io_uring_setup(EMFILE)) { std::_Exit(kvikio::test::child_skipped); }
+  EXPECT_TRUE(kvikio::test::throws_system_error([] { (void)kx::IoContext{}; },
+                                                std::errc::too_many_files_open));
+  ASSERT_TRUE(kvikio::test::deny_io_uring_setup(EPERM));
+  for (auto const selection :
+       {kx::TransportPolicy::IO_URING, kx::TransportPolicy::PREFER_IO_URING}) {
+    kx::IoContextOptions options;
+    options.transport = selection;
+    try {
+      kx::IoContext context{options};
+      ADD_FAILURE() << "the context was constructed";
+    } catch (kvikio::GenericSystemError const& e) {
+      EXPECT_EQ(e.code(), std::errc::operation_not_permitted) << e.what();
+      EXPECT_NE(std::string_view{e.what()}.find("seccomp"), std::string_view::npos) << e.what();
+    }
+  }
+}
+
+TEST(IoContextTransportTest, posix_libcurl_is_not_implemented_and_never_probes_io_uring)
+{
+  if (!kvikio::test::in_child_process()) {
+    auto const status = kvikio::test::run_current_test_in_child();
+    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+    EXPECT_EQ(status, 0);  // a probe would have killed the child with SIGSYS
+    return;
+  }
+  if (!kvikio::test::deny_io_uring_setup(EPERM, /*kill=*/true)) {
+    std::_Exit(kvikio::test::child_skipped);
+  }
+  kx::IoContextOptions options;
+  options.transport = kx::TransportPolicy::POSIX_LIBCURL;
+  EXPECT_THROW(kx::IoContext{options}, kx::NotImplementedError);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Schedulers
+
+TEST_F(IoContextTest, io_uring_reads_complete_while_the_scheduler_never_runs)
+{
+  PatternFile const file{65536};
+  AlignedBuffer buffer{65536};
+  stdexec::run_loop paused;  // never run
+  kx::IoContextOptions options;
+  options.scheduler = stdexec::task_scheduler{paused.get_scheduler()};
+  kx::IoContext context{options};
+  auto const object = context.open(file.path());
+  kx::ReadOptions request;
+  request.scheduler = stdexec::task_scheduler{paused.get_scheduler()};
+  auto const result =
+    kvikio::test::wait_for(context.read(object, {{0, 65536}, buffer.data()}, request));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_TRUE(holds_pattern(buffer.data(), 0, 65536));
+}
+
+TEST_F(IoContextTest, io_uring_alone_creates_no_default_scheduler_threads)
+{
+  if (!kvikio::test::in_child_process()) {
+    EXPECT_EQ(kvikio::test::run_current_test_in_child(), 0);
+    return;
+  }
+  PatternFile const file{65536};
+  AlignedBuffer buffer{65536};
+#if defined(__SANITIZE_THREAD__)
+  // TSan lazily spawns its background thread on the first thread creation; trigger it before
+  // snapshotting the baseline thread count.
+  std::thread([] {}).join();
+#endif
+  auto const before = kvikio::test::thread_count();
+  {
+    kx::IoContext context;
+    EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
+    auto const object = context.open(file.path());
+    ASSERT_TRUE(
+      kvikio::test::wait_for(context.read(object, {{0, 65536}, buffer.data()})).succeeded());
+    EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
+  }
+  EXPECT_EQ(kvikio::test::thread_count(), before);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Borrowed-descriptor compile-time checks, zero-byte slices, self-destroying receivers & fairness
+
+namespace {
+
+template <class Range>
+concept CanBatchRead = requires(kx::IoContext & ctx, kx::IoObject const& obj, Range&& r)
+{
+  ctx.batch_read(obj, std::forward<Range>(r));
+};
+
+template <class Arg>
+concept CanWrite = requires(kx::IoContext & ctx, kx::IoObject const& obj, Arg&& arg)
+{
+  ctx.write(obj, std::forward<Arg>(arg));
+};
+
+static_assert(CanBatchRead<std::vector<kx::ReadSlice>&>);
+static_assert(CanBatchRead<std::vector<kx::ReadSlice> const&>);
+static_assert(CanBatchRead<std::array<kx::ReadSlice, 2>&>);
+static_assert(CanBatchRead<std::span<kx::ReadSlice const>>);
+static_assert(CanBatchRead<std::span<kx::ReadSlice>>);
+static_assert(!CanBatchRead<std::vector<kx::ReadSlice>>);
+static_assert(!CanBatchRead<std::vector<kx::ReadSlice>&&>);
+static_assert(!CanBatchRead<std::array<kx::ReadSlice, 2>>);
+
+static_assert(CanWrite<kx::WriteSlice>);
+static_assert(CanWrite<kx::WriteSlice const&>);
+static_assert(CanWrite<std::vector<kx::WriteSlice>&>);
+static_assert(CanWrite<std::vector<kx::WriteSlice> const&>);
+static_assert(CanWrite<std::span<kx::WriteSlice const>>);
+static_assert(!CanWrite<std::vector<kx::WriteSlice>>);
+static_assert(!CanWrite<std::vector<kx::WriteSlice>&&>);
+static_assert(!CanWrite<std::array<kx::WriteSlice, 2>>);
+
+}  // namespace
+
+TEST_F(IoContextTest, batch_read_handles_leading_trailing_and_interleaved_zero_byte_slices)
+{
+  constexpr std::size_t piece = 4096;
+  PatternFile const file{4 * piece};
+  AlignedBuffer buf_a{piece};
+  AlignedBuffer buf_b{piece};
+
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors = 4;
+  kx::IoContext context{options};
+  auto const object = context.open(file.path());
+
+  // 1. Trailing zero-byte slice on a single non-empty slice (must not create a 0-credit node).
+  {
+    std::vector<kx::ReadSlice> slices{
+      kx::ReadSlice{{0, piece}, buf_a.data(), {}, {}, 10},
+      kx::ReadSlice{{piece, 0}, nullptr, {}, {}, 11},
+    };
+    auto const result = kvikio::test::wait_for(context.batch_read(object, slices));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(*result.value, piece);
+    EXPECT_TRUE(holds_pattern(buf_a.data(), 0, piece));
+  }
+
+  // 2. Leading, interleaved, and trailing zero-byte slices split across 2 reactors.
+  {
+    std::fill_n(buf_a.data(), piece, static_cast<std::uint8_t>(0xEE));
+    std::fill_n(buf_b.data(), piece, static_cast<std::uint8_t>(0xEE));
+    std::vector<kx::ReadSlice> slices{
+      kx::ReadSlice{{0, 0}, nullptr, {}, {}, 1},
+      kx::ReadSlice{{piece, piece}, buf_a.data(), {}, {}, 2},
+      kx::ReadSlice{{2 * piece, 0}, nullptr, {}, {}, 3},
+      kx::ReadSlice{{3 * piece, piece}, buf_b.data(), {}, {}, 4},
+      kx::ReadSlice{{4 * piece, 0}, nullptr, {}, {}, 5},
+    };
+    auto const result = kvikio::test::wait_for(context.batch_read(object, slices));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(*result.value, 2 * piece);
+    EXPECT_TRUE(holds_pattern(buf_a.data(), piece, piece));
+    EXPECT_TRUE(holds_pattern(buf_b.data(), 3 * piece, piece));
+  }
+
+  // 3. All zero-byte slices succeed with 0.
+  {
+    std::vector<kx::ReadSlice> slices{
+      kx::ReadSlice{{0, 0}, nullptr},
+      kx::ReadSlice{{4 * piece, 0}, nullptr},
+    };
+    auto const result = kvikio::test::wait_for(context.batch_read(object, slices));
+    ASSERT_TRUE(result.succeeded()) << result.what();
+    EXPECT_EQ(*result.value, 0);
+  }
+}
+
+TEST_F(IoContextTest, self_destroying_operation_in_completion_callback_is_safe_under_stop_races)
+{
+  constexpr std::size_t piece = 4096;
+  PatternFile const file{8 * piece};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  struct Runner {
+    static void run_round(kx::IoContext& ctx, kx::IoObject const& obj, bool race_stop)
+    {
+      struct Job {
+        struct Receiver {
+          using receiver_concept = stdexec::receiver_t;
+          Job* self;
+          stdexec::inplace_stop_token token;
+          struct Env {
+            stdexec::inplace_stop_token stop_token;
+            [[nodiscard]] stdexec::inplace_stop_token query(
+              stdexec::get_stop_token_t) const noexcept
+            {
+              return stop_token;
+            }
+          };
+          [[nodiscard]] Env get_env() const noexcept { return Env{token}; }
+          void set_value(std::size_t) && noexcept { self->destroy_and_signal(1); }
+          void set_error(std::exception_ptr) && noexcept { self->destroy_and_signal(2); }
+          void set_stopped() && noexcept { self->destroy_and_signal(3); }
+        };
+
+        AlignedBuffer buffer{8 * piece};
+        std::vector<kx::ReadSlice> slices;
+        std::atomic<int>* flag;
+        // Declared after `slices` so `op` (and its inline `ReadOp`) destroys before `slices`.
+        std::optional<stdexec::connect_result_t<kx::BytesSender, Receiver>> op;
+
+        void destroy_and_signal(int code) noexcept
+        {
+          auto* const out = flag;
+          delete this;
+          out->store(code, std::memory_order_release);
+        }
+      };
+
+      std::atomic<int> done{0};
+      stdexec::inplace_stop_source stop_source;
+      auto* job = new Job{};
+      job->flag = &done;
+      for (std::size_t i = 0; i < 8; ++i) {
+        job->slices.push_back(kx::ReadSlice{{i * piece, piece}, job->buffer.data() + i * piece});
+      }
+      auto sender = ctx.batch_read(obj, job->slices);
+      struct InPlace {
+        kx::BytesSender sender;
+        Job::Receiver receiver;
+        operator stdexec::connect_result_t<kx::BytesSender, Job::Receiver>() &&
+        {
+          return stdexec::connect(std::move(sender), std::move(receiver));
+        }
+      };
+      job->op.emplace(InPlace{std::move(sender), Job::Receiver{job, stop_source.get_token()}});
+      stdexec::start(*job->op);
+      if (race_stop) { stop_source.request_stop(); }
+      auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+      while (done.load(std::memory_order_acquire) == 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      auto const outcome = done.load(std::memory_order_acquire);
+      EXPECT_TRUE(outcome == 1 || (race_stop && outcome == 3));
+    }
+  };
+
+  for (int i = 0; i < 64; ++i) {
+    Runner::run_round(context, object, (i % 2) == 1);
+  }
+}
+
+TEST_F(IoContextTest, read_options_validate_priority_direct_io_and_gds_policies)
+{
+  PatternFile const file{4096};
+  AlignedBuffer buf{4096};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  std::array<kx::ReadSlice, 1> const slices{kx::ReadSlice{{0, 4096}, buf.data()}};
+
+  kx::ReadOptions bad_priority;
+  bad_priority.priority = static_cast<kx::IoPriority>(99);
+  EXPECT_THROW((void)context.read(object, slices[0], bad_priority), std::invalid_argument);
+  EXPECT_THROW((void)context.batch_read(object, slices, bad_priority), std::invalid_argument);
+
+  kx::ReadOptions gds_require;
+  gds_require.gds = kx::GdsPolicy::REQUIRE;
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.read(object, slices[0], gds_require); }, std::errc::not_supported));
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.batch_read(object, slices, gds_require); }, std::errc::not_supported));
+
+  kx::ReadOptions gds_prefer;
+  gds_prefer.gds = kx::GdsPolicy::PREFER;
+  ASSERT_TRUE(kvikio::test::wait_for(context.read(object, slices[0], gds_prefer)).succeeded());
+
+  for (auto const policy :
+       {kx::DirectIoPolicy::BUFFERED, kx::DirectIoPolicy::PREFER, kx::DirectIoPolicy::REQUIRE}) {
+    kx::ReadOptions opts;
+    opts.direct_io = policy;
+    EXPECT_THROW((void)context.read(object, slices[0], opts), kx::NotImplementedError);
+    EXPECT_THROW((void)context.batch_read(object, slices, opts), kx::NotImplementedError);
+  }
+
+  kx::ReadOptions bad_direct;
+  bad_direct.direct_io = static_cast<kx::DirectIoPolicy>(99);
+  EXPECT_THROW((void)context.read(object, slices[0], bad_direct), std::invalid_argument);
+
+  kx::ReadOptions bad_gds;
+  bad_gds.gds = static_cast<kx::GdsPolicy>(99);
+  EXPECT_THROW((void)context.read(object, slices[0], bad_gds), std::invalid_argument);
+}
+
+TEST_F(IoContextTest,
+       single_read_rejects_scatter_host_chunks_and_validates_device_range_and_capacity)
+{
+  PatternFile const file{8192 + 123};
+  AlignedBuffer buf{3 * 4096};
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+
+  // 1. Single-slice read() rejects scatter host_chunks so callers never risk dangling spans.
+  std::array<kx::HostChunk, 2> const scatter{
+    kx::HostChunk{{0, 4096}, buf.data(), 0, 4096},
+    kx::HostChunk{{4096, 4096}, buf.data() + 4096, 1, 4096},
+  };
+  EXPECT_THROW((void)context.read(object, kx::ReadSlice{{0, 8192}, nullptr, scatter}),
+               std::invalid_argument);
+
+  // 2. HostChunk::capacity smaller than range.size is rejected; valid EOF capacity succeeds.
+  std::array<kx::HostChunk, 1> const bad_cap{kx::HostChunk{{0, 4096}, buf.data(), 0, 1024}};
+  std::array<kx::ReadSlice, 1> const bad_cap_slices{kx::ReadSlice{{0, 4096}, nullptr, bad_cap}};
+  EXPECT_THROW((void)context.batch_read(object, bad_cap_slices), std::invalid_argument);
+
+  std::array<kx::HostChunk, 3> const eof_chunks{
+    kx::HostChunk{{0, 4096}, buf.data(), 10, 4096},
+    kx::HostChunk{{4096, 4096}, buf.data() + 4096, 11, 4096},
+    kx::HostChunk{{8192, 123}, buf.data() + 8192, 12, 4096},
+  };
+  std::array<kx::ReadSlice, 1> const eof_slices{
+    kx::ReadSlice{{0, 8192 + 123}, nullptr, eof_chunks}};
+  ChunkCollector collector;
+  auto const eof_res =
+    kvikio::test::wait_for(context.batch_read(object, eof_slices, {}, collector.callback()));
+  ASSERT_TRUE(eof_res.succeeded()) << eof_res.what();
+  EXPECT_EQ(*eof_res.value, 8192 + 123);
+  EXPECT_TRUE(holds_pattern(buf.data(), 0, 8192 + 123));
+  ASSERT_EQ(collector.seen.size(), 3);
+  EXPECT_EQ(collector.seen.at(12).range, (kx::ByteRange{8192, 123}));
+
+  // 3. ReadSlice::device_range validation (host cache fill + subrange device copy shape).
+  kx::ReadSlice no_dev{{0, 4096}, buf.data()};
+  no_dev.device_range = kx::ByteRange{100, 50};
+  EXPECT_THROW((void)context.read(object, no_dev), std::invalid_argument);
+
+  kx::ReadSlice no_host{{0, 4096}, nullptr, {}, buf.data()};
+  no_host.device_range = kx::ByteRange{100, 50};
+  EXPECT_THROW((void)context.read(object, no_host), std::invalid_argument);
+
+  kx::ReadSlice out_of_bounds{{100, 500}, buf.data(), {}, buf.data()};
+  out_of_bounds.device_range = kx::ByteRange{50, 100};
+  EXPECT_THROW((void)context.read(object, out_of_bounds), std::invalid_argument);
+  out_of_bounds.device_range = kx::ByteRange{200, 500};
+  EXPECT_THROW((void)context.read(object, out_of_bounds), std::invalid_argument);
+  out_of_bounds.device_range = kx::ByteRange{200, 0};
+  EXPECT_THROW((void)context.read(object, out_of_bounds), std::invalid_argument);
+
+  // Conflicting host targets fail with invalid_argument even when device_buffer is set.
+  kx::ReadSlice both_host_and_dev{{0, 8192}, buf.data(), scatter, buf.data()};
+  std::array<kx::ReadSlice, 1> const conflict_slices{both_host_and_dev};
+  EXPECT_THROW((void)context.batch_read(object, conflict_slices), std::invalid_argument);
+
+  // Valid subrange with device_buffer reaches the unimplemented device-read check.
+  kx::ReadSlice valid_subrange{
+    {0, 8192}, nullptr, scatter, buf.data(), 99, kx::ByteRange{4100, 500}};
+  std::array<kx::ReadSlice, 1> const dev_slices{valid_subrange};
+  EXPECT_THROW((void)context.batch_read(object, dev_slices), kx::NotImplementedError);
+}
+
+TEST_F(IoContextTest, concurrent_stop_token_and_start_never_hangs)
+{
+  // Stress the ReadOp `start_bytes()` / `request_stop()` Dekker pair across 64 zero-sleep rounds.
+  constexpr std::size_t bytes = 4096;
+  PatternFile const file{bytes};
+  AlignedBuffer buf{bytes};
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors = 1;
+  kx::IoContext context{options};
+  auto const object = context.open(file.path());
+
+  for (int round = 0; round < 64; ++round) {
+    stdexec::inplace_stop_source stop_source;
+    std::atomic<int> outcome{0};
+    struct Recv {
+      using receiver_concept = stdexec::receiver_t;
+      stdexec::inplace_stop_token token;
+      std::atomic<int>* out;
+      auto get_env() const noexcept { return stdexec::prop{stdexec::get_stop_token, token}; }
+      void set_value(std::size_t) && noexcept { out->store(1, std::memory_order_release); }
+      void set_error(std::exception_ptr) && noexcept { out->store(2, std::memory_order_release); }
+      void set_stopped() && noexcept { out->store(3, std::memory_order_release); }
+    };
+    auto op = stdexec::connect(context.read(object, {{0, bytes}, buf.data()}),
+                               Recv{stop_source.get_token(), &outcome});
+    std::atomic<bool> go{false};
+    std::thread stopper([&] {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      stop_source.request_stop();
+    });
+    go.store(true, std::memory_order_release);
+    stdexec::start(op);
+    stopper.join();
+    ASSERT_TRUE(eventually([&] { return outcome.load(std::memory_order_acquire) != 0; }))
+      << "round " << round;
+    int const result = outcome.load(std::memory_order_acquire);
+    EXPECT_TRUE(result == 1 || result == 3);
+  }
+}

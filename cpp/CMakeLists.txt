@@ -271,8 +271,13 @@ if(_kvikio_build_experimental_io)
                             "src/experimental/read_request.cpp"
   )
   if(KvikIO_IO_URING_SUPPORT)
-    list(APPEND _experimental_sources "src/experimental/io_uring/io_uring_planner.cpp"
-         "src/experimental/io_uring/io_uring_ring.cpp"
+    list(
+      APPEND
+      _experimental_sources
+      "src/experimental/io_uring/io_uring_planner.cpp"
+      "src/experimental/io_uring/io_uring_reactor.cpp"
+      "src/experimental/io_uring/io_uring_ring.cpp"
+      "src/experimental/io_uring/io_uring_transport.cpp"
     )
   endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public

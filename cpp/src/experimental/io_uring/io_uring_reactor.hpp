@@ -1,0 +1,170 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <future>
+#include <mutex>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include "experimental/intrusive_mpsc_queue.hpp"
+#include "experimental/io_uring/io_uring_planner.hpp"
+#include "experimental/local_file.hpp"
+#include "experimental/request.hpp"
+#include "experimental/transport.hpp"
+
+namespace kvikio::experimental::detail {
+
+/// Matches the reactor's default in-flight slot cap (64).
+inline constexpr std::size_t max_slices_per_pass = 64;
+
+struct ReactorConfig {
+  bool use_direct_io{true};
+  std::size_t slices_per_pass{4};
+  std::size_t low_service_interval{4};
+  /// Test-only byte cap per read syscall (0 = uncapped).
+  std::size_t submission_cap{0};
+};
+
+/**
+ * @brief Single-threaded local-file io_uring reactor.
+ *
+ * Owns one ring, one worker thread, and a lock-free intrusive MPSC intake queue drained into
+ * worker-local priority lists. High-priority work preempts active low-priority requests at slice
+ * boundaries, with bounded starvation via `low_service_interval` (0 = strict priority). Uses
+ * `O_DIRECT` when alignment is satisfied.
+ */
+class IoUringReactor {
+ public:
+  explicit IoUringReactor(ReactorConfig config,
+                          std::string_view name       = "io_uring_reactor",
+                          WorkerExitListener* on_exit = nullptr);
+  ~IoUringReactor();
+
+  IoUringReactor(IoUringReactor const&)            = delete;
+  IoUringReactor& operator=(IoUringReactor const&) = delete;
+
+  [[nodiscard]] ReactorConfig const& config() const noexcept { return _config; }
+
+  /// Actionable message for an io_uring_queue_init failure with errno @p errc.
+  [[nodiscard]] static std::string init_error_hint(int errc);
+
+  /// Launch the worker and wait for ring setup; throws `std::system_error` on ring init failure.
+  /// Idempotent while running; one-shot lifecycle (throws `std::logic_error` after `shutdown()`).
+  void start();
+
+  /// Stop accepting work and ask the worker to drain and exit (non-blocking).
+  void request_stop() noexcept;
+
+  /// `request_stop()` and join the worker (must not be called on the worker thread).
+  /// Callers must ensure all concurrent `enqueue()` calls have returned before destroying this
+  /// reactor.
+  void shutdown() noexcept;
+
+  /// Enqueue @p request (owning 1 credit on `request->owner`); lock-free on the hot path and never
+  /// throws. Rejects with `_rejection_error` or cancellation if closed. Callers must ensure all
+  /// concurrent `enqueue()` calls return before destroying this reactor (`IoContext` enforces this
+  /// via `SubmitGate`).
+  void enqueue(RequestNode* request) noexcept;
+
+  /// Wake the worker if it is currently sleeping in the ring wait (e.g. after a request stop).
+  void wake() noexcept;
+
+  /// Approximate bytes not yet expanded into physical operations.
+  [[nodiscard]] std::size_t queued_bytes() const noexcept
+  {
+    return _queued_bytes.load(std::memory_order_relaxed);
+  }
+
+  /// Whether this reactor is currently accepting new work.
+  [[nodiscard]] bool is_accepting() const noexcept { return _incoming.is_open(); }
+
+  [[nodiscard]] bool on_worker_thread() const noexcept
+  {
+    return _worker_id.load(std::memory_order_relaxed) == std::this_thread::get_id();
+  }
+
+  /// Diagnostic counters published once per worker loop pass.
+  struct Gauges {
+    std::uint32_t max_inflight_ops{0};  ///< peak since previous take_gauges()
+    std::size_t queued_requests{0};
+    std::uint64_t requests_started{0};
+    std::uint64_t bytes_submitted{0};
+    std::uint64_t direct_ops_submitted{0};  ///< ops initially submitted with O_DIRECT
+    std::uint64_t preemptions{0};           ///< low-priority requests parked for high work
+    std::uint64_t low_service_grants{0};    ///< low-tier turns granted ahead of high work
+    bool sleeping{false};                   ///< worker has published its intent to wait
+  };
+
+  /// Snapshot gauges and reset the `max_inflight_ops` peak.
+  [[nodiscard]] Gauges take_gauges() noexcept;
+
+ private:
+  class Worker;
+
+  void worker_loop(std::stop_token const& stop_token, std::promise<void>& ready);
+  void signal_wake_fd() noexcept;
+  void notify_worker_for_work() noexcept;
+  void notify_worker_if_sleeping() noexcept;
+  void close_admission_locked(std::exception_ptr fatal_error) noexcept;
+  void reject_closed(RequestNode* request) noexcept;
+  void cancel_node_chain(RequestNode* head, ErrorType const& error) noexcept;
+
+  ReactorConfig _config;
+  std::string _name;
+  WorkerExitListener* _on_exit{nullptr};
+  /// slices_per_pass with 0 (no cap) mapped to SIZE_MAX.
+  std::size_t _slices_per_pass{1};
+  /// Ops a low request granted service expands before it can be parked again.
+  std::size_t _low_service_quantum{1};
+  /// Ops a front request expands before rotating to the back when another request waits.
+  std::size_t _rotation_quantum{8};
+
+  // Hot enqueue/routing cache line: updated together on enqueue, read together on routing.
+  alignas(64) IntrusiveMpscQueue<RequestNode> _incoming;
+  std::atomic<std::size_t> _queued_bytes{0};
+
+  // Read-mostly sleeping state (0 = awake, 1 = sleeping with free slots, 2 = sleeping saturated),
+  // paired with `_wake_fd` (`eventfd`) armed via `IORING_OP_POLL_ADD` on the ring. Producers take
+  // a read-only fast path while busy (0) and skip `eventfd` when saturated (2), while stop/cancel
+  // bumps `_stop_epoch` (Dekker-paired with worker sleep) and wakes from both states (1 and 2).
+  alignas(64) std::atomic<std::uint32_t> _wake{0};
+  std::atomic<std::uint64_t> _stop_epoch{0};
+
+  // Worker-written diagnostic gauges and cold-path lifecycle state.
+  alignas(64) std::atomic<std::uint32_t> _gauge_inflight{0};
+  std::atomic<std::uint32_t> _gauge_max_inflight{0};
+  std::atomic<std::size_t> _gauge_local_queued{0};
+  std::atomic<std::uint64_t> _gauge_requests_started{0};
+  std::atomic<std::uint64_t> _gauge_bytes_submitted{0};
+  std::atomic<std::uint64_t> _gauge_direct_ops_submitted{0};
+  std::atomic<std::uint64_t> _gauge_preemptions{0};
+  std::atomic<std::uint64_t> _gauge_low_service_grants{0};
+
+  FileDescriptor _wake_fd;
+  std::stop_source _stop_source;
+  std::jthread _worker;
+  /// Published by `worker_loop` on entry and cleared after `_on_exit->worker_exited()` returns so
+  /// `on_worker_thread()` never races `_worker` assignment or `join()`.
+  std::atomic<std::thread::id> _worker_id{};
+  std::shared_future<void> _ready_future;  ///< guarded by `_lifecycle_mutex`
+  mutable std::mutex _lifecycle_mutex;
+  std::mutex _join_mutex;        ///< serializes `_worker.join()` without holding `_lifecycle_mutex`
+  bool _started{false};          ///< guarded by `_lifecycle_mutex`
+  bool _shutdown_called{false};  ///< guarded by `_lifecycle_mutex`; prevents restart after shutdown
+  /// FIFO chain of requests intercepted when closing `_incoming`, cancelled outside the lock.
+  RequestNode* _closed_drain{nullptr};
+  /// Why the reactor stopped accepting work after its worker failed; null after a clean stop,
+  /// which rejects with a cancellation. Guarded by `_lifecycle_mutex`.
+  std::exception_ptr _rejection_error;
+};
+
+}  // namespace kvikio::experimental::detail
