@@ -171,6 +171,104 @@ kvikio_add_nsys_plugin_test(
   NAME NIC_MONITOR_TEST SOURCES test_nic_monitor.cpp PLUGIN_SOURCES nic/nic_monitor.cpp
 )
 
+#[=======================================================================[.rst:
+kvikio_add_io_whitebox_test
+---------------------------
+
+Create a white-box unit test of the low-level I/O internals (``cpp/src``).
+
+White-box tests link ``kvikio_experimental_objects`` (compiled with hidden default visibility)
+plus ``error.cpp`` / ``logger.cpp`` directly — without linking ``kvikio::kvikio`` (``libkvikio.so``)
+— so every experimental symbol and static cache has a single definition per test binary (no
+cross-DSO ODR duplication), while public API black-box tests use ``kvikio_add_test`` to exercise
+the exported ``libkvikio.so`` boundary.
+
+.. code-block:: cmake
+
+   kvikio_add_io_whitebox_test(NAME <name> [NO_GPU] SOURCES <sources>)
+#]=======================================================================]
+if(_kvikio_build_experimental_io)
+  add_library(
+    kvikio_experimental_whitebox_support OBJECT "${KvikIO_SOURCE_DIR}/src/error.cpp"
+                                                "${KvikIO_SOURCE_DIR}/src/logger.cpp"
+  )
+  target_include_directories(
+    kvikio_experimental_whitebox_support
+    PRIVATE "${KvikIO_SOURCE_DIR}/include" "${KvikIO_BINARY_DIR}/include"
+            "${KvikIO_SOURCE_DIR}/src" ${CUDAToolkit_INCLUDE_DIRS}
+  )
+  target_compile_definitions(
+    kvikio_experimental_whitebox_support
+    PRIVATE "KVIKIO_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${KVIKIO_LOGGING_LEVEL}"
+            $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
+            $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
+  )
+  target_compile_options(
+    kvikio_experimental_whitebox_support PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
+  )
+  target_link_libraries(kvikio_experimental_whitebox_support PRIVATE rapids_logger::rapids_logger)
+  set_target_properties(
+    kvikio_experimental_whitebox_support
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+  )
+endif()
+
+# Compile white-box tests with the same features and logging level as the objects they link.
+function(kvikio_add_io_whitebox_test)
+  cmake_parse_arguments(_KVIKIO "NO_GPU" "NAME" "SOURCES" ${ARGN})
+  if(DEFINED _KVIKIO_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "Unknown argument: ${_KVIKIO_UNPARSED_ARGUMENTS}")
+  endif()
+
+  add_executable(
+    ${_KVIKIO_NAME} ${_KVIKIO_SOURCES} $<TARGET_OBJECTS:kvikio_experimental_objects>
+                    $<TARGET_OBJECTS:kvikio_experimental_whitebox_support>
+  )
+  set_target_properties(
+    ${_KVIKIO_NAME}
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${KvikIO_BINARY_DIR}/gtests>"
+               CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+  )
+  target_include_directories(
+    ${_KVIKIO_NAME} PRIVATE "${KvikIO_SOURCE_DIR}/include" "${KvikIO_BINARY_DIR}/include"
+                            "${KvikIO_SOURCE_DIR}/src" ${CUDAToolkit_INCLUDE_DIRS}
+  )
+  target_compile_definitions(
+    ${_KVIKIO_NAME}
+    PRIVATE "KVIKIO_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${KVIKIO_LOGGING_LEVEL}"
+            $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
+            $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
+            KVIKIO_EXPERIMENTAL_IO_FOUND
+            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+  )
+  target_compile_options(${_KVIKIO_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
+  target_link_libraries(
+    ${_KVIKIO_NAME}
+    PRIVATE Threads::Threads
+            STDEXEC::stdexec
+            rapids_logger::rapids_logger
+            GTest::gmock
+            GTest::gmock_main
+            GTest::gtest
+            GTest::gtest_main
+            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:PkgConfig::liburing>
+  )
+
+  set(_gpu_args "")
+  if(NOT _KVIKIO_NO_GPU)
+    set(_gpu_args GPUS 1)
+  endif()
+
+  rapids_test_add(
+    NAME ${_KVIKIO_NAME}
+    COMMAND ${_KVIKIO_NAME} ${_gpu_args}
+    INSTALL_COMPONENT_SET testing
+  )
+endfunction()
+
 if(_kvikio_build_experimental_io)
   add_custom_target(kvikio_experimental_tests COMMENT "Build experimental I/O tests and examples")
   add_custom_target(
@@ -195,6 +293,20 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_tests IO_EXPERIMENTAL_BUILD_TEST)
   add_dependencies(kvikio_experimental_asan_tests IO_EXPERIMENTAL_BUILD_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_EXPERIMENTAL_BUILD_TEST)
+
+  kvikio_add_io_whitebox_test(NAME IO_REQUEST_TEST NO_GPU SOURCES test_io_request.cpp)
+  set_tests_properties(IO_REQUEST_TEST PROPERTIES LABELS "experimental_io")
+  add_dependencies(kvikio_experimental_tests IO_REQUEST_TEST)
+  add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)
+
+  kvikio_add_test(
+    NAME IO_CONTEXT_WITHOUT_IO_URING_TEST NO_GPU SOURCES test_io_context_without_io_uring.cpp
+  )
+  set_tests_properties(IO_CONTEXT_WITHOUT_IO_URING_TEST PROPERTIES LABELS "experimental_io")
+  add_dependencies(kvikio_experimental_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
+  add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
 endif()
 
 if(KvikIO_REMOTE_SUPPORT)

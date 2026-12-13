@@ -266,6 +266,44 @@ if(KvikIO_REMOTE_SUPPORT)
   )
 endif()
 
+if(_kvikio_build_experimental_io)
+  set(_experimental_sources "src/experimental/io_context.cpp" "src/experimental/read_request.cpp")
+  # Compile experimental sources with hidden default visibility so only explicitly exported public
+  # API classes appear in libkvikio.so's dynamic symbol table, while white-box tests can link the
+  # object files directly.
+  add_library(kvikio_experimental_objects OBJECT ${_experimental_sources})
+  target_include_directories(
+    kvikio_experimental_objects
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_BINARY_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src" ${CUDAToolkit_INCLUDE_DIRS}
+  )
+  target_compile_definitions(
+    kvikio_experimental_objects
+    PRIVATE "KVIKIO_LOG_ACTIVE_LEVEL=RAPIDS_LOGGER_LOG_LEVEL_${KVIKIO_LOGGING_LEVEL}"
+            $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
+            $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
+            KVIKIO_EXPERIMENTAL_IO_FOUND
+            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+  )
+  target_compile_options(
+    kvikio_experimental_objects PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
+  )
+  target_link_libraries(
+    kvikio_experimental_objects
+    PRIVATE Threads::Threads STDEXEC::stdexec rapids_logger::rapids_logger
+            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:PkgConfig::liburing>
+  )
+  set_target_properties(
+    kvikio_experimental_objects
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               CXX_VISIBILITY_PRESET hidden
+               VISIBILITY_INLINES_HIDDEN ON
+               POSITION_INDEPENDENT_CODE ON
+  )
+  list(APPEND SOURCES $<TARGET_OBJECTS:kvikio_experimental_objects>)
+endif()
+
 add_library(kvikio ${SOURCES})
 
 # To avoid symbol conflicts when statically linking to libcurl.a (see get_libcurl.cmake) and its
@@ -282,6 +320,7 @@ target_include_directories(
          "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"
          "$<BUILD_INTERFACE:${CUDAToolkit_INCLUDE_DIRS}>"
   INTERFACE "$<INSTALL_INTERFACE:include>"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 # Define logging level

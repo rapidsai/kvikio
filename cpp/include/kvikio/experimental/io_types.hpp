@@ -1,0 +1,294 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <sys/types.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+#include <kvikio/observation.hpp>
+#include <kvikio/shim/utils.hpp>
+
+/**
+ * @file io_types.hpp
+ * @brief Lightweight data vocabulary of `kvikio::experimental` (free of `<stdexec/execution.hpp>`
+ * and `<cuda.h>` so descriptors can be included in `.cu` translation units). See
+ * `<kvikio/experimental/io_context.hpp>` for options structs and the capability matrix.
+ */
+
+namespace kvikio::experimental {
+
+using kvikio::MemoryKind;
+
+/**
+ * @brief The operation is part of the API but not implemented yet.
+ *
+ * Thrown synchronously before any I/O starts. Derives from `std::logic_error`; callers that
+ * distinguish unimplemented operations from contract misuse (such as calls on a closed
+ * `IoContext`) should catch `NotImplementedError` before `std::logic_error`.
+ */
+class KVIKIO_EXPORT NotImplementedError : public std::logic_error {
+ public:
+  using std::logic_error::logic_error;
+};
+
+/**
+ * @brief How an `IoContext` chooses its transport family when it is created.
+ */
+enum class TransportPolicy : std::uint8_t {
+  PREFER_IO_URING,  ///< io_uring; POSIX and libcurl when io_uring is not usable (default)
+  IO_URING,         ///< io_uring only; fails when io_uring is not usable
+  POSIX_LIBCURL,    ///< POSIX and libcurl; never probes io_uring
+};
+
+/**
+ * @brief Concrete transport family active in an `IoContext`.
+ */
+enum class TransportKind : std::uint8_t {
+  IO_URING,       ///< io_uring transport
+  POSIX_LIBCURL,  ///< POSIX and libcurl transport
+};
+
+/**
+ * @brief Queue priority for a request (`AUTO` maps to `HIGH`).
+ */
+enum class IoPriority : std::uint8_t {
+  AUTO,  ///< default priority (resolved to `HIGH`)
+  HIGH,  ///< demand I/O; preempts low-priority work at slice boundaries
+  LOW,   ///< background work (e.g. prefetch)
+};
+
+/**
+ * @brief How a read or write accesses the file: through the page cache or with direct I/O.
+ */
+enum class DirectIoPolicy : std::uint8_t {
+  AUTO,      ///< the transport's configuration
+  BUFFERED,  ///< page cache only
+  PREFER,    ///< direct I/O where possible, the page cache for the rest
+  REQUIRE,   ///< every byte by direct I/O; refused before any I/O starts otherwise
+};
+
+/**
+ * @brief Whether a device transfer may be staged through host memory.
+ */
+enum class GdsPolicy : std::uint8_t {
+  AUTO,     ///< the transport decides
+  PREFER,   ///< GPUDirect Storage when possible
+  REQUIRE,  ///< no host staging at all; refused before any byte moves otherwise
+};
+
+/**
+ * @brief How `IoContext::open` opens a local file for writing.
+ */
+enum class WriteMode : std::uint8_t {
+  CREATE_OR_TRUNCATE,  ///< create if missing, truncate to zero bytes otherwise
+  CREATE_OR_OPEN,      ///< create if missing, keep the content otherwise
+  OPEN_EXISTING,       ///< fail with `ENOENT` if missing, keep the content otherwise
+  CREATE_NEW,          ///< fail with `EEXIST` if present
+};
+
+/**
+ * @brief Configuration of the local io_uring transport of an `IoContext`.
+ *
+ * `slices_per_pass`, `low_service_interval`, and `write_split_bytes` are transitional experimental
+ * scheduling knobs that may be internalized once reactor scheduling is simplified.
+ */
+struct IoUringOptions {
+  /// Number of io_uring reactors (one ring and worker thread each) when `reactor_groups` is empty.
+  /// A single request fans out to at most two reactors (bounding cross-reactor fan-in overhead)
+  /// while concurrent requests spread across all reactors.
+  std::size_t num_reactors{4};
+  /// Max physical operations submitted per request per reactor pass (0 = unlimited).
+  std::size_t slices_per_pass{4};
+  /// High-priority passes before serving one waiting low-priority request (0 = strict priority).
+  std::size_t low_service_interval{4};
+  /// Use `O_DIRECT` when a transfer satisfies the file's alignment; fall back to page cache.
+  bool use_direct_io{true};
+  /// Max bytes per split write range (0 = no split).
+  std::size_t write_split_bytes{std::size_t{32} << 20};
+};
+
+/**
+ * @brief Pinned host memory a transport stages device transfers through.
+ *
+ * Defaults to a host-only context (`budget_bytes == 0` and no `blocks`), avoiding CUDA driver
+ * calls or pinned memory allocation on host-only or GPU-less machines. To enable device transfers,
+ * either supply `blocks` (page-locked, portable, 4 KiB aligned, `block_bytes` each, valid while
+ * `blocks_owner` lives), or set a non-zero `budget_bytes` per reactor (allocated in `block_bytes`
+ * blocks). Setting both a non-zero `budget_bytes` and non-empty `blocks` (or `blocks_owner`) in
+ * the same `HostStagingOptions` throws `std::invalid_argument`. When `blocks` is supplied for a
+ * pool or `ReactorGroup` with `N` total reactors (`num_read_reactors + num_write_reactors`),
+ * `blocks.size()` must be at least `N` and is partitioned into disjoint per-reactor slices (one
+ * fixed-buffer table per reactor).
+ */
+struct HostStagingOptions {
+  std::size_t budget_bytes{0};                    ///< bytes allocated per reactor (0 = host-only)
+  std::size_t block_bytes{std::size_t{1} << 20};  ///< staging block size (non-zero 4 KiB multiple)
+  std::vector<void*> blocks{};                    ///< caller-supplied pinned blocks (optional)
+  std::shared_ptr<void const> blocks_owner{};     ///< keeps `blocks` alive while the context lives
+};
+
+/**
+ * @brief Reactors dedicated to one GPU.
+ */
+struct ReactorGroup {
+  int device_id{-1};                 ///< target GPU ordinal
+  std::vector<int> cpus{};           ///< CPUs the workers are pinned to (within inherited affinity)
+  std::size_t num_read_reactors{1};  ///< read reactors started for this GPU
+  std::size_t num_write_reactors{0};  ///< write reactors started for this GPU
+  /// Per-group host staging override; inherits `IoContextOptions::host_staging` (`budget_bytes`)
+  /// when unset. Caller-supplied `blocks` must be provided per group (not shared across groups)
+  /// and are partitioned across this group's `num_read_reactors + num_write_reactors` reactors.
+  std::optional<HostStagingOptions> host_staging{};
+};
+
+/**
+ * @brief Options of `IoContext::open`.
+ */
+struct OpenOptions {
+  /// Open for reading and writing with this mode; read-only when unset.
+  std::optional<WriteMode> write_mode{};
+  ::mode_t permissions{0644};  ///< mode of a newly created file
+  /// Best-effort preallocation in bytes for a writable local file; never changes `size()`.
+  std::size_t size_hint_bytes{0};
+};
+
+/**
+ * @brief A range of bytes of an opened object, relative to its start.
+ */
+struct ByteRange {
+  std::size_t offset{0};  ///< starting byte offset from the beginning of the object
+  std::size_t size{0};    ///< length in bytes
+
+  /// One past the last byte, or `SIZE_MAX` when that does not fit.
+  [[nodiscard]] constexpr std::size_t end() const noexcept
+  {
+    return size > std::numeric_limits<std::size_t>::max() - offset
+             ? std::numeric_limits<std::size_t>::max()
+             : offset + size;
+  }
+
+  /// Whether the range spans zero bytes.
+  [[nodiscard]] constexpr bool empty() const noexcept { return size == 0; }
+
+  friend constexpr bool operator==(ByteRange const&, ByteRange const&) noexcept = default;
+};
+
+/**
+ * @brief One piece of a scatter host target.
+ *
+ * `range` is an absolute range of the object; `id` is the caller's identifier, handed back in
+ * `ReadyChunk` (for example a cache chunk). When `capacity` is non-zero (must be at least
+ * `range.size`), it declares the usable host buffer capacity starting at `data`; if the chunk ends
+ * at EOF and `capacity` covers the block-aligned tail, the transport may issue an aligned
+ * `O_DIRECT` read up to `capacity` bytes to avoid page-cache fallback. Block-aligned `O_DIRECT`
+ * DMA may overwrite trailing bytes in `[range.size, capacity)` (never at or past `capacity`),
+ * while logical delivery, completion, and `ReadyChunk::range` remain `range.size`.
+ */
+struct HostChunk {
+  ByteRange range;          ///< absolute object range filled into `data`
+  void* data{nullptr};      ///< destination host buffer of `range.size` bytes
+  std::uint64_t id{0};      ///< caller-defined identifier echoed in `ReadyChunk`
+  std::size_t capacity{0};  ///< usable buffer capacity at `data` (0 = equal to `range.size`)
+};
+
+/**
+ * @brief A target chunk of a `batch_read` that holds its bytes.
+ */
+struct ReadyChunk {
+  std::size_t slice_index{0};                ///< index of the slice in the submitted batch
+  std::uint64_t id{0};                       ///< chunk id, or slice id for a whole-slice target
+  ByteRange range;                           ///< object bytes held in `data`
+  MemoryKind memory_kind{MemoryKind::HOST};  ///< memory space of `data`
+  void* data{nullptr};                       ///< destination buffer holding `range.size` bytes
+};
+
+/**
+ * @brief Push callback invoked on a transport worker thread when one or more target chunks of
+ * `batch_read` hold their bytes.
+ *
+ * Uses a plain function pointer plus opaque `void*` so callbacks cross the pImpl library boundary
+ * with zero heap allocation and no template instantiation in the transport.
+ *
+ * Contract:
+ * - Must be lightweight, non-blocking, `noexcept`, and must not destroy the `IoContext`, drop its
+ *   last owner, or synchronously wait on work submitted to the same `IoContext`.
+ * - The `std::span<ReadyChunk const>` argument is borrowed only for the duration of the call and
+ *   must not be retained. `ReadyChunk::id` echoes the caller's id verbatim (need not be unique).
+ * - May be called concurrently from multiple worker threads for different chunks of the same batch.
+ * - Zero-byte slices never invoke `on_chunk_ready`; each non-empty target chunk notifies at most
+ *   once.
+ * - On error or cancellation, already-filled prefix chunks may still have triggered callbacks
+ *   (and their buffers hold valid bytes).
+ * - On local `io_uring`, for slices without a `device_buffer`, the library and kernel finish their
+ *   last access to a chunk's data buffer (including any EOF `capacity` tail) before entering
+ *   `on_chunk_ready`, so callers whose live writable targets are non-overlapping may immediately
+ *   reclaim or reuse that chunk's data buffer (descriptors and `user_data` stay valid until
+ *   terminal completion).
+ * - Terminal sender completion (`set_value`, `set_error`, `set_stopped`) strictly happens-after
+ *   every `on_chunk_ready` invocation, so `user_data` may be destroyed safely in the terminal
+ *   completion handler.
+ */
+struct ReadyChunkCallback {
+  /// Callback function invoked with a non-empty batch of ready chunks and `user_data`.
+  void (*invoke)(std::span<ReadyChunk const>, void*) noexcept {nullptr};
+  /// Opaque caller pointer forwarded verbatim as the second argument of `invoke`.
+  void* user_data{nullptr};
+
+  /// Whether a callback function is set.
+  [[nodiscard]] explicit operator bool() const noexcept { return invoke != nullptr; }
+
+  /// Invoke the callback (requires `*this` to be non-empty).
+  void operator()(std::span<ReadyChunk const> chunks) const noexcept { invoke(chunks, user_data); }
+};
+
+/**
+ * @brief One exact range of a `read` or `batch_read` and where its bytes go.
+ *
+ * A slice has a host target, a device target, or both. The host target is either one contiguous
+ * buffer of `range.size` bytes (`host_buffer`), or scatter chunks (`host_chunks`, accepted by
+ * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. When both
+ * a host target and `device_buffer` are set, `device_range` may name a subrange of `range` to copy
+ * into `device_buffer` (for example, filling a page-aligned host cache chunk while copying only the
+ * requested unaligned window to GPU memory); when unset, all of `range` is copied into
+ * `device_buffer`. A slice with both targets counts `range.size` once in the returned byte count;
+ * in `batch_read()` with `on_chunk_ready`, host chunks notify with `MemoryKind::HOST` as soon as
+ * host I/O fills them (and stay valid even if a subsequent device copy fails), while the device
+ * target notifies with `MemoryKind::DEVICE` and `id` once the device copy completes.
+ *
+ * @warning `host_chunks` is a non-owning view borrowed without copying by `batch_read()`. When
+ * non-empty, its backing array must stay alive at its original address and unmodified from the
+ * call through terminal completion if the returned sender is started.
+ */
+struct ReadSlice {
+  ByteRange range;                           ///< absolute object range to read
+  void* host_buffer{nullptr};                ///< contiguous host target
+  std::span<HostChunk const> host_chunks{};  ///< scatter host target (`batch_read` only)
+  void* device_buffer{nullptr};              ///< device target
+  std::uint64_t id{0};  ///< `ReadyChunk::id` for contiguous host and device targets in `batch_read`
+  /// Optional subrange of `range` copied into `device_buffer` (unset = entire `range`).
+  std::optional<ByteRange> device_range{};
+};
+
+/**
+ * @brief One range of a `write` and the bytes to write there.
+ *
+ * `data` points to `range.size` bytes in `memory_kind` memory and must stay valid and unmodified
+ * until the write completes.
+ */
+struct WriteSlice {
+  ByteRange range;                           ///< absolute object range to write
+  void const* data{nullptr};                 ///< source buffer of `range.size` bytes
+  MemoryKind memory_kind{MemoryKind::HOST};  ///< memory space of `data`
+};
+
+}  // namespace kvikio::experimental
