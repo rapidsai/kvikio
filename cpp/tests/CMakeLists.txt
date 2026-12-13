@@ -301,6 +301,26 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(IO_CONTEXT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
     add_dependencies(kvikio_experimental_tests IO_CONTEXT_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME IO_URING_REACTOR_TEST NO_GPU SOURCES test_io_uring_reactor.cpp utils/child_process.cpp
+    )
+    # Inject partial submissions and drain failures only in this white-box binary.
+    target_link_options(
+      IO_URING_REACTOR_TEST
+      PRIVATE
+      "LINKER:--wrap=io_uring_submit"
+      "LINKER:--wrap=io_uring_submit_and_wait"
+      "LINKER:--wrap=io_uring_register_sync_cancel"
+      "LINKER:--wrap=io_uring_get_events"
+    )
+    set_tests_properties(IO_URING_REACTOR_TEST PROPERTIES LABELS "experimental_io")
+    add_dependencies(kvikio_experimental_tests IO_URING_REACTOR_TEST)
+    add_dependencies(kvikio_experimental_asan_tests IO_URING_REACTOR_TEST)
+
+    kvikio_add_io_whitebox_test(NAME IO_ALLOC_TEST NO_GPU SOURCES test_io_alloc.cpp)
+    set_tests_properties(IO_ALLOC_TEST PROPERTIES LABELS "experimental_io")
+    add_dependencies(kvikio_experimental_tests IO_ALLOC_TEST)
   else()
     kvikio_add_test(
       NAME IO_CONTEXT_WITHOUT_IO_URING_TEST NO_GPU SOURCES test_io_context_without_io_uring.cpp
