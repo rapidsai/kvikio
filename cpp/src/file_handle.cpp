@@ -416,12 +416,13 @@ std::future<std::size_t> FileHandle::pread(void* buf,
   };
   auto [devPtr_base, base_size, devPtr_offset] = get_alloc_info(buf, &ctx);
 
-  // When using the POSIX path (compat mode) with Direct I/O, shorten the first task so that
-  // subsequent tasks start at a page-aligned file offset. This eliminates per-task unaligned
-  // prefix handling in both the opportunistic DIO and the overread DIO paths.
+  // Shorten the first task so that subsequent tasks start at a page-aligned file offset. For the
+  // POSIX path (compat mode) with Direct I/O, this eliminates per-task unaligned prefix handling in
+  // both the opportunistic DIO and the overread DIO paths. For the cuFile (GDS) path, it prevents
+  // adjacent tasks from each issuing a bounce-buffered request for the same boundary page.
   std::optional<std::size_t> first_task_size{};
-  if (get_compat_mode_manager().is_compat_mode_preferred() && _file_direct_on.fd() != -1 &&
-      defaults::auto_direct_io_read()) {
+  if (!get_compat_mode_manager().is_compat_mode_preferred() ||
+      (_file_direct_on.fd() != -1 && defaults::auto_direct_io_read())) {
     auto const misalignment = file_offset - detail::align_down(file_offset, get_page_size());
     if (misalignment > 0 && misalignment < task_size) {
       first_task_size = task_size - misalignment;
