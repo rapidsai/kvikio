@@ -112,4 +112,4 @@ jobs:
       # Docker's default seccomp blocks io_uring_*; container.options runs before checkout so a
       # repo-local profile cannot be passed without a runner-host profile.
       container-options: "--security-opt seccomp=unconfined"
-      script: "ci/test_io_uring_cpp.sh"
+      script: "ci/test_cpp_io_uring.sh"
