@@ -30,7 +30,7 @@ if command -v rapids-configure-sccache >/dev/null 2>&1; then
   source rapids-configure-sccache
 fi
 
-# Share CPM downloads (stdexec, gtest) across the builds below so stdexec is cloned only once.
+# Share CPM downloads (stdexec, gtest) across the builds below so stdexec is downloaded only once.
 export CPM_SOURCE_CACHE="${PWD}/cpp/.cpm-cache"
 
 rapids-logger "Build KvikIO (Release) with io_uring and remote support"

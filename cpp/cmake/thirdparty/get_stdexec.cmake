@@ -30,9 +30,8 @@ function(find_and_configure_stdexec)
     BUILD_EXPORT_SET kvikio-exports
     INSTALL_EXPORT_SET kvikio-exports
     CPM_ARGS
-    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
-    GIT_TAG v${version}
-    GIT_SHALLOW TRUE
+    URL https://github.com/NVIDIA/stdexec/archive/refs/tags/v${version}.tar.gz
+    URL_HASH SHA256=6dbc47da4cbc0ca50bbcf6812eb63a195de298f5091ffbc55d30074d81ee91a4
     DOWNLOAD_ONLY YES
   )
 
@@ -53,10 +52,7 @@ function(find_and_configure_stdexec)
     # Match stdexec v0.11.0's own CMakeLists.txt compiler options on `STDEXEC::stdexec`.
     target_compile_options(
       kvikio_stdexec
-      INTERFACE
-        $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fcoroutines;-fconcepts-diagnostics-depth=10>
-        $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:__cplusplus;/Zc:preprocessor;/Zc:externConstexpr>
-        $<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/bigobj>
+      INTERFACE $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fcoroutines;-fconcepts-diagnostics-depth=10>
     )
     set_property(TARGET kvikio_stdexec PROPERTY EXPORT_NAME stdexec)
     install(TARGETS kvikio_stdexec EXPORT stdexec-targets)
