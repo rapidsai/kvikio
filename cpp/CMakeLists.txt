@@ -98,10 +98,6 @@ rapids_cmake_support_conda_env(conda_env MODIFY_PREFIX_PATH)
 # ##################################################################################################
 # * dependencies -----------------------------------------------------------------------------------
 
-# Set default install component before third-party includes so bundled dependencies (e.g. stdexec)
-# install into the `kvikio` component rather than `Unspecified`.
-set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME kvikio)
-
 rapids_cpm_init()
 
 include(${rapids-cmake-dir}/cpm/rapids_logger.cmake)
@@ -376,6 +372,8 @@ endif()
 rapids_cmake_install_lib_dir(lib_dir)
 include(CPack)
 include(GNUInstallDirs)
+
+set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME kvikio)
 
 install(
   TARGETS kvikio

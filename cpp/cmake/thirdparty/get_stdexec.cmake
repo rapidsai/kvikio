@@ -63,6 +63,10 @@ function(find_and_configure_stdexec)
 
     include(${rapids-cmake-dir}/export/export.cmake)
     include(${rapids-cmake-dir}/export/find_package_root.cmake)
+    include(${rapids-cmake-dir}/export/package.cmake)
+    rapids_export_package(BUILD Threads stdexec-targets)
+    rapids_export_package(INSTALL Threads stdexec-targets)
+
     rapids_export(
       BUILD stdexec
       VERSION ${version}
@@ -74,54 +78,29 @@ function(find_and_configure_stdexec)
       BUILD stdexec [=[${CMAKE_CURRENT_LIST_DIR}]=] EXPORT_SET kvikio-exports
     )
 
-    install(DIRECTORY "${stdexec_SOURCE_DIR}/include/stdexec"
-            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    install(
+      DIRECTORY "${stdexec_SOURCE_DIR}/include/stdexec"
+      DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+      COMPONENT stdexec
     )
     # exec/asio needs Asio, which stdexec's own install puts in a separate target.
     install(
       DIRECTORY "${stdexec_SOURCE_DIR}/include/exec"
       DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+      COMPONENT stdexec
       PATTERN "asio" EXCLUDE
     )
-    install(FILES "${_version_dir}/stdexec_version_config.hpp"
-            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    install(
+      FILES "${_version_dir}/stdexec_version_config.hpp"
+      DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+      COMPONENT stdexec
     )
-
-    # Install the stdexec CMake package directly under the default component (`kvikio`) rather than
-    # `rapids_export(INSTALL stdexec ...)`, which hardcodes `COMPONENT stdexec` and would be omitted
-    # by `cmake --install --component kvikio`.
-    include(CMakePackageConfigHelpers)
-    rapids_cmake_install_lib_dir(_stdexec_lib_dir)
-    set(_stdexec_cmake_dir "${_stdexec_lib_dir}/cmake/stdexec")
-    set(_stdexec_export_dir "${CMAKE_CURRENT_BINARY_DIR}/stdexec/cmake")
-    file(
-      WRITE "${_stdexec_export_dir}/stdexec-config.cmake"
-      [=[
-include(CMakeFindDependencyMacro)
-find_dependency(Threads)
-include("${CMAKE_CURRENT_LIST_DIR}/stdexec-targets.cmake")
-if(TARGET STDEXEC::stdexec)
-  get_target_property(_stdexec_global STDEXEC::stdexec IMPORTED_GLOBAL)
-  if(NOT _stdexec_global)
-    set_target_properties(STDEXEC::stdexec PROPERTIES IMPORTED_GLOBAL TRUE)
-  endif()
-endif()
-]=]
-    )
-    write_basic_package_version_file(
-      "${_stdexec_export_dir}/stdexec-config-version.cmake"
+    rapids_export(
+      INSTALL stdexec
       VERSION ${version}
-      COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT
-    )
-    install(
-      EXPORT stdexec-targets
+      EXPORT_SET stdexec-targets
+      GLOBAL_TARGETS stdexec
       NAMESPACE STDEXEC::
-      DESTINATION "${_stdexec_cmake_dir}"
-    )
-    install(
-      FILES "${_stdexec_export_dir}/stdexec-config.cmake"
-            "${_stdexec_export_dir}/stdexec-config-version.cmake"
-      DESTINATION "${_stdexec_cmake_dir}"
     )
     rapids_export_find_package_root(
       INSTALL stdexec [=[${CMAKE_CURRENT_LIST_DIR}/../stdexec]=] EXPORT_SET kvikio-exports

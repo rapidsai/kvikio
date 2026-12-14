@@ -70,8 +70,8 @@ if grep -Fq "io_uring_setup is not allowed here" "${ctest_log}"; then
   exit 1
 fi
 
-rapids-logger "Verify cmake --install --component kvikio and external find_package(kvikio) Debug-vs-Release consumer"
-cmake --install cpp/build --prefix "${install_prefix}" --component kvikio
+rapids-logger "Verify cmake --install and external find_package(kvikio) Debug-vs-Release consumer"
+cmake --install cpp/build --prefix "${install_prefix}"
 cat > "${consumer_dir}/CMakeLists.txt" <<'EOF'
 cmake_minimum_required(VERSION 3.26)
 project(kvikio_exp_consumer LANGUAGES CXX)
@@ -157,13 +157,15 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     -L '^experimental_io$' \
     -E '^IO_ALLOC_TEST$'
 
+# GCC emits false-positive -Wmaybe-uninitialized in libstdc++ <regex> under -O2 -fsanitize=address;
+# Release, Debug, and exp-only builds already enforce -DKvikIO_WARNINGS_AS_ERRORS=ON.
 rapids-logger "Build and run io_uring C++ tests under ASan + UBSan"
 cmake -S cpp -B cpp/build-asan -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
   -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-  -DKvikIO_WARNINGS_AS_ERRORS=ON \
+  -DKvikIO_WARNINGS_AS_ERRORS=OFF \
   -DKvikIO_IO_URING_SUPPORT=ON \
   -DKvikIO_REMOTE_SUPPORT=OFF \
   -DKvikIO_BUILD_EXAMPLES=OFF \
