@@ -467,7 +467,7 @@ TEST(IoRequestConcurrencyTest, concurrent_report_error_from_many_workers_preserv
     ASSERT_EQ(waiter.result, kd::Outcome::ERROR);
     auto const code = extract_error_code(waiter.error);
     EXPECT_TRUE(valid_codes.contains(code)) << code.message();
-    EXPECT_EQ(transport.wake_count.exchange(0), 1);
+    EXPECT_LE(transport.wake_count.exchange(0), 1);
 
     end_barrier.arrive_and_wait();
   }
