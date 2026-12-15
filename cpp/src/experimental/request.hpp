@@ -16,7 +16,6 @@
 #include <utility>
 #include <variant>
 
-#include <kvikio/error.hpp>
 #include <kvikio/experimental/io_types.hpp>
 
 namespace kvikio::experimental::detail {
@@ -40,8 +39,8 @@ using ErrorType = std::variant<std::exception_ptr, std::error_code>;
 
 /// Contiguous index range `[begin, begin + count)` into `ReadSlice::host_chunks`.
 struct ChunkRange {
-  std::uint32_t begin{0};
-  std::uint32_t count{0};
+  std::size_t begin{0};
+  std::size_t count{0};
 
   [[nodiscard]] constexpr bool empty() const noexcept { return count == 0; }
 };
@@ -201,9 +200,6 @@ class RequestCore {
                : std::make_exception_ptr(std::runtime_error("kvikio: unknown I/O error"));
     }
     auto const ec = std::get<std::error_code>(error);
-    if (ec.category() == std::generic_category()) {
-      return std::make_exception_ptr(kvikio::GenericSystemError(ec.value(), "kvikio: I/O error"));
-    }
     return std::make_exception_ptr(std::system_error(ec, "kvikio: I/O error"));
   }
 

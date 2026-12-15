@@ -178,7 +178,7 @@ kvikio_add_io_whitebox_test
 Create a white-box unit test of the low-level I/O internals (``cpp/src``).
 
 White-box tests link ``kvikio_experimental_objects`` (compiled with hidden default visibility)
-plus ``error.cpp`` / ``logger.cpp`` directly — without linking ``kvikio::kvikio`` (``libkvikio.so``)
+plus ``logger.cpp`` directly — without linking ``kvikio::kvikio`` (``libkvikio.so``)
 — so every experimental symbol and static cache has a single definition per test binary (no
 cross-DSO ODR duplication), while public API black-box tests use ``kvikio_add_test`` to exercise
 the exported ``libkvikio.so`` boundary.
@@ -188,10 +188,7 @@ the exported ``libkvikio.so`` boundary.
    kvikio_add_io_whitebox_test(NAME <name> [NO_GPU] SOURCES <sources>)
 #]=======================================================================]
 if(_kvikio_build_experimental_io)
-  add_library(
-    kvikio_experimental_whitebox_support OBJECT "${KvikIO_SOURCE_DIR}/src/error.cpp"
-                                                "${KvikIO_SOURCE_DIR}/src/logger.cpp"
-  )
+  add_library(kvikio_experimental_whitebox_support OBJECT "${KvikIO_SOURCE_DIR}/src/logger.cpp")
   target_include_directories(
     kvikio_experimental_whitebox_support
     PRIVATE "${KvikIO_SOURCE_DIR}/include" "${KvikIO_BINARY_DIR}/include"
@@ -295,7 +292,7 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_exp_only_tests IO_EXPERIMENTAL_BUILD_TEST)
 
   kvikio_add_io_whitebox_test(NAME IO_REQUEST_TEST NO_GPU SOURCES test_io_request.cpp)
-  set_tests_properties(IO_REQUEST_TEST PROPERTIES LABELS "experimental_io")
+  set_tests_properties(IO_REQUEST_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
   add_dependencies(kvikio_experimental_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)

@@ -15,10 +15,9 @@
 #include <new>
 #include <span>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <variant>
-
-#include <kvikio/error.hpp>
 
 #include "experimental/async_utils.hpp"
 #include "experimental/read_request.hpp"
@@ -95,8 +94,9 @@ BytesRequestDesc prepare_read_desc(Transport& transport,
     case GdsPolicy::AUTO:
     case GdsPolicy::PREFER: break;
     case GdsPolicy::REQUIRE:
-      throw kvikio::GenericSystemError(
+      throw std::system_error(
         ENOTSUP,
+        std::generic_category(),
         "kvikio: GPUDirect Storage (GdsPolicy::REQUIRE) is not supported by this transport");
     default: throw_invalid("unknown GdsPolicy value");
   }
@@ -354,7 +354,7 @@ void ReadOp::on_slice_progress(std::size_t slice_index,
   constexpr std::size_t max_batch = 32;
   std::array<ReadyChunk, max_batch> batch{};
   std::size_t count = 0;
-  for (std::uint32_t offset = 0; offset < chunks.count; ++offset) {
+  for (std::size_t offset = 0; offset < chunks.count; ++offset) {
     auto const& chunk = slice.host_chunks[chunks.begin + offset];
     batch[count++] = ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data};
     if (count == max_batch) {

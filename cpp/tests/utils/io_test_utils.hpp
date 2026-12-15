@@ -252,8 +252,9 @@ struct SenderValue {
     stdexec::value_types_of_t<Sender, stdexec::env<>, std::tuple, std::variant>>::type;
 };
 
-/// Connected and started sender with bounded wait() so tests fail instead of hanging.
-/// Leaks the operation state if it still has not completed on destruction.
+/// Connected and started sender with bounded wait() so tests can assert progress cleanly.
+/// Waits for completion on destruction so borrowed buffers and operation state outlive in-flight
+/// I/O.
 template <class Sender, template <class> class Receiver = TestReceiver>
 class Started {
  public:
@@ -276,10 +277,11 @@ class Started {
   ~Started()
   {
     if (_holder == nullptr) return;
-    if (!wait(std::chrono::seconds{30}).ready()) { (void)_holder.release(); }
+    std::unique_lock lock(_state->mutex);
+    _state->cv.wait(lock, [&] { return _state->done.load(); });
   }
 
-  Outcome<value_type> const& wait(std::chrono::milliseconds timeout = std::chrono::seconds{30})
+  Outcome<value_type> wait(std::chrono::milliseconds timeout = std::chrono::seconds{30})
   {
     std::unique_lock lock(_state->mutex);
     _state->cv.wait_for(lock, timeout, [&] { return _state->done.load(); });
@@ -287,9 +289,9 @@ class Started {
   }
   Outcome<value_type> take(std::chrono::milliseconds timeout = std::chrono::seconds{30})
   {
-    wait(timeout);
-    std::lock_guard lock(_state->mutex);
-    return std::move(_state->result);
+    std::unique_lock lock(_state->mutex);
+    _state->cv.wait_for(lock, timeout, [&] { return _state->done.load(); });
+    return _state->done.load() ? std::move(_state->result) : Outcome<value_type>{};
   }
   [[nodiscard]] bool done() const noexcept { return _state->done.load(); }
   [[nodiscard]] std::thread::id completed_on() const

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -31,7 +32,6 @@
 
 #include <stdexec/execution.hpp>
 
-#include <kvikio/error.hpp>
 #include <kvikio/experimental/io_context.hpp>
 
 #include "experimental/intrusive_mpsc_queue.hpp"
@@ -347,6 +347,7 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
   std::span<kx::ReadSlice const> active_slices;
   stdexec::inplace_stop_source* active_stop_source = nullptr;
   std::size_t current_round                        = 0;
+  bool stop_early                                  = false;
 
   // Participants: 2 producers + 1 stop_source requester + main.
   std::barrier start_barrier{4};
@@ -365,6 +366,7 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
           request->on_complete();
         }
         end_barrier.arrive_and_wait();
+        if (stop_early) { break; }
       }
     });
   }
@@ -376,9 +378,11 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
       start_barrier.arrive_and_wait();
       active_stop_source->request_stop();
       end_barrier.arrive_and_wait();
+      if (stop_early) { break; }
     }
   });
 
+  std::optional<std::pair<std::size_t, kvikio::test::Outcome<std::size_t>>> first_failure;
   for (std::size_t round = 0; round < num_rounds; ++round) {
     current_round = round;
     std::fill(buffers.begin(), buffers.end(), 0);
@@ -394,21 +398,39 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
 
     start_barrier.arrive_and_wait();
 
-    auto const& outcome = op.wait(wait_timeout);
-    ASSERT_TRUE(outcome.ready()) << "lost completion in round " << round;
-    if ((round % 2) == 0) {
-      EXPECT_TRUE(outcome.succeeded() || outcome.stopped()) << outcome.what();
-      if (outcome.succeeded()) { EXPECT_EQ(*outcome.value, total_bytes); }
-    } else {
-      EXPECT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR) << outcome.what();
-      EXPECT_EQ(outcome.error_code(), std::errc::io_error) << outcome.what();
+    auto const outcome = op.wait(wait_timeout);
+    bool const round_ok =
+      outcome.ready() &&
+      (((round % 2) == 0)
+         ? ((outcome.succeeded() && outcome.value == total_bytes) || outcome.stopped())
+         : (outcome.how == kvikio::test::Outcome<std::size_t>::Kind::ERROR &&
+            outcome.error_code() == std::errc::io_error));
+    if (!round_ok) {
+      first_failure.emplace(round, outcome);
+      stop_early = true;
     }
 
     end_barrier.arrive_and_wait();
+    if (stop_early) { break; }
   }
 
   for (auto& thread : threads) {
     thread.join();
+  }
+
+  if (first_failure.has_value()) {
+    auto const& [round, outcome] = *first_failure;
+    ASSERT_TRUE(outcome.ready()) << "lost completion in round " << round;
+    if ((round % 2) == 0) {
+      EXPECT_TRUE(outcome.succeeded() || outcome.stopped())
+        << "round " << round << ": " << outcome.what();
+      if (outcome.succeeded()) { EXPECT_EQ(*outcome.value, total_bytes) << "round " << round; }
+    } else {
+      EXPECT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR)
+        << "round " << round << ": " << outcome.what();
+      EXPECT_EQ(outcome.error_code(), std::errc::io_error)
+        << "round " << round << ": " << outcome.what();
+    }
   }
 }
 
@@ -598,9 +620,10 @@ TEST(IoRequestConcurrencyTest, error_beats_cancellation_and_fatal_error_escalate
       kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
     auto op = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
     transport.last_owner->report_error(std::make_error_code(std::errc::operation_canceled));
-    EXPECT_EQ(transport.wake_count.load(), 1);
+    auto const wakes_after_cancel = transport.wake_count.load();
     transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
-    auto const& outcome = op.wait(wait_timeout);
+    EXPECT_EQ(wakes_after_cancel, 1);
+    auto const outcome = op.wait(wait_timeout);
     ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
     EXPECT_EQ(outcome.error_code(), std::errc::io_error);
     EXPECT_EQ(transport.wake_count.exchange(0), 1);
@@ -612,11 +635,12 @@ TEST(IoRequestConcurrencyTest, error_beats_cancellation_and_fatal_error_escalate
       kd::prepare_read_desc(transport, nullptr, object, slices, false, kx::IoPriority::HIGH);
     auto op = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
     transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
-    EXPECT_EQ(transport.wake_count.load(), 1);
+    auto const wakes_after_first = transport.wake_count.load();
     transport.last_owner->report_error(std::make_error_code(std::errc::device_or_resource_busy),
                                        true);
+    EXPECT_EQ(wakes_after_first, 1);
     EXPECT_EQ(transport.wake_count.load(), 1);
-    auto const& outcome = op.wait(wait_timeout);
+    auto const outcome = op.wait(wait_timeout);
     ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
     EXPECT_EQ(outcome.error_code(), std::errc::device_or_resource_busy);
   }
@@ -624,15 +648,17 @@ TEST(IoRequestConcurrencyTest, error_beats_cancellation_and_fatal_error_escalate
   // 3. A lone-credit failure skips waking the transport pool, whereas an external stop still wakes.
   {
     transport.wake_count.store(0);
-    auto desc = kd::prepare_read_desc(transport,
+    auto desc           = kd::prepare_read_desc(transport,
                                       nullptr,
                                       object,
                                       std::span<kx::ReadSlice const>{slices}.first(1),
                                       true,
                                       kx::IoPriority::HIGH);
-    auto op   = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
+    auto op             = kvikio::test::Started{kx::BytesSender{std::move(desc)}};
+    auto const& pending = op.wait(std::chrono::milliseconds{0});
     transport.last_owner->report_error(std::make_error_code(std::errc::io_error));
-    auto const& outcome = op.wait(wait_timeout);
+    EXPECT_FALSE(pending.ready());
+    auto const outcome = op.wait(wait_timeout);
     ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
     EXPECT_EQ(outcome.error_code(), std::errc::io_error);
     EXPECT_EQ(transport.wake_count.load(), 0);
@@ -649,8 +675,9 @@ TEST(IoRequestConcurrencyTest, error_beats_cancellation_and_fatal_error_escalate
     auto op =
       kvikio::test::start_with_stop(kx::BytesSender{std::move(desc)}, stop_source.get_token());
     stop_source.request_stop();
-    EXPECT_EQ(transport.wake_count.load(), 1);
+    auto const wakes_after_stop = transport.wake_count.load();
     transport.last_owner->report_error(std::make_error_code(std::errc::operation_canceled));
+    EXPECT_EQ(wakes_after_stop, 1);
     EXPECT_TRUE(op.wait(wait_timeout).stopped());
     EXPECT_EQ(transport.wake_count.load(), 1);
   }
@@ -1029,25 +1056,5 @@ TEST(IoRequestTest, basic_sender_enforces_receiver_of_and_handles_moved_from_sta
     EXPECT_FALSE(got_stopped);
     ASSERT_NE(err, nullptr);
     EXPECT_THROW(std::rethrow_exception(err), std::logic_error);
-  }
-
-  // Generic errno errors reported through RequestCore surface as kvikio::GenericSystemError.
-  {
-    struct ErrorProbe final : kd::RequestCore {
-      std::exception_ptr captured;
-      ErrorProbe() { reset_core(64, 1); }
-      void resolved(std::exception_ptr error, bool) noexcept override
-      {
-        captured = std::move(error);
-      }
-    } probe;
-    probe.report_error(std::make_error_code(std::errc::io_error));
-    ASSERT_NE(probe.captured, nullptr);
-    try {
-      std::rethrow_exception(probe.captured);
-      ADD_FAILURE() << "expected GenericSystemError";
-    } catch (kvikio::GenericSystemError const& e) {
-      EXPECT_EQ(e.code(), std::errc::io_error);
-    }
   }
 }

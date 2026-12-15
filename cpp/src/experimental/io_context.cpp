@@ -20,7 +20,6 @@
 #include <thread>
 #include <utility>
 
-#include <kvikio/error.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/logger.hpp>
 
@@ -262,8 +261,9 @@ IoContextImpl::IoContextImpl(IoContextOptions options)
         "kvikio: the POSIX_LIBCURL transport of IoContext is not implemented yet");
     case TransportPolicy::PREFER_IO_URING:
     case TransportPolicy::IO_URING: {
-      throw kvikio::GenericSystemError(
-        ENOTSUP, "kvikio: built without io_uring support (KvikIO_IO_URING_SUPPORT)");
+      throw std::system_error(ENOTSUP,
+                              std::generic_category(),
+                              "kvikio: built without io_uring support (KvikIO_IO_URING_SUPPORT)");
       break;
     }
     default: throw_invalid("unknown IoContext transport policy");

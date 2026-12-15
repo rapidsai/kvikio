@@ -248,9 +248,12 @@ struct ReadyChunk {
  * - On error, truncation, or cancellation, already-filled complete prefix host chunks may still
  *   notify with `MemoryKind::HOST` (holding valid bytes). For dual-target slices, on H2D failure
  *   (or truncation/cancellation after complete prefix chunks are filled), once GPU access is
- *   confirmed finished (such as after draining the CUDA stream), only the completed valid host
- *   chunks notify with `MemoryKind::HOST` (never `MemoryKind::DEVICE`) and the batch finishes via
- *   `set_error` or `set_stopped`.
+ *   confirmed finished (such as after draining the CUDA stream), completed valid host chunks still
+ *   notify with `MemoryKind::HOST`, while `MemoryKind::DEVICE` is omitted whenever
+ *   `device_range.value_or(slice.range)` did not complete all its H2D transfers (if a strict
+ *   `device_range` already finished all H2D and notified `MemoryKind::DEVICE` before a later
+ *   disjoint host segment fails, that completed `DEVICE` notification remains valid). In all such
+ *   cases, the batch finishes via `set_error` or `set_stopped`.
  * - On local `io_uring`, uniformly across host-only, device-only, and dual-target slices, the
  *   library, kernel, and any GPU H2D DMA finish their last access to a chunk's data buffer
  *   (including any EOF `capacity` tail) before entering `on_chunk_ready`. Callers whose live
