@@ -214,6 +214,14 @@ TEST_F(AzureTest, account_name_comes_from_argument_then_env_vars)
   }
 }
 
+TEST_F(AzureTest, constructor_rejects_different_account_names_in_env_vars)
+{
+  kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_ACCOUNT_NAME", "myaccount"},
+                                          {"AZURE_STORAGE_ACCOUNT", "otheraccount"}};
+  EXPECT_THAT([] { AzureBlobOAuthEndpoint("az://mycontainer/myblob", access_token); },
+              ThrowsMessage<std::invalid_argument>(HasSubstr("with a different value")));
+}
+
 TEST_F(AzureTest, auto_mode_picks_oauth_when_token_and_account_key_are_set)
 {
   kvikio::test::EnvVarContext env_var_ctx{{"AZURE_STORAGE_TOKEN", access_token},
