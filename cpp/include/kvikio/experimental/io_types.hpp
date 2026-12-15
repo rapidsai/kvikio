@@ -202,11 +202,15 @@ struct HostChunk {
 };
 
 /**
- * @brief A target chunk of a `batch_read` that holds its bytes.
+ * @brief A target chunk of a `batch_read` whose bytes are complete and ready to consume.
+ *
+ * `id` echoes `HostChunk::id` for scatter host chunks or `ReadSlice::id` for a contiguous host or
+ * device target (need not be unique). For a dual-target slice, the `MemoryKind::DEVICE` record
+ * carries `ReadSlice::id`, `device_range.value_or(slice.range)`, and `slice.device_buffer`.
  */
 struct ReadyChunk {
   std::size_t slice_index{0};                ///< index of the slice in the submitted batch
-  std::uint64_t id{0};                       ///< chunk id, or slice id for a whole-slice target
+  std::uint64_t id{0};                       ///< `HostChunk::id` or `ReadSlice::id`
   ByteRange range;                           ///< object bytes held in `data`
   MemoryKind memory_kind{MemoryKind::HOST};  ///< memory space of `data`
   void* data{nullptr};                       ///< destination buffer holding `range.size` bytes
@@ -214,7 +218,7 @@ struct ReadyChunk {
 
 /**
  * @brief Push callback invoked on a transport worker thread when one or more target chunks of
- * `batch_read` hold their bytes.
+ * `batch_read` hold their bytes and are no longer accessed by the transport.
  *
  * Uses a plain function pointer plus opaque `void*` so callbacks cross the pImpl library boundary
  * with zero heap allocation and no template instantiation in the transport.
@@ -225,15 +229,35 @@ struct ReadyChunk {
  * - The `std::span<ReadyChunk const>` argument is borrowed only for the duration of the call and
  *   must not be retained. `ReadyChunk::id` echoes the caller's id verbatim (need not be unique).
  * - May be called concurrently from multiple worker threads for different chunks of the same batch.
- * - Zero-byte slices never invoke `on_chunk_ready`; each non-empty target chunk notifies at most
- *   once.
- * - On error or cancellation, already-filled prefix chunks may still have triggered callbacks
- *   (and their buffers hold valid bytes).
- * - On local `io_uring`, for slices without a `device_buffer`, the library and kernel finish their
- *   last access to a chunk's data buffer (including any EOF `capacity` tail) before entering
- *   `on_chunk_ready`, so callers whose live writable targets are non-overlapping may immediately
- *   reclaim or reuse that chunk's data buffer (descriptors and `user_data` stay valid until
- *   terminal completion).
+ * - Zero-byte slices never invoke `on_chunk_ready`. Each non-empty target notifies at most once
+ *   (exactly once on success: each `HostChunk` or contiguous `host_buffer` with `MemoryKind::HOST`,
+ *   and each `device_buffer` with `MemoryKind::DEVICE`, `ReadSlice::id`, and
+ *   `device_range.value_or(slice.range)`).
+ * - For dual-target slices (host target plus `device_buffer`), host I/O completion or short reads
+ *   do not trigger early `MemoryKind::HOST` notifications while H2D DMA may still read those bytes:
+ *   each scatter `HostChunk` notifies with `MemoryKind::HOST` after its physical segment's H2D
+ *   completes (except when a strict `device_range` subrange leaves a scatter physical segment
+ *   completely disjoint from `device_range`, in which case no H2D is needed and those `HOST` chunks
+ *   may notify once host I/O finishes), a contiguous `host_buffer` notifies with `MemoryKind::HOST`
+ *   only once the whole slice and all its H2D complete, and `device_buffer` notifies once with
+ *   `MemoryKind::DEVICE` once all H2D for `device_range.value_or(slice.range)` completes. Physical
+ *   segments may produce one or more batched `on_chunk_ready` calls (a single segment naturally
+ *   batches covered `HOST` chunks together with `DEVICE`; split segments may emit per-segment
+ *   `HOST` batches before the whole-slice `DEVICE` notification), with one terminal sender
+ *   completion.
+ * - On error, truncation, or cancellation, already-filled complete prefix host chunks may still
+ *   notify with `MemoryKind::HOST` (holding valid bytes). For dual-target slices, on H2D failure
+ *   (or truncation/cancellation after complete prefix chunks are filled), once GPU access is
+ *   confirmed finished (such as after draining the CUDA stream), only the completed valid host
+ *   chunks notify with `MemoryKind::HOST` (never `MemoryKind::DEVICE`) and the batch finishes via
+ *   `set_error` or `set_stopped`.
+ * - On local `io_uring`, uniformly across host-only, device-only, and dual-target slices, the
+ *   library, kernel, and any GPU H2D DMA finish their last access to a chunk's data buffer
+ *   (including any EOF `capacity` tail) before entering `on_chunk_ready`. Callers whose live
+ *   writable targets (including `capacity` tails and concurrent requests) do not overlap may
+ *   immediately consume, publish, reclaim, or reuse that chunk's data buffer (borrowed descriptors
+ *   and `user_data` must remain valid until terminal completion). Other transports retain the
+ *   terminal-completion boundary.
  * - Terminal sender completion (`set_value`, `set_error`, `set_stopped`) strictly happens-after
  *   every `on_chunk_ready` invocation, so `user_data` may be destroyed safely in the terminal
  *   completion handler.
@@ -257,13 +281,15 @@ struct ReadyChunkCallback {
  * A slice has a host target, a device target, or both. The host target is either one contiguous
  * buffer of `range.size` bytes (`host_buffer`), or scatter chunks (`host_chunks`, accepted by
  * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. When both
- * a host target and `device_buffer` are set, `device_range` may name a subrange of `range` to copy
- * into `device_buffer` (for example, filling a page-aligned host cache chunk while copying only the
- * requested unaligned window to GPU memory); when unset, all of `range` is copied into
- * `device_buffer`. A slice with both targets counts `range.size` once in the returned byte count;
- * in `batch_read()` with `on_chunk_ready`, host chunks notify with `MemoryKind::HOST` as soon as
- * host I/O fills them (and stay valid even if a subsequent device copy fails), while the device
- * target notifies with `MemoryKind::DEVICE` and `id` once the device copy completes.
+ * a host target and `device_buffer` are set, `device_range` may name a non-empty subrange of
+ * `range` to copy into `device_buffer` (for example, filling a page-aligned host cache chunk while
+ * copying only the requested unaligned window to GPU memory); when unset, all of `range` is copied
+ * into `device_buffer`. A slice with both targets counts `range.size` once in the returned byte
+ * count. In `batch_read()` with `on_chunk_ready`, dual-target host chunks do not notify before
+ * their H2D completes (except scatter segments disjoint from a strict `device_range`), and
+ * `device_buffer` notifies once with `MemoryKind::DEVICE` and `id` for
+ * `device_range.value_or(range)` once all H2D for the slice finishes; see `ReadyChunkCallback` for
+ * the full delivery, failure, and local `io_uring` early-reuse contract.
  *
  * @warning `host_chunks` is a non-owning view borrowed without copying by `batch_read()`. When
  * non-empty, its backing array must stay alive at its original address and unmodified from the
