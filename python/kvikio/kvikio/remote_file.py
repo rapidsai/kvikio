@@ -489,6 +489,10 @@ class RemoteFile:
                  nbytes=1024 * 1024 * 100  # 100 MB
              )
         """
+        # TODO: The docstring mentions that the account name of an Azure URL such as
+        # "abfss://<container>/<blob>" comes from an environment variable. Update it
+        # when storage_options is implemented which lets credentials be passed as
+        # arguments.
         return cls(
             _get_remote_module().RemoteFile.open(
                 url,
