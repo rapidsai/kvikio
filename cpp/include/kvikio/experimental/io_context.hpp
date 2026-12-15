@@ -39,9 +39,10 @@
  * - Single-slice `read()`/`write()` copy the slice struct by value; `batch_read()`, `write(span)`,
  *   and `ReadSlice::host_chunks` borrow backing arrays without copying. If started, keep borrowed
  *   arrays (original address, unmodified), `IoContext`, `user_data`, CUDA streams, and target
- *   buffers alive until terminal completion (see `batch_read()` for early host-chunk reuse on
- *   local `io_uring`). Senders retain the opened `IoObject` state, so external handles may be
- *   dropped after the call. Use `stdexec::let_value` when returning senders over local arrays.
+ *   buffers alive until terminal completion (see `batch_read()` and `ReadyChunkCallback` for
+ *   unified early chunk-buffer reuse on local `io_uring`). Senders retain the opened `IoObject`
+ *   state, so external handles may be dropped after the call. Use `stdexec::let_value` when
+ *   returning senders over local arrays.
  * - On local `io_uring`, single reads and scatter `batch_read()` ops up to 16 chunks (without
  *   `> 1 GiB` contiguous chunk-ready tracking) perform zero heap allocations across call, connect,
  *   stop subscription, start, and completion (including short-read resumption). Wider scatter ops
@@ -240,8 +241,9 @@ class KVIKIO_EXPORT IoContext {
    * @brief Read several exact ranges of `object` at once, borrowing `slices` and `host_chunks`.
    *
    * Rejects rvalue non-`borrowed_range` containers at compile time. Any slice past `size()` throws
-   * for the whole batch; an empty batch completes with 0. See `ReadyChunkCallback` for
-   * `on_chunk_ready` invocation order and early host-chunk reuse semantics on local `io_uring`.
+   * for the whole batch; an empty batch completes with 0. See `ReadyChunkCallback` and `ReadSlice`
+   * for `on_chunk_ready` dual-target notification semantics, invocation order, and unified early
+   * chunk-buffer reuse on local `io_uring` (host-only, device-only, and dual-target slices).
    */
   [[nodiscard]] BytesSender batch_read(IoObject const& object,
                                        std::span<ReadSlice const> slices,
