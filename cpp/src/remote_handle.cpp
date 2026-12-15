@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -34,6 +35,7 @@
 #include <kvikio/detail/url.hpp>
 #include <kvikio/error.hpp>
 #include <kvikio/hdfs.hpp>
+#include <kvikio/logger.hpp>
 #include <kvikio/remote_handle.hpp>
 #include <kvikio/shim/libcurl.hpp>
 #include <kvikio/statistics/counters.hpp>
@@ -307,7 +309,7 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
       .has_value(),
     "Missing scheme in URL.");
 
-  std::exception_ptr last_error;
+  std::string err_msg;
   for (auto const& type : allow_list) {
     try {
       auto endpoint = create_endpoint_from_type(url, type);
@@ -324,13 +326,15 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
         probed_nbytes = endpoint->get_file_size();
       }
       return {std::move(endpoint), probed_nbytes};
-    } catch (...) {
-      // This type is skipped. Its error is thrown below if no later type takes the URL.
-      last_error = std::current_exception();
+    } catch (std::exception const& e) {
+      // This type failed, and AUTO mode tries the next one.
+      auto const failure =
+        std::format("{} failed: {}", get_remote_endpoint_type_name(type), e.what());
+      KVIKIO_LOG_DEBUG("AUTO mode: %s", failure.c_str());
+      err_msg += "\n  " + failure;
     }
   }
-  if (last_error) { std::rethrow_exception(last_error); }
-  KVIKIO_FAIL("Unsupported endpoint URL.", std::runtime_error);
+  KVIKIO_FAIL("Unsupported endpoint URL." + err_msg, std::runtime_error);
 }
 }  // namespace
 

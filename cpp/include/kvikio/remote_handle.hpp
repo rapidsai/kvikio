@@ -379,7 +379,7 @@ class S3EndpointWithPresignedUrl : public RemoteEndpoint {
  *
  * @param url The URL of the remote file.
  * @return The inferred endpoint type.
- * @exception std::invalid_argument if `url` starts with "s3://" or "s3a://" and neither the
+ * @exception std::runtime_error if `url` starts with "s3://" or "s3a://" and neither the
  * `AWS_DEFAULT_REGION` nor the `AWS_ENDPOINT_URL` environment variable is set.
  */
 RemoteEndpointType infer_remote_endpoint_type(std::string const& url);
@@ -430,8 +430,10 @@ class RemoteHandle {
    *   - Its HEAD request fails for file size query (applicable to RemoteEndpointType::S3,
    * RemoteEndpointType::AZURE_BLOB_OAUTH and RemoteEndpointType::AZURE_BLOB_SHARED_KEY).
    *
-   * If every type that fits the URL is skipped, the last one's error is thrown. With the
-   * default list:
+   * If every type that fits the URL is skipped, a `std::runtime_error` is thrown. Its message
+   * lists the error of every skipped type. The error of every skipped type is also logged at the
+   * DEBUG level. Set the environment variable `KVIKIO_LOG_LEVEL` to `DEBUG` to see the log. With
+   * the default list:
    *   - An S3 URL falls back to RemoteEndpointType::S3_PUBLIC,
    *   - An Azure Blob URL falls back from OAuth to Shared Key. A URL that starts with `https://`
    *     then falls back to plain HTTP.
@@ -440,8 +442,8 @@ class RemoteHandle {
    * @return A RemoteHandle object that can be used to read data from the remote file.
    * @exception std::runtime_error If:
    *   - If the URL is malformed or missing required components.
-   *   - RemoteEndpointType::AUTO mode is used and the URL doesn't match any supported endpoint
-   * type.
+   *   - RemoteEndpointType::AUTO mode is used and no endpoint type takes the URL. The message
+   *     lists the error of each type that fits the URL.
    *   - The specified endpoint type is not in the `allow_list`.
    *   - The URL is invalid for the specified endpoint type.
    *   - Unable to connect to the remote server or determine file size (when nbytes not provided).

@@ -439,8 +439,8 @@ class RemoteFile:
         ------
         RuntimeError
             - If the URL is malformed or missing required components.
-            - :class:`RemoteEndpointType.AUTO` mode is used and the URL does not match
-              any supported endpoint type.
+            - :class:`RemoteEndpointType.AUTO` mode is used and no endpoint type takes
+              the URL. The message lists the error of each type that fits the URL.
             - The specified endpoint type is not in the `allow_list`.
             - The URL is invalid for the specified endpoint type.
             - Unable to connect to the remote server or determine file size

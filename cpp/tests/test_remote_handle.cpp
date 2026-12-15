@@ -431,7 +431,7 @@ TEST_F(RemoteHandleTest, test_infer_remote_endpoint_type)
 TEST_F(RemoteHandleTest, infer_remote_endpoint_type_throws_for_s3_url_without_region)
 {
   EXPECT_THAT([] { kvikio::infer_remote_endpoint_type("s3://bucket-name/object-key-name"); },
-              ThrowsMessage<std::invalid_argument>(HasSubstr("must provide `aws_region`")));
+              ThrowsMessage<std::runtime_error>(HasSubstr("must provide `aws_region`")));
 }
 
 TEST_F(RemoteHandleTest, infer_remote_endpoint_type_returns_s3_public_without_credentials)
