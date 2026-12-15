@@ -315,7 +315,12 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
 
       std::optional<std::size_t> probed_nbytes = std::nullopt;
       if (probe_connectivity && uses_credential(type)) {
-        // RemoteHandle::open() reuses this size and therefore sends no second HEAD request.
+        // This HEAD request checks that the server accepts the credential. If the request fails,
+        // AUTO mode skips this type and tries the next one. The request is sent even when the
+        // caller of RemoteHandle::open() gives the file size. When the caller gives no file size,
+        // RemoteHandle::open() reuses the size returned here and sends no second HEAD request.
+        // TODO: Regardless of credentials, send absolutely no request when the caller gives the
+        // file size.
         probed_nbytes = endpoint->get_file_size();
       }
       return {std::move(endpoint), probed_nbytes};
