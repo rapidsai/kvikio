@@ -129,8 +129,8 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
   std::smatch host_match;
   if (!std::regex_match(components.host.value(), host_match, host_pattern)) { return std::nullopt; }
 
-  // The path must name both a container and a blob.
-  std::regex static const path_pattern{R"(^/[^/]+/.+$)"};
+  // The path must name both a container and a blob. A container name has no `.`
+  std::regex static const path_pattern{R"(^/[^/.]+/.+$)"};
   if (!std::regex_match(components.path.value(), path_pattern)) { return std::nullopt; }
 
   // The signature must use the path exactly as it is sent. Therefore the path is encoded once
@@ -161,7 +161,8 @@ constexpr char const* invalid_blob_url_message =
   "https://<account>.dfs.core.windows.net/<container>/<blob>, "
   "abfss://<container>/<blob> (or with the scheme abfs, az, adl or azure), "
   "abfss://<container>@<account>.dfs.core.windows.net/<blob> (or with the scheme abfs or az, or "
-  "with blob in place of dfs). An account name has 3 to 24 lowercase letters and digits.";
+  "with blob in place of dfs). An account name has 3 to 24 lowercase letters and digits. A "
+  "container name has no dot.";
 
 }  // namespace
 

@@ -119,7 +119,8 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
   /**
    * @brief Whether the given URL is valid for the Azure Blob endpoint with Shared Key.
    *
-   * A valid URL has no query and no port, and has one of these forms:
+   * A valid URL has no query, no port and no `.` in the container name, and has one of these
+   * forms:
    * - `https://<account>.blob.core.windows.net/<container>/<blob>`
    * - `https://<account>.dfs.core.windows.net/<container>/<blob>`, the Data Lake Storage URL.
    *   KvikIO converts it into the `blob` URL above and reads the file through the Blob Storage REST

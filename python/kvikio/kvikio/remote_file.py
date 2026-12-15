@@ -387,7 +387,7 @@ class RemoteFile:
             - S3 presigned URL: one of the "https" forms above, with a query that
               contains "X-Amz-Algorithm" and "X-Amz-Signature".
             - Azure Blob with Shared Key, and Azure Blob with OAuth. The URL has no
-              query and no port:
+              query, no port and no "." in the container name:
 
               - "https://<account>.blob.core.windows.net/<container>/<blob>"
               - "https://<account>.dfs.core.windows.net/<container>/<blob>", the Data
