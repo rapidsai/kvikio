@@ -37,8 +37,12 @@ enum class RemoteEndpointType : uint8_t {
   S3_PUBLIC,  ///< AWS S3 endpoint for publicly accessible objects. No credentials required as the
               ///< objects have public read permissions enabled. Used for open datasets and public
               ///< buckets.
-  S3_PRESIGNED_URL,       ///< AWS S3 endpoint using a presigned URL. No credentials required as
-                          ///< authentication is embedded in the URL with time-limited access.
+  S3_PRESIGNED_URL,  ///< AWS S3 endpoint using a presigned URL. No credentials required as
+                     ///< authentication is embedded in the URL with time-limited access.
+  WEBHDFS,  ///< Apache Hadoop WebHDFS (Web-based Hadoop Distributed File System) endpoint for
+            ///< accessing files stored in HDFS over HTTP/HTTPS.
+  HTTP,  ///< Generic HTTP or HTTPS endpoint for accessing files from web servers. This is used for
+         ///< standard web resources that do not fit the other specific categories.
   AZURE_BLOB_SHARED_KEY,  ///< Azure Blob Storage endpoint that signs every request with the
                           ///< storage account key, which Azure calls Shared Key. The key comes
                           ///< from the AZURE_STORAGE_ACCOUNT_KEY, AZURE_STORAGE_ACCESS_KEY or
@@ -48,10 +52,6 @@ enum class RemoteEndpointType : uint8_t {
                      ///< which is an OAuth 2.0 bearer token, with every request. The token comes
                      ///< from the AZURE_STORAGE_TOKEN environment variable, or is passed to
                      ///< `AzureBlobOAuthEndpoint` directly.
-  WEBHDFS,  ///< Apache Hadoop WebHDFS (Web-based Hadoop Distributed File System) endpoint for
-            ///< accessing files stored in HDFS over HTTP/HTTPS.
-  HTTP,  ///< Generic HTTP or HTTPS endpoint for accessing files from web servers. This is used for
-         ///< standard web resources that do not fit the other specific categories.
 };
 
 /**

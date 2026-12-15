@@ -25,10 +25,10 @@ cdef extern from "<kvikio/remote_handle.hpp>" namespace "kvikio" nogil:
         S3
         S3_PUBLIC
         S3_PRESIGNED_URL
-        AZURE_BLOB_SHARED_KEY
-        AZURE_BLOB_OAUTH
         WEBHDFS
         HTTP
+        AZURE_BLOB_SHARED_KEY
+        AZURE_BLOB_OAUTH
     cdef cppclass cpp_RemoteEndpoint "kvikio::RemoteEndpoint":
         string str() except +
 

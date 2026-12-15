@@ -34,6 +34,13 @@ class RemoteEndpointType(enum.Enum):
     S3_PRESIGNED_URL : int
         AWS S3 endpoint using a presigned URL. No credentials required as
         authentication is embedded in the URL with time-limited access.
+    WEBHDFS : int
+        Apache Hadoop WebHDFS (Web-based Hadoop Distributed File System)
+        endpoint for accessing files stored in HDFS over HTTP/HTTPS.
+    HTTP : int
+        Generic HTTP or HTTPS endpoint for accessing files from web servers.
+        This is used for standard web resources that do not fit the other
+        specific categories.
     AZURE_BLOB_SHARED_KEY : int
         Azure Blob Storage endpoint that signs every request with the storage
         account key, which Azure calls Shared Key. The key comes from the
@@ -43,13 +50,6 @@ class RemoteEndpointType(enum.Enum):
         Azure Blob Storage endpoint that sends a Microsoft Entra ID access token,
         which is an OAuth 2.0 bearer token, with every request. The token comes
         from the AZURE_STORAGE_TOKEN environment variable.
-    WEBHDFS : int
-        Apache Hadoop WebHDFS (Web-based Hadoop Distributed File System)
-        endpoint for accessing files stored in HDFS over HTTP/HTTPS.
-    HTTP : int
-        Generic HTTP or HTTPS endpoint for accessing files from web servers.
-        This is used for standard web resources that do not fit the other
-        specific categories.
 
     See Also
     --------
@@ -60,10 +60,10 @@ class RemoteEndpointType(enum.Enum):
     S3 = 1
     S3_PUBLIC = 2
     S3_PRESIGNED_URL = 3
-    AZURE_BLOB_SHARED_KEY = 4
-    AZURE_BLOB_OAUTH = 5
-    WEBHDFS = 6
-    HTTP = 7
+    WEBHDFS = 4
+    HTTP = 5
+    AZURE_BLOB_SHARED_KEY = 6
+    AZURE_BLOB_OAUTH = 7
 
     @staticmethod
     def _map_to_internal(remote_endpoint_type: RemoteEndpointType):
