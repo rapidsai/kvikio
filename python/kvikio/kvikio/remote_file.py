@@ -41,6 +41,15 @@ class RemoteEndpointType(enum.Enum):
         Generic HTTP or HTTPS endpoint for accessing files from web servers.
         This is used for standard web resources that do not fit the other
         specific categories.
+    AZURE_BLOB_SHARED_KEY : int
+        Azure Blob Storage endpoint that signs every request with the storage
+        account key, which Azure calls Shared Key. The key comes from the
+        AZURE_STORAGE_ACCOUNT_KEY, AZURE_STORAGE_ACCESS_KEY or AZURE_STORAGE_KEY
+        environment variable.
+    AZURE_BLOB_OAUTH : int
+        Azure Blob Storage endpoint that sends a Microsoft Entra ID access token,
+        which is an OAuth 2.0 bearer token, with every request. The token comes
+        from the AZURE_STORAGE_TOKEN environment variable.
 
     See Also
     --------
@@ -53,6 +62,8 @@ class RemoteEndpointType(enum.Enum):
     S3_PRESIGNED_URL = 3
     WEBHDFS = 4
     HTTP = 5
+    AZURE_BLOB_SHARED_KEY = 6
+    AZURE_BLOB_OAUTH = 7
 
     @staticmethod
     def _map_to_internal(remote_endpoint_type: RemoteEndpointType):
@@ -355,26 +366,49 @@ class RemoteFile:
         Create a remote file handle from a URL.
 
         This function creates a RemoteFile for reading data from various remote
-        endpoints including HTTP/HTTPS servers, AWS S3 buckets, S3 for public access,
-        S3 presigned URLs, and WebHDFS. The endpoint type can be automatically detected
-        from the URL or explicitly specified.
+        endpoints including AWS S3 buckets, S3 for public access, S3 presigned URLs,
+        Azure Blob Storage, WebHDFS, and HTTP/HTTPS servers. The endpoint type can be
+        automatically detected from the URL or explicitly specified.
 
         Parameters
         ----------
         url : str
             The URL of the remote file. Supported formats include:
 
-            - S3 with credentials
-            - S3 for public access
-            - S3 presigned URL
-            - WebHDFS
-            - HTTP/HTTPS
+            - S3 with credentials, and S3 for public access:
+
+              - "s3://<bucket>/<object>" or "s3a://<bucket>/<object>"
+              - "https://<bucket>.s3.<region>.amazonaws.com/<object>"
+              - "https://s3.<region>.amazonaws.com/<bucket>/<object>"
+
+              The two "https" forms are also accepted without ".<region>", and with
+              "s3-<region>" in place of "s3.<region>".
+
+            - S3 presigned URL: one of the "https" forms above, with a query that
+              contains "X-Amz-Algorithm" and "X-Amz-Signature".
+            - Azure Blob with Shared Key, and Azure Blob with OAuth. The URL has no
+              query, no port and no "." in the container name:
+
+              - "https://<account>.blob.core.windows.net/<container>/<blob>"
+              - "https://<account>.dfs.core.windows.net/<container>/<blob>", the Data
+                Lake Storage URL
+              - "abfss://<container>@<account>.dfs.core.windows.net/<blob>", also with
+                the scheme "abfs" or "az", or with "blob" in place of "dfs"
+              - "abfss://<container>/<blob>", also with the scheme "abfs", "az", "adl"
+                or "azure". The account name comes from the environment variable
+                ``AZURE_STORAGE_ACCOUNT_NAME`` or ``AZURE_STORAGE_ACCOUNT``.
+
+            - WebHDFS: "http://<host>:<port>/webhdfs/v1/<path>" or the same with
+              "https"
+            - HTTP/HTTPS: any other URL that starts with "http://" or "https://"
         remote_endpoint_type : RemoteEndpointType, optional
             The type of remote endpoint. Default is :class:`RemoteEndpointType.AUTO`
             which automatically detects the endpoint type from the URL. Can be
             explicitly set to :class:`RemoteEndpointType.S3`,
             :class:`RemoteEndpointType.S3_PUBLIC`,
             :class:`RemoteEndpointType.S3_PRESIGNED_URL`,
+            :class:`RemoteEndpointType.AZURE_BLOB_SHARED_KEY`,
+            :class:`RemoteEndpointType.AZURE_BLOB_OAUTH`,
             :class:`RemoteEndpointType.WEBHDFS`, or :class:`RemoteEndpointType.HTTP`
             to force a specific endpoint type.
         allow_list : list of RemoteEndpointType, optional
@@ -389,6 +423,8 @@ class RemoteFile:
             :class:`RemoteEndpointType.S3`,
             :class:`RemoteEndpointType.S3_PUBLIC`,
             :class:`RemoteEndpointType.S3_PRESIGNED_URL`,
+            :class:`RemoteEndpointType.AZURE_BLOB_OAUTH`,
+            :class:`RemoteEndpointType.AZURE_BLOB_SHARED_KEY`,
             :class:`RemoteEndpointType.WEBHDFS`, and :class:`RemoteEndpointType.HTTP`.
         nbytes : int, optional
             File size in bytes. If not provided, the function sends an additional
@@ -403,8 +439,8 @@ class RemoteFile:
         ------
         RuntimeError
             - If the URL is malformed or missing required components.
-            - :class:`RemoteEndpointType.AUTO` mode is used and the URL does not match
-              any supported endpoint type.
+            - :class:`RemoteEndpointType.AUTO` mode is used and no endpoint type takes
+              the URL. The message lists the error of each type that fits the URL.
             - The specified endpoint type is not in the `allow_list`.
             - The URL is invalid for the specified endpoint type.
             - Unable to connect to the remote server or determine file size
@@ -453,6 +489,10 @@ class RemoteFile:
                  nbytes=1024 * 1024 * 100  # 100 MB
              )
         """
+        # TODO: The docstring mentions that the account name of an Azure URL such as
+        # "abfss://<container>/<blob>" comes from an environment variable. Update it
+        # when storage_options is implemented which lets credentials be passed as
+        # arguments.
         return cls(
             _get_remote_module().RemoteFile.open(
                 url,

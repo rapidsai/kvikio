@@ -379,7 +379,7 @@ class S3EndpointWithPresignedUrl : public RemoteEndpoint {
  *
  * @param url The URL of the remote file.
  * @return The inferred endpoint type.
- * @exception std::invalid_argument if `url` starts with "s3://" or "s3a://" and neither the
+ * @exception std::runtime_error if `url` starts with "s3://" or "s3a://" and neither the
  * `AWS_DEFAULT_REGION` nor the `AWS_ENDPOINT_URL` environment variable is set.
  */
 RemoteEndpointType infer_remote_endpoint_type(std::string const& url);
@@ -398,21 +398,21 @@ class RemoteHandle {
    * @brief Create a remote file handle from a URL.
    *
    * This function creates a RemoteHandle for reading data from various remote endpoints
-   * including HTTP/HTTPS servers, AWS S3 buckets, S3 presigned URLs, WebHDFS, and Azure Blob
-   * Storage. The endpoint type can be automatically detected from the URL or explicitly specified.
+   * including AWS S3 buckets, S3 presigned URLs, Azure Blob Storage, WebHDFS, and HTTP/HTTPS
+   * servers. The endpoint type can be automatically detected from the URL or explicitly specified.
    *
    * @param url The URL of the remote file. Supported formats include:
    *   - S3 with credentials
    *   - S3 presigned URL
-   *   - WebHDFS
-   *   - HTTP/HTTPS
    *   - Azure Blob with Shared Key
    *   - Azure Blob with OAuth
+   *   - WebHDFS
+   *   - HTTP/HTTPS
    * @param remote_endpoint_type The type of remote endpoint. Default is RemoteEndpointType::AUTO
    * which automatically detects the endpoint type from the URL. Can be explicitly set to
-   * RemoteEndpointType::S3, RemoteEndpointType::S3_PRESIGNED_URL, RemoteEndpointType::WEBHDFS,
-   * RemoteEndpointType::HTTP, RemoteEndpointType::AZURE_BLOB_SHARED_KEY, or
-   * RemoteEndpointType::AZURE_BLOB_OAUTH to force a specific endpoint type.
+   * RemoteEndpointType::S3, RemoteEndpointType::S3_PRESIGNED_URL,
+   * RemoteEndpointType::AZURE_BLOB_SHARED_KEY, RemoteEndpointType::AZURE_BLOB_OAUTH,
+   * RemoteEndpointType::WEBHDFS, or RemoteEndpointType::HTTP to force a specific endpoint type.
    * @param allow_list Optional list of allowed endpoint types. If provided:
    *   - If remote_endpoint_type is RemoteEndpointType::AUTO, Types are tried in the exact order
    *     specified until a match is found.
@@ -420,18 +420,30 @@ class RemoteHandle {
    *     thrown.
    *
    * If not provided, defaults to all supported types in this order: RemoteEndpointType::S3,
-   * RemoteEndpointType::S3_PRESIGNED_URL, RemoteEndpointType::WEBHDFS, RemoteEndpointType::HTTP,
-   * RemoteEndpointType::AZURE_BLOB_SHARED_KEY, and RemoteEndpointType::AZURE_BLOB_OAUTH. With this
-   * default list, AUTO mode never picks RemoteEndpointType::AZURE_BLOB_SHARED_KEY or
-   * RemoteEndpointType::AZURE_BLOB_OAUTH, because RemoteEndpointType::HTTP comes earlier and also
-   * matches every Azure Blob URL.
+   * RemoteEndpointType::S3_PUBLIC, RemoteEndpointType::S3_PRESIGNED_URL,
+   * RemoteEndpointType::AZURE_BLOB_OAUTH, RemoteEndpointType::AZURE_BLOB_SHARED_KEY,
+   * RemoteEndpointType::WEBHDFS, and RemoteEndpointType::HTTP.
+   *
+   * AUTO mode skips a type if:
+   *   - The URL does not fit it,
+   *   - Its endpoint cannot be created, for example because no credential is given, or
+   *   - Its HEAD request fails for file size query (applicable to RemoteEndpointType::S3,
+   * RemoteEndpointType::AZURE_BLOB_OAUTH and RemoteEndpointType::AZURE_BLOB_SHARED_KEY).
+   *
+   * If every type that fits the URL is skipped, a `std::runtime_error` is thrown. Its message
+   * lists the error of every skipped type. The error of every skipped type is also logged at the
+   * DEBUG level. Set the environment variable `KVIKIO_LOG_LEVEL` to `DEBUG` to see the log. With
+   * the default list:
+   *   - An S3 URL falls back to RemoteEndpointType::S3_PUBLIC,
+   *   - An Azure Blob URL falls back from OAuth to Shared Key. A URL that starts with `https://`
+   *     then falls back to plain HTTP.
    * @param nbytes Optional file size in bytes. If not provided, the function sends additional
    * request to the server to query the file size.
    * @return A RemoteHandle object that can be used to read data from the remote file.
    * @exception std::runtime_error If:
    *   - If the URL is malformed or missing required components.
-   *   - RemoteEndpointType::AUTO mode is used and the URL doesn't match any supported endpoint
-   * type.
+   *   - RemoteEndpointType::AUTO mode is used and no endpoint type takes the URL. The message
+   *     lists the error of each type that fits the URL.
    *   - The specified endpoint type is not in the `allow_list`.
    *   - The URL is invalid for the specified endpoint type.
    *   - Unable to connect to the remote server or determine file size (when nbytes not provided).
