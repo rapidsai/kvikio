@@ -334,7 +334,9 @@ std::pair<std::unique_ptr<RemoteEndpoint>, std::optional<std::size_t>> infer_end
       err_msg += "\n  " + failure;
     }
   }
-  KVIKIO_FAIL("Unsupported endpoint URL." + err_msg, std::runtime_error);
+  auto const final_err_msg = err_msg.empty() ? std::string{"Unsupported endpoint URL."}
+                                             : "No endpoint type could open the URL:" + err_msg;
+  KVIKIO_FAIL(final_err_msg, std::runtime_error);
 }
 }  // namespace
 

@@ -91,7 +91,11 @@ def test_infer_remote_endpoint_type_invalid_url():
 
 
 def test_infer_remote_endpoint_type_throws_for_s3_url_without_region():
-    with pytest.raises(RuntimeError, match="must provide `aws_region`"):
+    # "(?s)": Dot all, which allows "." to match newline.
+    with pytest.raises(
+        RuntimeError,
+        match="(?s)No endpoint type could open the URL.*must provide `aws_region`",
+    ):
         kvikio.infer_remote_endpoint_type("s3://bucket-name/object-key-name")
 
 
