@@ -17,6 +17,8 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <kvikio/defaults.hpp>
+#include <kvikio/detail/utils.hpp>
 #include <kvikio/hdfs.hpp>
 #include <kvikio/remote_handle.hpp>
 #include <kvikio/shim/libcurl.hpp>
@@ -435,6 +437,27 @@ TEST_F(RemoteHandleTest, infer_remote_endpoint_type_throws_for_s3_url_without_re
     [] { kvikio::infer_remote_endpoint_type("s3://bucket-name/object-key-name"); },
     ThrowsMessage<std::runtime_error>(AllOf(HasSubstr("No endpoint type could open the URL"),
                                             HasSubstr("must provide `aws_region`"))));
+}
+
+TEST_F(RemoteHandleTest, auto_mode_reports_the_error_of_a_failed_head_request)
+{
+  auto const original_max_attempts = kvikio::defaults::http_max_attempts();
+  kvikio::detail::ScopeExit restore_max_attempts(
+    [&] { kvikio::defaults::set_http_max_attempts(original_max_attempts); });
+  kvikio::defaults::set_http_max_attempts(1);
+
+  // Nothing listens on port 1. The HEAD request that AUTO mode sends for the S3 type fails.
+  kvikio::test::EnvVarContext env_var_ctx{{"AWS_DEFAULT_REGION", "my_aws_default_region"},
+                                          {"AWS_ACCESS_KEY_ID", "my_aws_access_key_id"},
+                                          {"AWS_SECRET_ACCESS_KEY", "my_aws_secrete_access_key"},
+                                          {"AWS_ENDPOINT_URL", "http://127.0.0.1:1"}};
+  EXPECT_THAT(
+    [] {
+      kvikio::RemoteHandle::open("s3://bucket-name/object-key-name",
+                                 kvikio::RemoteEndpointType::AUTO,
+                                 std::vector{kvikio::RemoteEndpointType::S3});
+    },
+    ThrowsMessage<std::runtime_error>(HasSubstr("S3 failed:")));
 }
 
 TEST_F(RemoteHandleTest, infer_remote_endpoint_type_returns_s3_public_without_credentials)
