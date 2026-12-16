@@ -402,9 +402,9 @@ class RemoteFile:
               "https://<account>.blob.core.windows.net/<container>/<blob>?<SAS token>".
               KvikIO currently has no endpoint type for a SAS token. Use
               :class:`RemoteEndpointType.HTTP` or :class:`RemoteEndpointType.AUTO`.
-              AUTO mode picks :class:`RemoteEndpointType.HTTP` for this URL. The
-              Azure Blob forms that do not start with "https://", such as "abfss://",
-              are not accepted with a SAS token.
+              If :class:`RemoteEndpointType.HTTP` is in the allow list, AUTO mode
+              picks it for this URL. The Azure Blob forms that do not start with
+              "https://", such as "abfss://", are not accepted with a SAS token.
             - WebHDFS: "http://<host>:<port>/webhdfs/v1/<path>" or the same with
               "https"
             - HTTP/HTTPS: any other URL that starts with "http://" or "https://"
