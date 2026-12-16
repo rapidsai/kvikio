@@ -138,6 +138,8 @@ class AzureBlobSharedKeyEndpoint : public RemoteEndpoint {
    * - Custom domains
    * - The path-style URLs of the Azurite emulator, such as
    *   `http://127.0.0.1:10000/devstoreaccount1/<container>/<blob>`.
+   * - A URL with a shared access signature (SAS) token as its query, such as
+   *   `https://<account>.blob.core.windows.net/<container>/<blob>?<SAS token>`.
    *
    * @param url A URL.
    * @return Boolean answer.
