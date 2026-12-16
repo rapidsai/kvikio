@@ -129,7 +129,7 @@ std::optional<BlobUrl> parse_blob_url(std::string const& url)
   std::smatch host_match;
   if (!std::regex_match(components.host.value(), host_match, host_pattern)) { return std::nullopt; }
 
-  // The path must name both a container and a blob. A container name has no `.`
+  // The path must name both a container and a blob. A container name has no dot.
   std::regex static const path_pattern{R"(^/[^/.]+/.+$)"};
   if (!std::regex_match(components.path.value(), path_pattern)) { return std::nullopt; }
 
