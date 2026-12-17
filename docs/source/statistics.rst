@@ -64,8 +64,8 @@ picks the task up, or when the request goes on the wire.
 :attr:`Summary.kind` says which a summary is over, and the report leads with it, so two
 summaries in a log are never confused for one another.
 
-Both see the same bytes and the same errors. What differs is the count and the durations,
-so eight concurrent reads over a two-thread pool look like this:
+For successful local reads both see the same bytes; the counts and durations differ.
+For example, eight concurrent reads over a two-thread pool look like this:
 
 .. code-block:: text
 
@@ -96,6 +96,21 @@ reports one transfer per attempt, so the backoff between them belongs to neither
 ``EASY_THREADPOOL`` retries inside the call that the transfer is measured around, so the
 attempts and the waits between them are one transfer, and that transfer's duration
 includes time when nothing was on the wire.
+
+For example, if a read makes one HTTP range request that gets a 503 and then succeeds,
+the logical summary counts one successful read. The physical summary records two
+transfers and one error with ``MULTI_POLL``, but one transfer and no errors with
+``EASY_THREADPOOL``. A physical error
+therefore does not necessarily mean the caller's read failed.
+
+To look for retry cost regardless of backend, read the process-wide counters::
+
+    counters = calls.get().counters
+    print(counters["http_retries"], counters["http_retry_backoff_ns"])
+
+If that was the only retry during the monitoring window, the counters report one retry
+and 500,000,000 ns of scheduled backoff. The backoff counter sums scheduled delays; it
+is not elapsed wall time and cannot attribute retries to a particular read.
 
 Getting a summary out of the process
 ------------------------------------
