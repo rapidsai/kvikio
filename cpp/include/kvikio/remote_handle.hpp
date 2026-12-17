@@ -401,11 +401,19 @@ class RemoteHandle {
    * including AWS S3 buckets, S3 presigned URLs, Azure Blob Storage, WebHDFS, and HTTP/HTTPS
    * servers. The endpoint type can be automatically detected from the URL or explicitly specified.
    *
+   * @note KvikIO currently has no endpoint type for an Azure Blob shared access signature (SAS)
+   * token. To read a blob with a SAS token, pass a URL in the form
+   * `https://<account>.blob.core.windows.net/<container>/<blob>?<SAS token>` and use
+   * RemoteEndpointType::HTTP or AUTO mode. If RemoteEndpointType::HTTP is in the allow list, AUTO
+   * mode picks it for this URL. The Azure Blob URL forms that do not start with `https://`, such as
+   * `abfss://`, are not accepted with a SAS token.
+   *
    * @param url The URL of the remote file. Supported formats include:
    *   - S3 with credentials
    *   - S3 presigned URL
    *   - Azure Blob with Shared Key
    *   - Azure Blob with OAuth
+   *   - Azure Blob with a shared access signature (SAS) token
    *   - WebHDFS
    *   - HTTP/HTTPS
    * @param remote_endpoint_type The type of remote endpoint. Default is RemoteEndpointType::AUTO
