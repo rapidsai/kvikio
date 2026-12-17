@@ -267,7 +267,14 @@ if(KvikIO_REMOTE_SUPPORT)
 endif()
 
 if(_kvikio_build_experimental_io)
-  set(_experimental_sources "src/experimental/io_context.cpp" "src/experimental/read_request.cpp")
+  set(_experimental_sources "src/experimental/io_context.cpp" "src/experimental/local_file.cpp"
+                            "src/experimental/read_request.cpp"
+  )
+  if(KvikIO_IO_URING_SUPPORT)
+    list(APPEND _experimental_sources "src/experimental/io_uring/io_uring_planner.cpp"
+         "src/experimental/io_uring/io_uring_ring.cpp"
+    )
+  endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public
   # API classes appear in libkvikio.so's dynamic symbol table, while white-box tests can link the
   # object files directly.

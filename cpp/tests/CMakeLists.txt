@@ -282,20 +282,20 @@ if(_kvikio_build_experimental_io)
     add_dependencies(kvikio_experimental_exp_only_tests EXPERIMENTAL_IO_CONTEXT_EXAMPLE)
   endif()
 
-  kvikio_add_test(NAME IO_EXPERIMENTAL_BUILD_TEST NO_GPU SOURCES test_io_experimental_build.cpp)
-  if(KvikIO_IO_URING_SUPPORT)
-    target_link_libraries(IO_EXPERIMENTAL_BUILD_TEST PRIVATE PkgConfig::liburing)
-  endif()
-  set_tests_properties(IO_EXPERIMENTAL_BUILD_TEST PROPERTIES LABELS "experimental_io")
-  add_dependencies(kvikio_experimental_tests IO_EXPERIMENTAL_BUILD_TEST)
-  add_dependencies(kvikio_experimental_asan_tests IO_EXPERIMENTAL_BUILD_TEST)
-  add_dependencies(kvikio_experimental_exp_only_tests IO_EXPERIMENTAL_BUILD_TEST)
-
   kvikio_add_io_whitebox_test(NAME IO_REQUEST_TEST NO_GPU SOURCES test_io_request.cpp)
   set_tests_properties(IO_REQUEST_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
   add_dependencies(kvikio_experimental_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)
+
+  if(KvikIO_IO_URING_SUPPORT)
+    kvikio_add_io_whitebox_test(
+      NAME IO_URING_COMPONENTS_TEST NO_GPU SOURCES test_io_uring_components.cpp
+    )
+    set_tests_properties(IO_URING_COMPONENTS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 30)
+    add_dependencies(kvikio_experimental_tests IO_URING_COMPONENTS_TEST)
+    add_dependencies(kvikio_experimental_asan_tests IO_URING_COMPONENTS_TEST)
+  endif()
 
   kvikio_add_test(
     NAME IO_CONTEXT_WITHOUT_IO_URING_TEST NO_GPU SOURCES test_io_context_without_io_uring.cpp
