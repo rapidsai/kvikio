@@ -46,10 +46,9 @@ int probe_io_uring() noexcept
   auto const fd    = ::syscall(__NR_io_uring_setup, 1U, &params);
   int const result = fd < 0 ? errno : 0;
   if (fd >= 0) { ::close(static_cast<int>(fd)); }
-  // Only cache process/kernel-level outcomes; transient errors (e.g. EMFILE/ENOMEM) retry.
-  if (result == 0 || result == EPERM || result == EACCES || result == ENOSYS) {
-    cached.store(result, std::memory_order_release);
-  }
+  // Cache only success; never cache failures across callers because a thread-specific seccomp
+  // policy or transient limit (e.g. EMFILE/ENOMEM) can deny one thread while others are permitted.
+  if (result == 0) { cached.store(0, std::memory_order_release); }
   return result;
 }
 

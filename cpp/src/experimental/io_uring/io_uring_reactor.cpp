@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include <kvikio/error.hpp>
 #include <kvikio/logger.hpp>
 
 #include "experimental/io_uring/io_uring_reactor.hpp"
@@ -301,6 +300,12 @@ class IoUringReactor::Worker {
       _available_slots{default_num_slots},
       _low_service_interval{reactor._config.low_service_interval}
   {
+    if (auto const error = _ring.probe_enter(); error != 0) {
+      throw std::system_error(
+        error,
+        std::generic_category(),
+        IoUringRing::init_error_hint(error, "io_uring reactor: io_uring_enter failed"));
+    }
     _slots.reserve(default_num_slots);
     for (std::size_t index = 0; index < default_num_slots; ++index) {
       _slots.emplace_back(static_cast<int>(index));
@@ -537,7 +542,9 @@ class IoUringReactor::Worker {
       if (op.use_direct_io) { ++_direct_ops; }
     }
     _prepared.clear();
-    if (error != 0) throw kvikio::GenericSystemError(error, "io_uring reactor: io_uring_submit");
+    if (error != 0) {
+      throw std::system_error(error, std::generic_category(), "io_uring reactor: io_uring_submit");
+    }
   }
 
   struct ExpandPassResult {
@@ -765,7 +772,8 @@ class IoUringReactor::Worker {
       auto const error = _ring.wait_cqe(_reactor._wake_fd.get(), wake_user_data, _wake_armed);
       _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
       if (error != 0) {
-        throw kvikio::GenericSystemError(error, "io_uring reactor: io_uring_submit_and_wait");
+        throw std::system_error(
+          error, std::generic_category(), "io_uring reactor: io_uring_submit_and_wait");
       }
       reap_completions();
       return true;
@@ -817,7 +825,8 @@ class IoUringReactor::Worker {
       try {
         while (_inflight != 0) {
           if (auto const error = _ring.wait_without_submit(); error != 0) {
-            throw kvikio::GenericSystemError(error, "io_uring reactor: drain failed");
+            throw std::system_error(
+              error, std::generic_category(), "io_uring reactor: drain failed");
           }
           reap_completions();
         }
@@ -940,7 +949,9 @@ void IoUringReactor::start()
       ring_ready = _ready_future;
     } else {
       FileDescriptor wake_fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
-      if (!wake_fd) { throw kvikio::GenericSystemError(errno, "io_uring reactor: eventfd"); }
+      if (!wake_fd) {
+        throw std::system_error(errno, std::generic_category(), "io_uring reactor: eventfd");
+      }
       _wake_fd = std::move(wake_fd);
       std::promise<void> ready;
       ring_ready       = ready.get_future().share();

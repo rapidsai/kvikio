@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <unistd.h>
-
 #include <array>
+#include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,27 +23,47 @@ namespace kx = kvikio::experimental;
 
 int main()
 {
-  auto const path =
-    std::filesystem::temp_directory_path() /
-    ("kvikio_experimental_example_" + std::to_string(static_cast<long>(::getpid())) + ".bin");
-  struct TempFileGuard {
-    std::filesystem::path const& file;
-    ~TempFileGuard() noexcept
+  std::error_code tmp_ec;
+  auto const tmp_root = std::filesystem::temp_directory_path(tmp_ec);
+  if (tmp_ec) {
+    std::cerr << "Failed to locate temporary directory: " << tmp_ec.message() << '\n';
+    return 1;
+  }
+  auto dir_template = (tmp_root / "kvikio_experimental_example.XXXXXX").string();
+  if (::mkdtemp(dir_template.data()) == nullptr) {
+    std::cerr << "Failed to create temporary directory: " << std::generic_category().message(errno)
+              << '\n';
+    return 1;
+  }
+  std::filesystem::path const temp_dir{dir_template};
+  struct TempDirGuard {
+    std::filesystem::path const& dir;
+    ~TempDirGuard() noexcept
     {
       std::error_code ec;
-      std::filesystem::remove(file, ec);
+      std::filesystem::remove_all(dir, ec);
     }
-  } const cleanup{path};
+  } const cleanup{temp_dir};
 
+  auto const path           = temp_dir / "payload.bin";
   std::string const content = "KvikIO experimental lazy stdexec IoContext example payload.";
   {
     std::ofstream out(path, std::ios::binary);
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+    if (!out) {
+      std::cerr << "Failed to write example payload: " << path << '\n';
+      return 1;
+    }
   }
 
   try {
     kx::IoContext ctx;
     auto const obj = ctx.open(path.string());
+    if (obj.size() != content.size()) {
+      std::cerr << "Unexpected example payload size: " << obj.size() << '\n';
+      return 1;
+    }
     // The binary view can contain NULs. Copy it to a std::string to outlive the last handle.
     auto const identity = obj.identity();
     std::cout << "Object identity: " << identity.size() << " bytes\n";

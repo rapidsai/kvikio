@@ -43,7 +43,6 @@
 #pragma GCC diagnostic pop
 #endif
 
-#include <kvikio/error.hpp>
 #include <kvikio/experimental/io_context.hpp>
 
 #include "utils/child_process.hpp"
@@ -147,6 +146,7 @@ TEST_F(IoContextTest, read_of_a_file_truncated_after_open_fails_with_eio)
   EXPECT_EQ(cut.error_code(), std::errc::io_error) << cut.what();
 
   // What is still in the file reads fine.
+  std::fill_n(buffer.data(), 4096, static_cast<std::uint8_t>(0xEE));
   auto const kept = kvikio::test::wait_for(context.read(object, {{0, 4096}, buffer.data()}));
   ASSERT_TRUE(kept.succeeded()) << kept.what();
   EXPECT_TRUE(holds_pattern(buffer.data(), 0, 4096));
@@ -202,6 +202,8 @@ TEST_F(IoContextTest, an_open_object_keeps_reading_its_file_after_a_rename_or_a_
   {
     std::ofstream replacement(file.path(), std::ios::binary);
     replacement << std::string(100, 'x');
+    replacement.close();
+    ASSERT_TRUE(static_cast<bool>(replacement));
   }
   // The handle still reads the original bytes, and its identity did not change.
   AlignedBuffer buffer{8192};
@@ -218,25 +220,27 @@ TEST_F(IoContextTest, an_open_object_keeps_reading_its_file_after_a_rename_or_a_
   auto const reopened = context.open(moved);
   EXPECT_FALSE(reopened.identity().empty());
   EXPECT_NE(reopened.identity(), replacement.identity());
-  std::filesystem::remove(moved);
 }
 
 TEST_F(IoContextTest, open_accepts_file_scheme_paths)
 {
   PatternFile const file{100};
+  auto const file_uri = kvikio::test::encode_file_uri_path(file.path());
   kx::IoContext context;
+  auto const bare_file = context.open(file.path());
   for (auto const& path :
-       {"file:" + file.path(), "file://" + file.path(), "FILE://localhost" + file.path()}) {
+       {"file:" + file_uri, "file://" + file_uri, "FILE://localhost" + file_uri}) {
     auto const object = context.open(path);
     EXPECT_EQ(object.size(), 100) << path;
     EXPECT_EQ(object.path(), file.path()) << path;
+    EXPECT_EQ(object.identity(), bare_file.identity()) << path;
   }
 
   auto const expect_invalid = [&](std::string const& path) {
     try {
       (void)context.open(path);
-      ADD_FAILURE() << "expected GenericSystemError for " << path;
-    } catch (kvikio::GenericSystemError const& e) {
+      ADD_FAILURE() << "expected std::system_error for " << path;
+    } catch (std::system_error const& e) {
       EXPECT_EQ(e.code(), std::errc::invalid_argument) << path;
     }
   };
@@ -244,25 +248,32 @@ TEST_F(IoContextTest, open_accepts_file_scheme_paths)
        {"file:", "FILE:", "file://", "file:relative/path.bin", "file://fileserver"}) {
     expect_invalid(path);
   }
-  expect_invalid("file://fileserver" + file.path());
+  expect_invalid("file://fileserver" + file_uri);
   expect_invalid(file.path() + '\0' + "ignored");
   for (auto const* suffix : {"%00ignored", "%ZZ", "%2"}) {
-    expect_invalid("file://" + file.path() + suffix);
+    expect_invalid("file://" + file_uri + suffix);
   }
 
   // The same existing file must open by bare path and escaped URI, but not by a raw URI.
   kvikio::test::TempDir dir;
+  auto const encoded_dir = kvikio::test::encode_file_uri_path(dir.path().string());
+  auto const dir_prefix  = encoded_dir.ends_with('/') ? encoded_dir : encoded_dir + "/";
   for (auto const& [name, encoded] : {std::pair{"a+b?c", "a+b%3Fc"},
                                       std::pair{"a#b", "a%23b"},
                                       std::pair{"a b", "a%20b"},
                                       std::pair{"a[b]", "a%5Bb%5D"}}) {
     auto const literal = (dir.path() / name).string();
-    std::ofstream{literal} << "data";
+    {
+      std::ofstream out{literal, std::ios::binary};
+      out << "data";
+      out.close();
+      ASSERT_TRUE(static_cast<bool>(out));
+    }
     auto const bare    = context.open(literal);
-    auto const escaped = context.open("file://" + (dir.path() / encoded).string());
+    auto const escaped = context.open("file://" + dir_prefix + encoded);
     EXPECT_EQ(escaped.path(), literal);
     EXPECT_EQ(escaped.identity(), bare.identity());
-    expect_invalid("file://" + literal);
+    expect_invalid("file://" + dir_prefix + name);
   }
 
   // Remote URI schemes (including underscore-separated internal schemes) must fail with
@@ -300,9 +311,18 @@ TEST_F(IoContextTest, one_context_reads_many_files_concurrently)
   constexpr std::size_t n_files   = 8;
   constexpr std::size_t n_threads = 4;
   constexpr std::size_t bytes     = 256 * 1024 + 3;
+  auto const file_tag             = [](std::size_t file_idx) noexcept {
+    return static_cast<std::uint8_t>(kvikio::test::pattern_byte(bytes - 1) ^ (file_idx + 1));
+  };
   std::vector<std::unique_ptr<PatternFile>> files;
   for (std::size_t i = 0; i < n_files; ++i) {
     files.push_back(std::make_unique<PatternFile>(bytes));
+    std::fstream patch(files.back()->path(), std::ios::binary | std::ios::in | std::ios::out);
+    patch.seekp(static_cast<std::streamoff>(bytes - 1));
+    auto const tag = static_cast<char>(file_tag(i));
+    patch.write(&tag, 1);
+    patch.close();
+    ASSERT_TRUE(static_cast<bool>(patch));
   }
   kx::IoContext context;
   std::vector<kx::IoObject> objects;
@@ -316,12 +336,14 @@ TEST_F(IoContextTest, one_context_reads_many_files_concurrently)
       for (std::size_t round = 0; round < 8; ++round) {
         for (std::size_t file_idx = 0; file_idx < n_files; ++file_idx) {
           AlignedBuffer buffer{bytes};
-          auto const offset = (thread_idx * 4096 + round * 17) % 4096;
+          auto const offset = (thread_idx * 509 + round * 17) % 4096;
           auto const size   = bytes - offset;
           auto const result = kvikio::test::wait_for(
             context.read(objects[file_idx], {{offset, size}, buffer.data()}));
+          auto const* raw = static_cast<std::uint8_t const*>(buffer.data());
           if (!result.succeeded() || *result.value != size ||
-              !holds_pattern(buffer.data(), offset, size)) {
+              !holds_pattern(buffer.data(), offset, size - 1) ||
+              raw[size - 1] != file_tag(file_idx)) {
             failures.fetch_add(1);
           }
         }
@@ -504,6 +526,7 @@ TEST_F(IoContextTest, failed_and_truncated_batches_publish_filled_prefix_before_
 
   for (auto const slices :
        {std::span<kx::ReadSlice const>{two_slices}, std::span<kx::ReadSlice const>{merged}}) {
+    std::fill_n(buf.data(), 2 * chunk_bytes, static_cast<std::uint8_t>(0xEE));
     ChunkCollector collector;
     auto const result =
       kvikio::test::wait_for(context.batch_read(object, slices, {}, collector.callback()));
@@ -600,12 +623,15 @@ TEST_F(IoContextTest, stop_token_cancels_pre_stopped_and_drains_in_flight_batch)
   }
 
   // Requesting stop mid-flight drains all started I/O before completing so the buffer may go.
-  stdexec::inplace_stop_source stop_source;
-  auto op =
-    kvikio::test::start_with_stop(context.batch_read(object, slices), stop_source.get_token());
-  stop_source.request_stop();
-  auto const& result = op.wait();
-  EXPECT_TRUE(result.succeeded() || result.stopped()) << result.what();
+  {
+    stdexec::inplace_stop_source stop_source;
+    auto op =
+      kvikio::test::start_with_stop(context.batch_read(object, slices), stop_source.get_token());
+    stop_source.request_stop();
+    auto const result = op.wait();
+    ASSERT_TRUE(result.ready()) << "timed out waiting for stop drain";
+    EXPECT_TRUE(result.succeeded() || result.stopped()) << result.what();
+  }
   buffer.reset();
 }
 
@@ -632,25 +658,39 @@ TEST_F(IoContextTest, stdexec_sync_wait_when_all_and_continues_on_work_natively)
   EXPECT_TRUE(holds_pattern(buf_b.data(), piece, piece));
 
   // continues_on transitions completion off the reactor worker thread.
-  stdexec::run_loop loop;
-  std::thread loop_thread([&] { loop.run(); });
-  auto const loop_tid = loop_thread.get_id();
+  struct ScopedRunLoop {
+    stdexec::run_loop loop;
+    std::jthread thread;
+    ScopedRunLoop() : thread([this] { loop.run(); }) {}
+    ~ScopedRunLoop() noexcept { loop.finish(); }
+  };
+  std::thread::id loop_tid{};
   std::thread::id then_tid{};
-  auto chained = stdexec::sync_wait(context.read(object, {{2 * piece, piece}, buf_a.data()}) |
-                                    stdexec::continues_on(loop.get_scheduler()) |
-                                    stdexec::then([&](std::size_t n) {
-                                      then_tid = std::this_thread::get_id();
-                                      return n;
-                                    }));
-  loop.finish();
-  loop_thread.join();
+  std::optional<std::tuple<std::size_t>> chained;
+  {
+    ScopedRunLoop runner;
+    loop_tid = runner.thread.get_id();
+    chained  = stdexec::sync_wait(context.read(object, {{2 * piece, piece}, buf_a.data()}) |
+                                 stdexec::continues_on(runner.loop.get_scheduler()) |
+                                 stdexec::then([&](std::size_t n) {
+                                   then_tid = std::this_thread::get_id();
+                                   return n;
+                                 }));
+  }
   ASSERT_TRUE(chained.has_value());
   EXPECT_EQ(std::get<0>(*chained), piece);
   EXPECT_EQ(then_tid, loop_tid);
 
   // when_all sibling failure propagates stop_token to cancel and drain the sibling read before
-  // returning.
+  // returning; a failing continues_on read must also unwind and join the run_loop cleanly.
   std::filesystem::resize_file(file.path(), 2 * piece);
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] {
+      ScopedRunLoop runner;
+      (void)stdexec::sync_wait(context.read(object, {{3 * piece, piece}, buf_a.data()}) |
+                               stdexec::continues_on(runner.loop.get_scheduler()));
+    },
+    std::errc::io_error));
   constexpr std::size_t n_large_slices = 32;
   std::vector<kx::ReadSlice> large_slices;
   AlignedBuffer large_buf{n_large_slices * piece};
@@ -671,19 +711,36 @@ TEST_F(IoContextTest, stdexec_spawn_future_supports_eager_submission_and_abandon
   auto const object = context.open(file.path());
   AlignedBuffer buffer{bytes, 0xEE};
   AlignedBuffer abandoned_buf{bytes, 0xEE};
+  std::atomic<bool> completed{false};
 
   stdexec::counting_scope scope;
+  struct ScopeGuard {
+    stdexec::counting_scope& scope;
+    bool joined{false};
+    ~ScopeGuard() noexcept
+    {
+      if (!joined) {
+        scope.request_stop();
+        (void)stdexec::sync_wait(scope.join());
+      }
+    }
+  } join_scope{scope};
 
   // Eager submission via spawn_future: I/O runs before the returned sender is awaited, and can be
   // chained with `| stdexec::then(...)`.
-  auto inflight =
-    stdexec::spawn_future(context.read(object, {{4099, bytes}, buffer.data()}), scope.get_token());
-  ASSERT_TRUE(eventually([&] { return holds_pattern(buffer.data(), 4099, bytes); }));
+  auto inflight = stdexec::spawn_future(context.read(object, {{4099, bytes}, buffer.data()}) |
+                                          stdexec::then([&](std::size_t n) noexcept {
+                                            completed.store(true, std::memory_order_release);
+                                            return n;
+                                          }),
+                                        scope.get_token());
+  ASSERT_TRUE(eventually([&] { return completed.load(std::memory_order_acquire); }));
 
   auto result =
     stdexec::sync_wait(std::move(inflight) | stdexec::then([](std::size_t n) { return n + 1; }));
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(std::get<0>(*result), bytes + 1);
+  EXPECT_TRUE(holds_pattern(buffer.data(), 4099, bytes));
 
   // Abandoning an eager future requests stop and drains safely on scope.join().
   {
@@ -692,6 +749,7 @@ TEST_F(IoContextTest, stdexec_spawn_future_supports_eager_submission_and_abandon
     (void)dropped;
   }
   stdexec::sync_wait(scope.join());
+  join_scope.joined = true;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -810,25 +868,36 @@ TEST_F(IoContextTest, concurrent_close_and_start_serialize_without_race)
     auto read_sender  = context->read(object, {{0, 4096}, buffer.data()});
     auto c1           = context->close();
     auto c2           = context->close();
+    kvikio::test::Outcome<std::size_t> read_outcome;
+    kvikio::test::Outcome<void> close1_outcome;
+    kvikio::test::Outcome<void> close2_outcome;
     std::atomic<bool> go{false};
     std::thread reader([&] {
-      while (!go.load(std::memory_order_acquire)) {}
-      auto const outcome = kvikio::test::wait_for(std::move(read_sender));
-      EXPECT_TRUE(outcome.succeeded() || outcome.stopped()) << outcome.what();
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      read_outcome = kvikio::test::wait_for(std::move(read_sender));
     });
     std::thread closer1([&] {
-      while (!go.load(std::memory_order_acquire)) {}
-      EXPECT_TRUE(kvikio::test::wait_for(std::move(c1)).succeeded());
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      close1_outcome = kvikio::test::wait_for(std::move(c1));
     });
     std::thread closer2([&] {
-      while (!go.load(std::memory_order_acquire)) {}
-      EXPECT_TRUE(kvikio::test::wait_for(std::move(c2)).succeeded());
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      close2_outcome = kvikio::test::wait_for(std::move(c2));
     });
     go.store(true, std::memory_order_release);
     closer1.join();
     closer2.join();
     reader.join();
     context.reset();
+    EXPECT_TRUE(read_outcome.succeeded() || read_outcome.stopped()) << read_outcome.what();
+    EXPECT_TRUE(close1_outcome.succeeded()) << close1_outcome.what();
+    EXPECT_TRUE(close2_outcome.succeeded()) << close2_outcome.what();
   }
 }
 
@@ -953,10 +1022,8 @@ TEST_F(IoContextTest, options_are_checked_before_the_transport_starts)
 
 TEST_F(IoContextTest, default_context_prefers_and_uses_io_uring)
 {
-  auto const before = kvikio::test::thread_count();
   kx::IoContext context;
   EXPECT_EQ(context.transport(), kx::TransportKind::IO_URING);
-  EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
   kx::IoContextOptions only;
   only.transport = kx::TransportPolicy::IO_URING;
   kx::IoContext io_uring{only};
@@ -990,11 +1057,73 @@ TEST(IoContextTransportTest, io_uring_and_prefer_io_uring_preserve_probe_errors)
     try {
       kx::IoContext context{options};
       ADD_FAILURE() << "the context was constructed";
-    } catch (kvikio::GenericSystemError const& e) {
+    } catch (std::system_error const& e) {
       EXPECT_EQ(e.code(), std::errc::operation_not_permitted) << e.what();
       EXPECT_NE(std::string_view{e.what()}.find("seccomp"), std::string_view::npos) << e.what();
     }
   }
+}
+
+TEST_F(IoContextTest, io_uring_enter_denial_fails_construction_for_both_policies)
+{
+  if (!kvikio::test::in_child_process()) {
+    auto const status = kvikio::test::run_current_test_in_child();
+    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+    EXPECT_EQ(status, 0);
+    return;
+  }
+  if (!kvikio::test::deny_io_uring_enter(EPERM)) { std::_Exit(kvikio::test::child_skipped); }
+  auto const before = kvikio::test::baseline_thread_count();
+  for (auto const selection :
+       {kx::TransportPolicy::IO_URING, kx::TransportPolicy::PREFER_IO_URING}) {
+    kx::IoContextOptions options;
+    options.transport = selection;
+    try {
+      kx::IoContext context{options};
+      ADD_FAILURE() << "the context was constructed despite io_uring_enter EPERM";
+    } catch (std::system_error const& e) {
+      EXPECT_EQ(e.code(), std::errc::operation_not_permitted) << e.what();
+      EXPECT_NE(std::string_view{e.what()}.find("io_uring_enter failed"), std::string_view::npos)
+        << e.what();
+      EXPECT_NE(std::string_view{e.what()}.find("seccomp"), std::string_view::npos) << e.what();
+    }
+  }
+  EXPECT_TRUE(kvikio::test::wait_for_thread_count(before))
+    << "observed " << kvikio::test::thread_count() << ", expected " << before;
+}
+
+TEST_F(IoContextTest, thread_local_probe_failure_does_not_poison_permitted_threads)
+{
+  if (!kvikio::test::in_child_process()) {
+    auto const status = kvikio::test::run_current_test_in_child();
+    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+    EXPECT_EQ(status, 0);
+    return;
+  }
+  bool skipped = false;
+  bool denied  = false;
+  std::thread restricted([&] {
+    if (!kvikio::test::deny_io_uring_setup(EPERM)) {
+      skipped = true;
+      return;
+    }
+    denied = kvikio::test::throws_system_error([] { (void)kx::IoContext{}; },
+                                               std::errc::operation_not_permitted);
+  });
+  restricted.join();
+  if (skipped) { std::_Exit(kvikio::test::child_skipped); }
+  ASSERT_TRUE(denied);
+
+  constexpr std::size_t block = 4096;
+  PatternFile const file{block};
+  AlignedBuffer buffer{block, 0xEE};
+  kx::IoContext context;
+  EXPECT_EQ(context.transport(), kx::TransportKind::IO_URING);
+  auto const object = context.open(file.path());
+  auto const result = kvikio::test::wait_for(context.read(object, {{0, block}, buffer.data()}));
+  ASSERT_TRUE(result.succeeded()) << result.what();
+  EXPECT_EQ(*result.value, block);
+  EXPECT_TRUE(holds_pattern(buffer.data(), 0, block));
 }
 
 TEST(IoContextTransportTest, posix_libcurl_is_not_implemented_and_never_probes_io_uring)
@@ -1041,12 +1170,7 @@ TEST_F(IoContextTest, io_uring_alone_creates_no_default_scheduler_threads)
   }
   PatternFile const file{65536};
   AlignedBuffer buffer{65536};
-#if defined(__SANITIZE_THREAD__)
-  // TSan lazily spawns its background thread on the first thread creation; trigger it before
-  // snapshotting the baseline thread count.
-  std::thread([] {}).join();
-#endif
-  auto const before = kvikio::test::thread_count();
+  auto const before = kvikio::test::baseline_thread_count();
   {
     kx::IoContext context;
     EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
@@ -1055,7 +1179,8 @@ TEST_F(IoContextTest, io_uring_alone_creates_no_default_scheduler_threads)
       kvikio::test::wait_for(context.read(object, {{0, 65536}, buffer.data()})).succeeded());
     EXPECT_EQ(kvikio::test::thread_count(), before + kx::IoUringOptions{}.num_reactors);
   }
-  EXPECT_EQ(kvikio::test::thread_count(), before);
+  EXPECT_TRUE(kvikio::test::wait_for_thread_count(before))
+    << "observed " << kvikio::test::thread_count() << ", expected " << before;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1181,21 +1306,26 @@ TEST_F(IoContextTest, self_destroying_operation_in_completion_callback_is_safe_u
         AlignedBuffer buffer{8 * piece};
         std::vector<kx::ReadSlice> slices;
         std::atomic<int>* flag;
+        std::atomic<int>* call_count;
         // Declared after `slices` so `op` (and its inline `ReadOp`) destroys before `slices`.
         std::optional<stdexec::connect_result_t<kx::BytesSender, Receiver>> op;
 
         void destroy_and_signal(int code) noexcept
         {
-          auto* const out = flag;
+          auto* const out   = flag;
+          auto* const count = call_count;
           delete this;
+          count->fetch_add(1, std::memory_order_relaxed);
           out->store(code, std::memory_order_release);
         }
       };
 
       std::atomic<int> done{0};
+      std::atomic<int> calls{0};
       stdexec::inplace_stop_source stop_source;
-      auto* job = new Job{};
-      job->flag = &done;
+      auto job        = std::make_unique<Job>();
+      job->flag       = &done;
+      job->call_count = &calls;
       for (std::size_t i = 0; i < 8; ++i) {
         job->slices.push_back(kx::ReadSlice{{i * piece, piece}, job->buffer.data() + i * piece});
       }
@@ -1208,15 +1338,26 @@ TEST_F(IoContextTest, self_destroying_operation_in_completion_callback_is_safe_u
           return stdexec::connect(std::move(sender), std::move(receiver));
         }
       };
-      job->op.emplace(InPlace{std::move(sender), Job::Receiver{job, stop_source.get_token()}});
-      stdexec::start(*job->op);
+      job->op.emplace(
+        InPlace{std::move(sender), Job::Receiver{job.get(), stop_source.get_token()}});
+      auto* const started_job = job.release();
+      stdexec::start(*started_job->op);
       if (race_stop) { stop_source.request_stop(); }
+      // Wait unconditionally so `done`, `calls`, and `stop_source` always outlive
+      // `Job::destroy_and_signal`; permanent hangs are bounded by CTest's `TIMEOUT 120`.
+      bool timed_out      = false;
       auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-      while (done.load(std::memory_order_acquire) == 0 &&
-             std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::yield();
+      int outcome         = 0;
+      while ((outcome = done.load(std::memory_order_acquire)) == 0) {
+        if (!timed_out && std::chrono::steady_clock::now() >= deadline) { timed_out = true; }
+        if (timed_out) {
+          std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        } else {
+          std::this_thread::yield();
+        }
       }
-      auto const outcome = done.load(std::memory_order_acquire);
+      EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
+      EXPECT_FALSE(timed_out);
       EXPECT_TRUE(outcome == 1 || (race_stop && outcome == 3));
     }
   };
@@ -1347,17 +1488,31 @@ TEST_F(IoContextTest, concurrent_stop_token_and_start_never_hangs)
   for (int round = 0; round < 64; ++round) {
     stdexec::inplace_stop_source stop_source;
     std::atomic<int> outcome{0};
+    std::atomic<int> calls{0};
     struct Recv {
       using receiver_concept = stdexec::receiver_t;
       stdexec::inplace_stop_token token;
       std::atomic<int>* out;
+      std::atomic<int>* count;
       auto get_env() const noexcept { return stdexec::prop{stdexec::get_stop_token, token}; }
-      void set_value(std::size_t) && noexcept { out->store(1, std::memory_order_release); }
-      void set_error(std::exception_ptr) && noexcept { out->store(2, std::memory_order_release); }
-      void set_stopped() && noexcept { out->store(3, std::memory_order_release); }
+      void set_value(std::size_t) && noexcept
+      {
+        count->fetch_add(1, std::memory_order_relaxed);
+        out->store(1, std::memory_order_release);
+      }
+      void set_error(std::exception_ptr) && noexcept
+      {
+        count->fetch_add(1, std::memory_order_relaxed);
+        out->store(2, std::memory_order_release);
+      }
+      void set_stopped() && noexcept
+      {
+        count->fetch_add(1, std::memory_order_relaxed);
+        out->store(3, std::memory_order_release);
+      }
     };
     auto op = stdexec::connect(context.read(object, {{0, bytes}, buf.data()}),
-                               Recv{stop_source.get_token(), &outcome});
+                               Recv{stop_source.get_token(), &outcome, &calls});
     std::atomic<bool> go{false};
     std::thread stopper([&] {
       while (!go.load(std::memory_order_acquire)) {
@@ -1368,9 +1523,15 @@ TEST_F(IoContextTest, concurrent_stop_token_and_start_never_hangs)
     go.store(true, std::memory_order_release);
     stdexec::start(op);
     stopper.join();
-    ASSERT_TRUE(eventually([&] { return outcome.load(std::memory_order_acquire) != 0; }))
-      << "round " << round;
+    // Wait until completion before destroying stack `op` / `outcome` / `stop_source`; permanent
+    // hangs are bounded by CTest's `TIMEOUT 120`.
+    bool const in_time = eventually([&] { return outcome.load(std::memory_order_acquire) != 0; });
+    while (outcome.load(std::memory_order_acquire) == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
     int const result = outcome.load(std::memory_order_acquire);
+    EXPECT_EQ(calls.load(std::memory_order_relaxed), 1) << "round " << round;
     EXPECT_TRUE(result == 1 || result == 3);
+    ASSERT_TRUE(in_time) << "round " << round;
   }
 }

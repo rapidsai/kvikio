@@ -298,7 +298,7 @@ if(_kvikio_build_experimental_io)
 
     # Public API tests link only `kvikio::kvikio` so GTest exercises the exported DSO boundary.
     kvikio_add_test(NAME IO_CONTEXT_TEST NO_GPU SOURCES test_io_context.cpp utils/child_process.cpp)
-    set_tests_properties(IO_CONTEXT_TEST PROPERTIES LABELS "experimental_io")
+    set_tests_properties(IO_CONTEXT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
     add_dependencies(kvikio_experimental_tests IO_CONTEXT_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_TEST)
   else()
@@ -306,6 +306,8 @@ if(_kvikio_build_experimental_io)
       NAME IO_CONTEXT_WITHOUT_IO_URING_TEST NO_GPU SOURCES test_io_context_without_io_uring.cpp
     )
     set_tests_properties(IO_CONTEXT_WITHOUT_IO_URING_TEST PROPERTIES LABELS "experimental_io")
+    add_dependencies(kvikio_experimental_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
+    add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
     add_dependencies(kvikio_experimental_exp_only_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
   endif()
 endif()

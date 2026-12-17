@@ -61,6 +61,10 @@ class IoUringRing {
   /// Enter with to_submit=0 to run DEFER_TASKRUN taskwork and flush CQ overflow.
   [[nodiscard]] int run_deferred_taskwork() noexcept;
 
+  /// Perform one non-blocking `io_uring_enter` probe (retrying `EINTR`) before publishing
+  /// readiness so a worker blocked from entering its ring fails during startup. Returns 0 or errno.
+  [[nodiscard]] int probe_enter() noexcept;
+
  private:
   io_uring _ring{};
 };

@@ -45,6 +45,10 @@ int run_current_test_in_child(std::vector<std::string> const& env, std::chrono::
   for (char** e = environ; *e != nullptr; ++e) {
     std::string_view const existing{*e};
     auto const name = existing.substr(0, existing.find('=') + 1);
+    if (name == "GTEST_TOTAL_SHARDS=" || name == "GTEST_SHARD_INDEX=" ||
+        name == "GTEST_SHARD_STATUS_FILE=") {
+      continue;
+    }
     bool overridden = false;
     for (auto const& entry : entries) {
       if (std::string_view{entry}.starts_with(name)) { overridden = true; }

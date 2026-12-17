@@ -10,7 +10,6 @@
 #include <liburing.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
-#include <unistd.h>
 
 #include <array>
 #include <cerrno>
@@ -152,22 +151,11 @@ TEST(LocalFileTest, query_direct_io_alignment_falls_back_on_error_and_reports_va
 TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
 {
   PatternFile const file{2 * block};
-  // TMPDIR may be relative or contain bytes that must be escaped in a file URI.
   auto const path      = std::filesystem::absolute(file.path()).string();
-  constexpr char hex[] = "0123456789ABCDEF";
-  std::string encoded;
-  for (unsigned char const byte : path) {
-    if (byte == '/') {
-      encoded += '/';
-    } else {
-      encoded += '%';
-      encoded += hex[byte >> 4];
-      encoded += hex[byte & 15];
-    }
-  }
+  auto const file_uri  = kvikio::test::encode_file_uri_path(path);
   auto const bare      = kd::LocalFile::open_read(file.path(), true);
-  auto const uri       = kd::LocalFile::open_read("file://" + encoded, false);
-  auto const localhost = kd::LocalFile::open_read("file://localhost" + encoded, false);
+  auto const uri       = kd::LocalFile::open_read("file://" + file_uri, false);
+  auto const localhost = kd::LocalFile::open_read("file://localhost" + file_uri, false);
 
   EXPECT_EQ(bare->size(), 2 * block);
   EXPECT_FALSE(bare->writable());
@@ -180,34 +168,27 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
   expect_regular_read_flags(*uri);
 
   // Reject malformed file URIs, remote authority, directories, FIFOs, and missing paths.
+  auto const dir = std::filesystem::path(file.path()).parent_path();
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://example.com" + encoded, false); },
+    [&] { (void)kd::LocalFile::open_read("file://example.com" + file_uri, false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://" + encoded + "?q=1", false); },
+    [&] { (void)kd::LocalFile::open_read("file://" + file_uri + "?q=1", false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://" + encoded + "#frag", false); },
+    [&] { (void)kd::LocalFile::open_read("file://" + file_uri + "#frag", false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
     [] { (void)kd::LocalFile::open_read("file:relative/path", false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [] { (void)kd::LocalFile::open_read(std::filesystem::temp_directory_path().string(), false); },
-    std::errc::invalid_argument));
+    [&] { (void)kd::LocalFile::open_read(dir.string(), false); }, std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
     [&] { (void)kd::LocalFile::open_read(file.path() + ".missing", false); },
     std::errc::no_such_file_or_directory));
 
-  auto const dir  = std::filesystem::temp_directory_path();
-  auto const fifo = dir / ("kvikio_open_fifo_" + std::to_string(::getpid()) + ".fifo");
-  std::error_code remove_ec;
-  std::filesystem::remove(fifo, remove_ec);
+  auto const fifo = dir / "pipe.fifo";
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
-  kvikio::detail::ScopeExit cleanup_fifo([&] {
-    std::error_code ec;
-    std::filesystem::remove(fifo, ec);
-  });
   EXPECT_TRUE(kvikio::test::throws_system_error(
     [&] { (void)kd::LocalFile::open_read(fifo.string(), false); }, std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
@@ -221,13 +202,7 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
     int remaining_replacements{2};
     bool ok{true};
   };
-  auto const base = dir / ("kvikio_rename_race_" + std::to_string(::getpid()));
-  ReplaceState state{base.string() + ".a", base.string() + ".b", 0, 2, true};
-  kvikio::detail::ScopeExit cleanup([&] {
-    std::error_code ec;
-    std::filesystem::remove(state.target, ec);
-    std::filesystem::remove(state.replacement, ec);
-  });
+  ReplaceState state{dir / "target", dir / "replacement"};
   ASSERT_TRUE(write_block(state.target, 'a'));
 
   auto const replace_hook = [](void* arg) {
@@ -411,6 +386,7 @@ TEST(IoUringRingTest, setup_failure_seam_and_basic_ring_lifecycle)
       EXPECT_EQ(ring.cq_ready(), 0U);
     }
 
+    EXPECT_EQ(ring.probe_enter(), 0);
     EXPECT_EQ(ring.run_deferred_taskwork(), 0);
     int const cancel_rc = ring.cancel_all_sync();
     EXPECT_NE(cancel_rc, -EPERM);

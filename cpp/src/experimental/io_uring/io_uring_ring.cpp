@@ -153,4 +153,14 @@ int IoUringRing::run_deferred_taskwork() noexcept
   return rc < 0 && rc != -EINTR ? -rc : 0;
 }
 
+int IoUringRing::probe_enter() noexcept
+{
+  for (;;) {
+    auto const rc = io_uring_get_events(&_ring);
+    if (rc >= 0) return 0;
+    if (rc == -EINTR) continue;
+    return -rc;
+  }
+}
+
 }  // namespace kvikio::experimental::detail

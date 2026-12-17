@@ -29,6 +29,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -61,26 +62,34 @@ namespace kvikio::test {
   return true;
 }
 
-/// A temporary file of @p bytes pattern bytes, removed on scope exit.
+/// A temporary file of @p bytes pattern bytes in a private temp directory, removed on scope exit.
 class PatternFile {
  public:
   explicit PatternFile(std::size_t bytes)
-    : _path(std::filesystem::temp_directory_path() / ("kvikio_io_" + std::to_string(::getpid()) +
-                                                      "_" + std::to_string(next_id()++) + ".bin"))
   {
     std::vector<char> data(bytes);
     for (std::size_t i = 0; i < bytes; ++i) {
       data[i] = static_cast<char>(pattern_byte(i));
     }
+    auto dir_template = (std::filesystem::temp_directory_path() / "kvikio_io_test.XXXXXX").string();
+    if (::mkdtemp(dir_template.data()) == nullptr) {
+      throw std::runtime_error("pattern_file: cannot create temp dir: " + dir_template);
+    }
+    _dir  = dir_template;
+    _path = _dir / "data.bin";
     std::ofstream out(_path, std::ios::binary);
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
     out.close();
-    if (!out) { throw std::runtime_error("pattern_file: cannot write " + _path.string()); }
+    if (!out) {
+      std::error_code ec;
+      std::filesystem::remove_all(_dir, ec);
+      throw std::runtime_error("pattern_file: cannot write " + _path.string());
+    }
   }
-  ~PatternFile()
+  ~PatternFile() noexcept
   {
     std::error_code ec;
-    std::filesystem::remove(_path, ec);
+    std::filesystem::remove_all(_dir, ec);
   }
   PatternFile(PatternFile const&)            = delete;
   PatternFile& operator=(PatternFile const&) = delete;
@@ -88,13 +97,31 @@ class PatternFile {
   [[nodiscard]] std::string path() const { return _path.string(); }
 
  private:
-  static std::atomic<int>& next_id()
-  {
-    static std::atomic<int> id{0};
-    return id;
-  }
+  std::filesystem::path _dir;
   std::filesystem::path _path;
 };
+
+/// Percent-encode a POSIX path for a `file:` URI, keeping `/` and RFC 3986 unreserved characters.
+[[nodiscard]] inline std::string encode_file_uri_path(std::string_view path)
+{
+  constexpr char hex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(path.size());
+  for (char const ch : path) {
+    auto const byte       = static_cast<unsigned char>(ch);
+    bool const unreserved = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+                            (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' ||
+                            byte == '_' || byte == '~' || byte == '/';
+    if (unreserved) {
+      out.push_back(ch);
+    } else {
+      out.push_back('%');
+      out.push_back(hex[byte >> 4]);
+      out.push_back(hex[byte & 0x0F]);
+    }
+  }
+  return out;
+}
 
 /// Host memory aligned to 4 KiB.
 class AlignedBuffer {
@@ -350,10 +377,41 @@ Outcome<typename SenderValue<Sender>::type> wait_for_with_stop(
   for (auto const& entry : std::filesystem::directory_iterator("/proc/self/task")) {
     std::ifstream comm(entry.path() / "comm");
     std::string name;
-    std::getline(comm, name);
+    if (!std::getline(comm, name)) continue;
     if (!name.starts_with("iou-")) ++count;
   }
   return count;
+}
+
+/// Wait up to @p timeout for `/proc/self/task` to settle to @p expected user threads after join.
+[[nodiscard]] inline bool wait_for_thread_count(
+  std::size_t expected, std::chrono::milliseconds timeout = std::chrono::seconds{2})
+{
+  auto const deadline = std::chrono::steady_clock::now() + timeout;
+  while (thread_count() != expected) {
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  return true;
+}
+
+/// Snapshot user thread count in an isolated child after priming any sanitizer helper thread.
+[[nodiscard]] inline std::size_t baseline_thread_count()
+{
+#if defined(__SANITIZE_THREAD__) && defined(__linux__)
+  // TSan lazily spawns its background thread on the first thread creation; trigger it and wait for
+  // the ephemeral thread's `/proc/self/task/<tid>` entry to disappear before snapshotting.
+  std::atomic<long> warmup_tid{0};
+  std::thread([&] { warmup_tid.store(::syscall(SYS_gettid), std::memory_order_release); }).join();
+  auto const warmup_task =
+    std::filesystem::path("/proc/self/task") / std::to_string(warmup_tid.load());
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+  std::error_code ec;
+  while (std::filesystem::exists(warmup_task, ec) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+#endif
+  return thread_count();
 }
 
 template <class Call>
@@ -372,6 +430,9 @@ template <class Call>
 #ifdef __linux__
 #ifndef __NR_io_uring_setup
 #define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_io_uring_enter
+#define __NR_io_uring_enter 426
 #endif
 
 /// Probe `io_uring_setup(2)` directly without touching KvikIO's internal probe cache so child-
@@ -402,12 +463,14 @@ template <class Call>
     }                                                                             \
   } while (0)
 
-/// Install a seccomp filter rejecting `io_uring_setup` with @p errno_value (or SIGSYS if @p kill).
-[[nodiscard]] inline bool deny_io_uring_setup(int errno_value = EPERM, bool kill = false)
+/// Install a seccomp filter rejecting @p syscall_nr with @p errno_value (or SIGSYS if @p kill).
+[[nodiscard]] inline bool deny_syscall(std::uint32_t syscall_nr,
+                                       int errno_value = EPERM,
+                                       bool kill       = false)
 {
   std::array<sock_filter, 4> filter{{
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, syscall_nr, 0, 1),
     BPF_STMT(BPF_RET | BPF_K,
              kill ? SECCOMP_RET_KILL_PROCESS
                   : SECCOMP_RET_ERRNO | (static_cast<unsigned>(errno_value) & SECCOMP_RET_DATA)),
@@ -416,6 +479,18 @@ template <class Call>
   sock_fprog prog{static_cast<unsigned short>(filter.size()), filter.data()};
   return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
          ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
+/// Install a seccomp filter rejecting `io_uring_setup` with @p errno_value (or SIGSYS if @p kill).
+[[nodiscard]] inline bool deny_io_uring_setup(int errno_value = EPERM, bool kill = false)
+{
+  return deny_syscall(__NR_io_uring_setup, errno_value, kill);
+}
+
+/// Install a seccomp filter rejecting `io_uring_enter` with @p errno_value (or SIGSYS if @p kill).
+[[nodiscard]] inline bool deny_io_uring_enter(int errno_value = EPERM, bool kill = false)
+{
+  return deny_syscall(__NR_io_uring_enter, errno_value, kill);
 }
 #endif
 

@@ -21,7 +21,7 @@ namespace kvikio::experimental::detail {
 
 class IoUringReactor;
 
-/// Probe io_uring availability once per process; returns 0 or errno.
+/// Probe io_uring availability (caching only success); returns 0 or errno.
 [[nodiscard]] int probe_io_uring() noexcept;
 
 /// Actionable diagnostic hint for an io_uring_setup failure with errno @p errc.
