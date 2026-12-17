@@ -28,6 +28,7 @@
 
 #include <stdexec/execution.hpp>
 
+#include <kvikio/detail/utils.hpp>
 #include <kvikio/experimental/io_context.hpp>
 
 #include "experimental/io_uring/io_uring_reactor.hpp"
@@ -202,6 +203,9 @@ void wait_flag(std::atomic<int> const& flag)
   while (flag.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::yield();
   }
+  // Never unwind and destroy an operation still borrowed by the worker. GTest diagnostics
+  // may allocate while the allocation counter or failure injector is active.
+  if (flag.load(std::memory_order_acquire) == 0) std::abort();
 }
 
 std::vector<kx::HostChunk> make_chunks(std::uint8_t* base,
@@ -319,27 +323,33 @@ TEST_F(IoAllocTest, single_read_and_64_slice_scatter_batch_read_perform_zero_hea
 
   // 2. Single-slice contiguous read (unstoppable & stoppable): 0 allocations.
   for (bool const stoppable : {false, true}) {
+    bool all_ok = true;
     allocations = 0;
-    counting    = true;
-    for (int i = 0; i < 16; ++i) {
-      std::atomic<int> done{0};
-      std::size_t got = 0;
-      if (stoppable) {
-        stdexec::inplace_stop_source stop_source;
-        auto op = stdexec::connect(context.read(object, {{8192, chunk_bytes}, single_buf.data()}),
-                                   StoppableFlagReceiver{&done, stop_source.get_token(), &got});
-        stdexec::start(op);
-        wait_flag(done);
-      } else {
-        auto op = stdexec::connect(context.read(object, {{8192, chunk_bytes}, single_buf.data()}),
-                                   FlagReceiver{&done, &got});
-        stdexec::start(op);
-        wait_flag(done);
+    {
+      kvikio::detail::ScopeExit stop_counting([] { counting = false; });
+      counting = true;
+      for (int i = 0; i < 16; ++i) {
+        std::atomic<int> done{0};
+        std::size_t got = 0;
+        if (stoppable) {
+          stdexec::inplace_stop_source stop_source;
+          auto op = stdexec::connect(context.read(object, {{8192, chunk_bytes}, single_buf.data()}),
+                                     StoppableFlagReceiver{&done, stop_source.get_token(), &got});
+          stdexec::start(op);
+          wait_flag(done);
+        } else {
+          auto op = stdexec::connect(context.read(object, {{8192, chunk_bytes}, single_buf.data()}),
+                                     FlagReceiver{&done, &got});
+          stdexec::start(op);
+          wait_flag(done);
+        }
+        if (done.load() != 1 || got != chunk_bytes) {
+          all_ok = false;
+          break;
+        }
       }
-      EXPECT_EQ(done.load(), 1);
-      EXPECT_EQ(got, chunk_bytes);
     }
-    counting = false;
+    EXPECT_TRUE(all_ok);
     EXPECT_EQ(allocations.load(), 0);
   }
 
@@ -383,21 +393,28 @@ TEST_F(IoAllocTest, short_read_and_wide_scatter_allocation_budgets)
   // 1. Short-read resumption within inline cap (<= 16): 0 allocations.
   {
     auto const object = kd::LocalFile::open_read(file.path(), true);
-    kd::IoUringReactor reactor{kd::ReactorConfig{true, 4, 4, /*submission_cap=*/3000}, "alloc-sr"};
-    reactor.start();
     kx::ReadSlice const slice{{0, 8 * chunk_bytes}, dst.data()};
     DirectRequest req;
     kd::RequestNode node;
+    kd::IoUringReactor reactor{kd::ReactorConfig{true, 4, 4, /*submission_cap=*/3000}, "alloc-sr"};
+    reactor.start();
+    bool all_ok = true;
     allocations = 0;
-    counting    = true;
-    for (int i = 0; i < 4; ++i) {
-      req.reset(8 * chunk_bytes);
-      node.init(req, *object, nullptr, &slice, 0, 1, 8 * chunk_bytes, 1, kx::IoPriority::HIGH);
-      reactor.enqueue(&node);
-      wait_flag(req.done);
-      ASSERT_EQ(req.done.load(), 1);
+    {
+      kvikio::detail::ScopeExit stop_counting([] { counting = false; });
+      counting = true;
+      for (int i = 0; i < 4; ++i) {
+        req.reset(8 * chunk_bytes);
+        node.init(req, *object, nullptr, &slice, 0, 1, 8 * chunk_bytes, 1, kx::IoPriority::HIGH);
+        reactor.enqueue(&node);
+        wait_flag(req.done);
+        if (req.done.load() != 1) {
+          all_ok = false;
+          break;
+        }
+      }
     }
-    counting = false;
+    ASSERT_TRUE(all_ok);
     EXPECT_EQ(allocations.load(), 0);
     EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, 8 * chunk_bytes));
     reactor.shutdown();
@@ -472,21 +489,23 @@ TEST_F(IoAllocTest, short_read_and_wide_scatter_allocation_budgets)
   // 4. Wide short-read resumption on a fresh slot: <= 2 vector growths once, 0 on reuse.
   {
     auto const object = kd::LocalFile::open_read(file.path(), false);
-    kd::IoUringReactor reactor{kd::ReactorConfig{false, 4, 4, /*submission_cap=*/chunk_bytes},
-                               "alloc-wide"};
-    reactor.start();
     kx::ReadSlice const slice{{0, max_chunks * chunk_bytes}, nullptr, chunks};
     DirectRequest req;
     kd::RequestNode node;
+    kd::IoUringReactor reactor{kd::ReactorConfig{false, 4, 4, /*submission_cap=*/chunk_bytes},
+                               "alloc-wide"};
+    reactor.start();
     for (int round = 0; round < 2; ++round) {
       req.reset(max_chunks * chunk_bytes);
       node.init(
         req, *object, nullptr, &slice, 0, 1, max_chunks * chunk_bytes, 1, kx::IoPriority::HIGH);
       allocations = 0;
-      counting    = true;
-      reactor.enqueue(&node);
-      wait_flag(req.done);
-      counting = false;
+      {
+        kvikio::detail::ScopeExit stop_counting([] { counting = false; });
+        counting = true;
+        reactor.enqueue(&node);
+        wait_flag(req.done);
+      }
       ASSERT_EQ(req.done.load(), 1);
       EXPECT_LE(allocations.load(), round == 0 ? 2U : 0U);
     }
@@ -539,14 +558,22 @@ TEST_F(IoAllocTest, short_read_and_wide_scatter_allocation_budgets)
     EXPECT_EQ(measure(8192, cb), (std::pair<std::size_t, bool>{1, true}));
 
     std::array<kx::ReadSlice, 1> const s{kx::ReadSlice{{0, 8192}, dst.data()}};
-    fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
-    fail_min_size.store(1, std::memory_order_relaxed);
-    fail_once_armed.store(true, std::memory_order_release);
-    EXPECT_THROW(
-      (void)kd::prepare_read_desc(transport, nullptr, obj, s, false, kx::IoPriority::HIGH, cb),
-      std::bad_alloc);
-    fail_once_armed.store(false, std::memory_order_release);
-    fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+    bool threw_bad_alloc = false;
+    {
+      kvikio::detail::ScopeExit disarm([] {
+        fail_once_armed.store(false, std::memory_order_release);
+        fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+      });
+      fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
+      fail_min_size.store(1, std::memory_order_relaxed);
+      fail_once_armed.store(true, std::memory_order_release);
+      try {
+        (void)kd::prepare_read_desc(transport, nullptr, obj, s, false, kx::IoPriority::HIGH, cb);
+      } catch (std::bad_alloc const&) {
+        threw_bad_alloc = true;
+      }
+    }
+    EXPECT_TRUE(threw_bad_alloc);
   }
 }
 
@@ -575,6 +602,11 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     std::exception_ptr err;
     auto op =
       stdexec::connect(context.batch_read(object, wide_slices), FlagReceiver{&done, nullptr, &err});
+    kvikio::detail::ScopeExit close_before_op_dtor([&] {
+      fail_once_armed.store(false, std::memory_order_release);
+      fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+      (void)kvikio::test::wait_for(context.close());
+    });
     fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
     fail_min_size.store(17 * sizeof(iovec), std::memory_order_relaxed);
     fail_once_armed.store(true, std::memory_order_release);
@@ -605,6 +637,14 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     opts.io_uring.use_direct_io = true;
     kx::IoContext context{opts};
     auto const object = context.open(file.path());
+    auto const& local =
+      static_cast<kd::LocalFile const&>(*kd::IoContextAccess::impl(context).object_of(object));
+    auto const alignment = local.alignment();
+    bool const expect_direct =
+      kvikio::test::file_supports_odirect_open(file.path()) && alignment.supported &&
+      alignment.mem_align != 0 && alignment.offset_align != 0 &&
+      chunk_bytes % alignment.mem_align == 0 && chunk_bytes % alignment.offset_align == 0;
+    if (expect_direct) { ASSERT_GE(local.direct_io_fd(), 0); }
     ASSERT_EQ(::truncate(file.path().c_str(), static_cast<off_t>(chunk_bytes)), 0);
 
     std::atomic<int> peer_done{0};
@@ -617,6 +657,11 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
       bool first_ok{false};
       bool started{false};
     } state{&peer_op};
+    kvikio::detail::ScopeExit close_before_peer_dtor([&] {
+      fail_once_armed.store(false, std::memory_order_release);
+      fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+      (void)kvikio::test::wait_for(context.close());
+    });
     kx::ReadyChunkCallback const cb{
       [](std::span<kx::ReadyChunk const> ready, void* user) noexcept {
         auto& s = *static_cast<State*>(user);
@@ -651,5 +696,12 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     auto next = kvikio::test::wait_for(context.read(object, {{0, chunk_bytes}, next_buf.data()}));
     ASSERT_TRUE(next.succeeded()) << next.what();
     EXPECT_TRUE(kvikio::test::holds_pattern(next_buf.data(), 0, chunk_bytes));
+    ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
+    if (expect_direct) {
+      auto const gauges = kvikio::test::io_uring_of(context).reactors().front()->take_gauges();
+      EXPECT_EQ(gauges.requests_started, 3U);
+      EXPECT_EQ(gauges.direct_ops_submitted, 3U);
+      EXPECT_EQ(gauges.direct_fallbacks, 0U);
+    }
   }
 }

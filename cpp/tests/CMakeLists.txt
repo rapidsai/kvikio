@@ -314,12 +314,12 @@ if(_kvikio_build_experimental_io)
       "LINKER:--wrap=io_uring_register_sync_cancel"
       "LINKER:--wrap=io_uring_get_events"
     )
-    set_tests_properties(IO_URING_REACTOR_TEST PROPERTIES LABELS "experimental_io")
+    set_tests_properties(IO_URING_REACTOR_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
     add_dependencies(kvikio_experimental_tests IO_URING_REACTOR_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_URING_REACTOR_TEST)
 
     kvikio_add_io_whitebox_test(NAME IO_ALLOC_TEST NO_GPU SOURCES test_io_alloc.cpp)
-    set_tests_properties(IO_ALLOC_TEST PROPERTIES LABELS "experimental_io")
+    set_tests_properties(IO_ALLOC_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
     add_dependencies(kvikio_experimental_tests IO_ALLOC_TEST)
   else()
     kvikio_add_test(

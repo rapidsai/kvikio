@@ -99,6 +99,7 @@ class IoUringReactor {
     std::uint64_t requests_started{0};
     std::uint64_t bytes_submitted{0};
     std::uint64_t direct_ops_submitted{0};  ///< ops initially submitted with O_DIRECT
+    std::uint64_t direct_fallbacks{0};      ///< direct ops that fell back to buffered I/O
     std::uint64_t preemptions{0};           ///< low-priority requests parked for high work
     std::uint64_t low_service_grants{0};    ///< low-tier turns granted ahead of high work
     bool sleeping{false};                   ///< worker has published its intent to wait
@@ -149,6 +150,7 @@ class IoUringReactor {
   std::atomic<std::uint64_t> _gauge_requests_started{0};
   std::atomic<std::uint64_t> _gauge_bytes_submitted{0};
   std::atomic<std::uint64_t> _gauge_direct_ops_submitted{0};
+  std::atomic<std::uint64_t> _gauge_direct_fallbacks{0};
   std::atomic<std::uint64_t> _gauge_preemptions{0};
   std::atomic<std::uint64_t> _gauge_low_service_grants{0};
 
