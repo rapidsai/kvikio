@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -41,7 +43,6 @@
 #include <gtest/gtest.h>
 
 #include <kvikio/detail/utils.hpp>
-#include <kvikio/error.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/logger_macros.hpp>
 
@@ -699,13 +700,20 @@ std::uint64_t direct_ops_of_one_read(kd::IoUringReactor& reactor,
 TEST_F(ReactorTest, the_file_alignment_decides_whether_a_read_goes_odirect)
 {
   PatternFile const file{4 * block};
+  bool const direct_supported = kvikio::test::file_supports_odirect_open(file.path());
   TestReactor reactor{4};
   {
-    // Offset 4096 is a multiple of 512: O_DIRECT.
+    // Offset 4096 is a multiple of 512: O_DIRECT when the filesystem allows O_DIRECT reopen.
     auto const object = kd::LocalFile::open_read_for_testing(
       file.path(), true, kd::DirectIoAlignment{512, 512, true});
     EXPECT_EQ(object->alignment().offset_align, 512);
-    EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 1);
+    if (direct_supported) {
+      EXPECT_GE(object->direct_io_fd(), 0);
+      EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 1);
+    } else {
+      EXPECT_EQ(object->direct_io_fd(), -1);
+      EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 0);
+    }
   }
   {
     // Offset 4096 is not a multiple of 8192: the page cache.
@@ -714,11 +722,17 @@ TEST_F(ReactorTest, the_file_alignment_decides_whether_a_read_goes_odirect)
     EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 0);
   }
   {
-    // Default 4 KiB alignment: O_DIRECT.
+    // Default 4 KiB alignment: O_DIRECT when the filesystem allows O_DIRECT reopen.
     auto const object = kd::LocalFile::open_read_for_testing(
       file.path(), true, kd::DirectIoAlignment{4096, 4096, true});
     EXPECT_EQ(object->alignment().offset_align, 4096);
-    EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 1);
+    if (direct_supported) {
+      EXPECT_GE(object->direct_io_fd(), 0);
+      EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 1);
+    } else {
+      EXPECT_EQ(object->direct_io_fd(), -1);
+      EXPECT_EQ(direct_ops_of_one_read(reactor.get(), object), 0);
+    }
   }
   {
     // Unsupported direct I/O: no O_DIRECT descriptor at all, reads go through the page cache.
@@ -788,18 +802,20 @@ TEST_F(ReactorTest, direct_io_tail_chunks_preserve_direct_prefix_and_capacity_pa
       kx::HostChunk{{2 * block, block}, buf.data() + 2 * block, 12, block},
       kx::HostChunk{{3 * block, tail_bytes}, buf.data() + 3 * block, 13, block},
     };
+    TestRequest req{object, kx::ByteRange{0, total}, chunks};
     kd::IoUringReactor reactor{kd::ReactorConfig{true, 4, 4, cap}, "eof-direct-tail"};
     reactor.start();
-    TestRequest req{object, kx::ByteRange{0, total}, chunks};
     req.enqueue_on(reactor);
     auto const res = req.wait(std::chrono::seconds{5});
     ASSERT_TRUE(res && res->ok && res->bytes == total);
-    EXPECT_EQ(reactor.take_gauges().direct_ops_submitted, 1);
+    reactor.shutdown();
+    auto const gauges = reactor.take_gauges();
+    EXPECT_EQ(gauges.direct_ops_submitted, 1U);
+    EXPECT_EQ(gauges.direct_fallbacks, cap == 3000 ? 1U : 0U);
     EXPECT_TRUE(kvikio::test::holds_pattern(buf.data(), 0, total));
     std::size_t const guard_start = cap == 3000 ? total : 4 * block;
     EXPECT_TRUE(std::all_of(
       buf.data() + guard_start, buf.data() + 5 * block, [](auto b) { return b == 0xEE; }));
-    reactor.shutdown();
   }
 }
 
@@ -808,29 +824,55 @@ TEST_F(ReactorTest, the_odirect_descriptor_is_anchored_to_the_opened_file)
   // Rename the path and put another file there between the two opens: the O_DIRECT descriptor is
   // reopened from the first one, so it still names the opened file.
   PatternFile const file{block};
+  auto const probe = kd::LocalFile::open_read_for_testing(file.path(), true);
+  if (!probe->alignment().supported ||
+      !kvikio::test::file_supports_odirect_proc_reopen(file.path())) {
+    GTEST_SKIP() << "O_DIRECT /proc/self/fd reopen unavailable on test filesystem";
+  }
+  ASSERT_GE(probe->direct_io_fd(), 0);
+
   struct SwapState {
-    std::string path;
-  } state{file.path()};
+    std::filesystem::path path;
+    std::filesystem::path old_path;
+    bool ok{true};
+  } state{file.path(), file.path() + ".old"};
+  kvikio::detail::ScopeExit cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove(state.old_path, ec);
+  });
   auto const object = kd::LocalFile::open_read_for_testing(
     file.path(),
     true,
     std::nullopt,
     [](void* arg) {
-      auto const& path = static_cast<SwapState*>(arg)->path;
-      std::filesystem::rename(path, path + ".old");
-      std::ofstream other(path, std::ios::binary);
-      other << std::string(2 * block, 'z');
+      auto* st = static_cast<SwapState*>(arg);
+      std::error_code ec;
+      std::filesystem::rename(st->path, st->old_path, ec);
+      if (ec) {
+        st->ok = false;
+        return;
+      }
+      std::ofstream other(st->path, std::ios::binary | std::ios::trunc);
+      std::string const payload(2 * block, 'z');
+      other.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+      other.close();
+      if (!other) { st->ok = false; }
     },
     &state);
+  ASSERT_TRUE(state.ok);
   auto const& local = static_cast<kd::LocalFile const&>(*object);
   ASSERT_GE(local.direct_io_fd(), 0);
   struct stat buffered_stat{};
   struct stat direct_stat{};
+  struct stat path_stat{};
   ASSERT_EQ(::fstat(local.buffered_fd(), &buffered_stat), 0);
   ASSERT_EQ(::fstat(local.direct_io_fd(), &direct_stat), 0);
+  ASSERT_EQ(::stat(file.path().c_str(), &path_stat), 0);
+  EXPECT_EQ(buffered_stat.st_dev, direct_stat.st_dev);
   EXPECT_EQ(buffered_stat.st_ino, direct_stat.st_ino);
+  EXPECT_NE(path_stat.st_ino, buffered_stat.st_ino);
+  EXPECT_EQ(path_stat.st_size, static_cast<off_t>(2 * block));
   EXPECT_EQ(object->size(), block);
-  std::filesystem::remove(file.path() + ".old");
 }
 
 namespace {
@@ -884,7 +926,7 @@ extern "C" int __wrap_io_uring_register_sync_cancel(io_uring* ring, io_uring_syn
 extern "C" int __real_io_uring_get_events(io_uring*);
 extern "C" int __wrap_io_uring_get_events(io_uring* ring)
 {
-  if (drain_fault && !drain_fault->recovered.load()) {
+  if (drain_fault && drain_fault->submits != 0 && !drain_fault->recovered.load()) {
     return ++drain_fault->enters == 1 ? -EAGAIN : -EBADF;
   }
   return __real_io_uring_get_events(ring);
@@ -910,6 +952,7 @@ TEST_F(ReactorTest, fatal_drain_keeps_buffers_and_close_pending_until_accepted_r
     kx::IoContextOptions options;
     options.io_uring.num_reactors = 1;
     kx::IoContext context{options};
+    EXPECT_EQ(fault.enters.load(), 0u);
     auto& reactor = *kvikio::test::io_uring_of(context).reactors().front();
     auto writer   = reads.enqueue_on(reactor);
     kvikio::detail::ScopeExit recover([&] { fault.recovered = true; });
@@ -978,6 +1021,7 @@ TEST_F(ReactorTest, shutdown_during_an_uncapped_pass_submits_only_the_accepted_p
     kd::IoUringReactor reactor{kd::ReactorConfig{false, 0}};
     fault.stop_on_submit = &reactor;
     reactor.start();
+    EXPECT_EQ(fault.enters.load(), 0u);
     request.enqueue_on(reactor);
     ASSERT_TRUE(eventually([&] { return !reactor.is_accepting(); }));
     reactor.shutdown();
@@ -1164,6 +1208,7 @@ TEST_F(ReactorTest, closed_drain_cancels_stranded_requests_in_fifo_order)
   }
 
   kd::IoUringReactor reactor{kd::ReactorConfig{}, "closed-drain"};
+  kvikio::detail::ScopeExit release([&] { plug.release(); });
   reactor.start();
   plugged.enqueue_on(reactor);
   ASSERT_TRUE(plug.wait_held(1));
@@ -1458,6 +1503,10 @@ TEST_F(ReactorTest, on_worker_thread_is_safe_during_concurrent_start_and_shutdow
         if (reactor.on_worker_thread()) { poller_saw_true.store(true, std::memory_order_relaxed); }
       }
     });
+    kvikio::detail::ScopeExit stop_poller([&] {
+      stop_polling.store(true, std::memory_order_release);
+      if (poller.joinable()) poller.join();
+    });
 
     reactor.start();
     EXPECT_FALSE(reactor.on_worker_thread());
@@ -1497,6 +1546,8 @@ TEST_F(ReactorTest, concurrent_start_callers_all_wait_for_worker_join_on_ring_in
     std::atomic<bool> go{false};
     std::atomic<int> saw_unjoined{0};
     std::atomic<int> saw_wrong_error{0};
+    std::atomic<int> saw_enomem{0};
+    std::atomic<int> saw_late_logic_error{0};
     std::vector<std::thread> threads;
     threads.reserve(num_threads);
     for (int i = 0; i < num_threads; ++i) {
@@ -1508,10 +1559,17 @@ TEST_F(ReactorTest, concurrent_start_callers_all_wait_for_worker_join_on_ring_in
         try {
           reactor.start();
           saw_wrong_error.fetch_add(1, std::memory_order_relaxed);
-        } catch (kvikio::GenericSystemError const& e) {
+        } catch (std::system_error const& e) {
           if (e.code() != std::errc::not_enough_memory) {
             saw_wrong_error.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            saw_enomem.fetch_add(1, std::memory_order_relaxed);
           }
+          if (!listener.exited.load(std::memory_order_acquire)) {
+            saw_unjoined.fetch_add(1, std::memory_order_relaxed);
+          }
+        } catch (std::logic_error const&) {
+          saw_late_logic_error.fetch_add(1, std::memory_order_relaxed);
           if (!listener.exited.load(std::memory_order_acquire)) {
             saw_unjoined.fetch_add(1, std::memory_order_relaxed);
           }
@@ -1529,6 +1587,8 @@ TEST_F(ReactorTest, concurrent_start_callers_all_wait_for_worker_join_on_ring_in
     }
     EXPECT_EQ(saw_unjoined.load(), 0) << "round " << round;
     EXPECT_EQ(saw_wrong_error.load(), 0) << "round " << round;
+    EXPECT_GE(saw_enomem.load(), 1) << "round " << round;
+    EXPECT_EQ(saw_enomem.load() + saw_late_logic_error.load(), num_threads) << "round " << round;
     EXPECT_THROW(reactor.start(), std::logic_error);
   }
 }
@@ -1788,11 +1848,11 @@ TEST_F(ReactorTest, pure_host_chunks_can_be_reused_immediately_in_on_chunk_ready
       }
     } observer;
 
-    kd::IoUringReactor reactor{kd::ReactorConfig{true, 4, 4, /*submission_cap=*/5000}, "a2-sr"};
-    reactor.start();
     TestRequest req{object, kx::ByteRange{0, total}, chunks, kx::IoPriority::HIGH, &observer};
     req.on_settled(
       [&](Settled const&) { observer.finished.store(true, std::memory_order_release); });
+    kd::IoUringReactor reactor{kd::ReactorConfig{true, 4, 4, /*submission_cap=*/5000}, "a2-sr"};
+    reactor.start();
     req.enqueue_on(reactor);
     auto const res = req.wait(std::chrono::seconds{5});
     ASSERT_TRUE(res && res->ok && res->bytes == total);
@@ -1863,6 +1923,7 @@ TEST_F(ReactorTest, pure_host_chunks_can_be_reused_immediately_in_on_chunk_ready
       kvikio::test::start_with_stop(cancel_peer ? context.batch_read(object, split_slices, {}, cb)
                                                 : context.batch_read(object, trunc_slices, {}, cb),
                                     stop.get_token());
+    kvikio::detail::ScopeExit release_before_op_dtor([&] { plug.release(); });
     if (cancel_peer) {
       ASSERT_TRUE(eventually([&] { return state.stop_requested.load(std::memory_order_acquire); }));
       plug.release();

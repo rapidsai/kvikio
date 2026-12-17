@@ -237,7 +237,7 @@ struct IoSlot {
     op.use_direct_io = false;
   }
 
-  void prepare_remaining_iovecs(std::size_t submission_cap)
+  bool prepare_remaining_iovecs(std::size_t submission_cap)
   {
     assert(state == SlotState::READING);
     if (bytes_read == 0 && submission_cap == 0) {
@@ -245,18 +245,20 @@ struct IoSlot {
         throw std::logic_error("io_uring reactor: no buffers remain for an unfinished operation");
       }
       use_resume_iovecs = false;
-      return;
+      return false;
     }
     fill_remaining_iovecs(op.iovecs.span(), bytes_read, resume_iovecs);
     if (resume_iovecs.empty()) {
       throw std::logic_error("io_uring reactor: no buffers remain for an unfinished operation");
     }
+    bool fell_back = false;
     if (bytes_read != 0 && op.use_direct_io) {
       ByteRange const remaining{op.io_range.offset + bytes_read, op.io_range.size - bytes_read};
       if (!is_direct_io_compatible(remaining, resume_iovecs.span(), op.file->alignment())) {
         auto const pad = op.io_range.size - op.expected_bytes;
         fallback_to_buffered();
         resume_iovecs.back().iov_len -= pad;
+        fell_back = true;
       }
     }
     if (auto cap = submission_cap; cap != 0) {
@@ -269,6 +271,7 @@ struct IoSlot {
       resume_iovecs.truncate(keep);
     }
     use_resume_iovecs = true;
+    return fell_back;
   }
 
   void prepare_sqe(io_uring_sqe* sqe) noexcept
@@ -355,6 +358,7 @@ class IoUringReactor::Worker {
     _reactor._gauge_requests_started.store(_requests_started, relaxed);
     _reactor._gauge_bytes_submitted.store(_bytes_submitted, relaxed);
     _reactor._gauge_direct_ops_submitted.store(_direct_ops, relaxed);
+    _reactor._gauge_direct_fallbacks.store(_direct_fallbacks, relaxed);
     _reactor._gauge_preemptions.store(_preemptions, relaxed);
     _reactor._gauge_low_service_grants.store(_low_service_grants, relaxed);
   }
@@ -512,6 +516,7 @@ class IoUringReactor::Worker {
         } else if (slot.op.use_direct_io && is_direct_io_runtime_error(errc)) {
           // The file system refused this O_DIRECT read: read it again through the page cache.
           slot.fallback_to_buffered();
+          ++_direct_fallbacks;
           _incomplete.push_back(index);
         } else {
           settle_slot_error(slot, std::error_code{errc, std::generic_category()});
@@ -561,7 +566,7 @@ class IoUringReactor::Worker {
       try {
         // Rebuilding a direct read's suffix can allocate. Keep it inside the slot's error
         // boundary, never in CQE processing (which also runs during shutdown).
-        slot.prepare_remaining_iovecs(_reactor._config.submission_cap);
+        if (slot.prepare_remaining_iovecs(_reactor._config.submission_cap)) { ++_direct_fallbacks; }
         auto* sqe = _ring.get_sqe();
         if (sqe == nullptr) break;
         slot.prepare_sqe(sqe);
@@ -648,7 +653,7 @@ class IoUringReactor::Worker {
       slot.state      = SlotState::READING;
       slot.bytes_read = 0;
       try {
-        slot.prepare_remaining_iovecs(_reactor._config.submission_cap);
+        if (slot.prepare_remaining_iovecs(_reactor._config.submission_cap)) { ++_direct_fallbacks; }
         auto* sqe = _ring.get_sqe();
         if (sqe == nullptr) {
           _incomplete.push_back(slot_idx);
@@ -994,6 +999,7 @@ class IoUringReactor::Worker {
   std::uint64_t _requests_started{0};
   std::uint64_t _bytes_submitted{0};
   std::uint64_t _direct_ops{0};
+  std::uint64_t _direct_fallbacks{0};
   std::uint64_t _preemptions{0};
   std::uint64_t _low_service_grants{0};
 };
@@ -1030,6 +1036,7 @@ IoUringReactor::Gauges IoUringReactor::take_gauges() noexcept
   out.requests_started     = _gauge_requests_started.load(std::memory_order_relaxed);
   out.bytes_submitted      = _gauge_bytes_submitted.load(std::memory_order_relaxed);
   out.direct_ops_submitted = _gauge_direct_ops_submitted.load(std::memory_order_relaxed);
+  out.direct_fallbacks     = _gauge_direct_fallbacks.load(std::memory_order_relaxed);
   out.preemptions          = _gauge_preemptions.load(std::memory_order_relaxed);
   out.low_service_grants   = _gauge_low_service_grants.load(std::memory_order_relaxed);
   out.sleeping             = _wake.load(std::memory_order_acquire) != wake_awake;
