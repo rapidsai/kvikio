@@ -6,19 +6,26 @@
 // Heap allocations of the low-level I/O API's lazy senders and io_uring reactor hot path.
 // Global operator new is replaced to count allocations across every thread while counting is on.
 
+#include <dirent.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -30,6 +37,7 @@
 
 #include <kvikio/detail/utils.hpp>
 #include <kvikio/experimental/io_context.hpp>
+#include <kvikio/logger.hpp>
 
 #include "experimental/io_uring/io_uring_reactor.hpp"
 #include "experimental/local_file.hpp"
@@ -38,6 +46,7 @@
 #include "experimental/transport.hpp"
 #include "utils/io_test_utils.hpp"
 #include "utils/io_uring_test_utils.hpp"
+#include "utils/utils.hpp"
 
 #if defined(__has_feature)
 #define KVIKIO_HAS_ASAN __has_feature(address_sanitizer)
@@ -61,6 +70,12 @@ std::atomic<bool> counting{false};
 std::atomic<std::size_t> allocations{0};
 std::atomic<bool> fail_once_armed{false};
 std::atomic<std::size_t> fail_min_size{0};
+// Startup must unwind even when subsequent allocations on the launching thread fail too.
+struct StartupFault {
+  std::size_t skip;
+  bool hit{false};
+};
+thread_local StartupFault* startup_fault = nullptr;
 std::atomic<std::thread::id> fail_target_tid{};
 
 #if KVIKIO_ENABLE_ALLOC_HOOK
@@ -69,12 +84,18 @@ void* counted(std::size_t size, std::size_t alignment = 0)
   if (counting.load(std::memory_order_relaxed)) {
     allocations.fetch_add(1, std::memory_order_relaxed);
   }
+  if (startup_fault != nullptr) {
+    if (startup_fault->skip == 0) {
+      startup_fault->hit = true;
+      throw std::bad_alloc{};
+    }
+    --startup_fault->skip;
+  }
   if (fail_once_armed.load(std::memory_order_acquire) &&
       size >= fail_min_size.load(std::memory_order_relaxed)) {
     auto const target = fail_target_tid.load(std::memory_order_relaxed);
-    if ((target == std::thread::id{} || target == std::this_thread::get_id()) &&
-        fail_once_armed.exchange(false, std::memory_order_acq_rel)) {
-      throw std::bad_alloc{};
+    if (target == std::thread::id{} || target == std::this_thread::get_id()) {
+      if (fail_once_armed.exchange(false, std::memory_order_acq_rel)) { throw std::bad_alloc{}; }
     }
   }
   if (size == 0) size = 1;
@@ -172,6 +193,49 @@ struct FlagReceiver {
   }
   void set_stopped() && noexcept { done->store(3, std::memory_order_release); }
 };
+
+struct VoidFlagReceiver {
+  using receiver_concept = stdexec::receiver_t;
+  std::atomic<int>* done;
+  std::exception_ptr* error{nullptr};
+  void set_value() && noexcept { done->store(1, std::memory_order_release); }
+  void set_error(std::exception_ptr e) && noexcept
+  {
+    if (error != nullptr) *error = std::move(e);
+    done->store(2, std::memory_order_release);
+  }
+  void set_stopped() && noexcept { done->store(3, std::memory_order_release); }
+};
+
+std::optional<std::size_t> count_open_fds() noexcept
+{
+  DIR* dir = ::opendir("/proc/self/fd");
+  if (dir == nullptr) return std::nullopt;
+  std::size_t count = 0;
+  while (dirent const* entry = ::readdir(dir)) {
+    if (entry->d_name[0] != '.') ++count;
+  }
+  ::closedir(dir);
+  return count;
+}
+
+bool probe_direct_preadv(int fd, std::span<iovec const> iovs, off_t offset, ssize_t expected)
+{
+  ssize_t rc = 0;
+  do {
+    rc = ::preadv(fd, iovs.data(), static_cast<int>(iovs.size()), offset);
+  } while (rc == -1 && errno == EINTR);
+  return rc == expected;
+}
+
+bool probe_direct_pread(int fd, void* buf, std::size_t size, off_t offset, ssize_t expected)
+{
+  ssize_t rc = 0;
+  do {
+    rc = ::pread(fd, buf, size, offset);
+  } while (rc == -1 && errno == EINTR);
+  return rc == expected;
+}
 
 struct StoppableFlagReceiver : FlagReceiver {
   stdexec::inplace_stop_token token;
@@ -614,6 +678,7 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     wait_flag(done);
     fail_once_armed.store(false, std::memory_order_release);
     ASSERT_EQ(done.load(), 2);
+    ASSERT_NE(err, nullptr);
     EXPECT_THROW(std::rethrow_exception(err), std::bad_alloc);
 
     auto next = kvikio::test::wait_for(context.read(object, {{0, chunk_bytes}, ok_buf.data()}));
@@ -646,6 +711,26 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
       chunk_bytes % alignment.mem_align == 0 && chunk_bytes % alignment.offset_align == 0;
     if (expect_direct) { ASSERT_GE(local.direct_io_fd(), 0); }
     ASSERT_EQ(::truncate(file.path().c_str(), static_cast<off_t>(chunk_bytes)), 0);
+    bool direct_reads_ok = false;
+    if (expect_direct) {
+      std::array<iovec, num_chunks> probe_iovs{};
+      for (std::size_t i = 0; i < num_chunks; ++i) {
+        probe_iovs[i] = iovec{wide_buf.data() + i * chunk_bytes, chunk_bytes};
+      }
+      direct_reads_ok =
+        probe_direct_preadv(
+          local.direct_io_fd(), probe_iovs, 0, static_cast<ssize_t>(chunk_bytes)) &&
+        probe_direct_pread(local.direct_io_fd(),
+                           peer_buf.data(),
+                           chunk_bytes,
+                           0,
+                           static_cast<ssize_t>(chunk_bytes)) &&
+        probe_direct_pread(
+          local.direct_io_fd(), next_buf.data(), chunk_bytes, 0, static_cast<ssize_t>(chunk_bytes));
+      std::memset(wide_buf.data(), 0xEE, wide_buf.size());
+      std::memset(peer_buf.data(), 0xEE, peer_buf.size());
+      std::memset(next_buf.data(), 0xEE, next_buf.size());
+    }
 
     std::atomic<int> peer_done{0};
     std::size_t peer_bytes = 0;
@@ -686,9 +771,11 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     fail_once_armed.store(false, std::memory_order_release);
     fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
     ASSERT_EQ(failed.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR) << failed.what();
+    ASSERT_NE(failed.error, nullptr);
     EXPECT_THROW(std::rethrow_exception(failed.error), std::bad_alloc);
     EXPECT_EQ(state.ready_count.load(), 1);
     EXPECT_TRUE(state.first_ok);
+    ASSERT_TRUE(state.started);
 
     wait_flag(peer_done);
     EXPECT_EQ(peer_done.load(), 1);
@@ -700,8 +787,186 @@ TEST_F(IoAllocTest, bad_alloc_in_plan_and_direct_short_read_resumption_is_isolat
     if (expect_direct) {
       auto const gauges = kvikio::test::io_uring_of(context).reactors().front()->take_gauges();
       EXPECT_EQ(gauges.requests_started, 3U);
-      EXPECT_EQ(gauges.direct_ops_submitted, 3U);
-      EXPECT_EQ(gauges.direct_fallbacks, 0U);
+      if (direct_reads_ok) {
+        EXPECT_EQ(gauges.direct_ops_submitted, 3U);
+        EXPECT_EQ(gauges.direct_fallbacks, 0U);
+      }
     }
   }
+}
+
+TEST_F(IoAllocTest, moved_from_senders_deliver_error_under_oom_without_terminating)
+{
+  constexpr std::size_t bytes = 4096;
+  kvikio::test::PatternFile const file{bytes};
+  kvikio::test::AlignedBuffer dst{bytes};
+  kx::IoContextOptions opts;
+  opts.io_uring.num_reactors = 1;
+  kx::IoContext context{opts};
+  auto const object = context.open(file.path());
+
+  kvikio::detail::ScopeExit disarm([&] {
+    fail_once_armed.store(false, std::memory_order_release);
+    fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+    (void)kvikio::test::wait_for(context.close());
+  });
+
+  // 1. Moved-from BytesSender::Operation::start() catches bad_alloc while building logic_error.
+  {
+    auto original = context.read(object, {{0, bytes}, dst.data()});
+    auto moved    = std::move(original);
+    std::atomic<int> done{0};
+    std::exception_ptr err;
+    auto op = stdexec::connect(std::move(original), FlagReceiver{&done, nullptr, &err});
+    fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    fail_min_size.store(1, std::memory_order_relaxed);
+    fail_once_armed.store(true, std::memory_order_release);
+    stdexec::start(op);
+    bool const injected = !fail_once_armed.exchange(false, std::memory_order_acq_rel);
+    EXPECT_TRUE(injected);
+    ASSERT_EQ(done.load(std::memory_order_acquire), 2);
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::bad_alloc);
+    (void)moved;
+  }
+
+  // 2. Moved-from DoneSender::Operation::start() catches bad_alloc while building logic_error.
+  {
+    auto original = context.close();
+    auto moved    = std::move(original);
+    std::atomic<int> done{0};
+    std::exception_ptr err;
+    auto op = stdexec::connect(std::move(original), VoidFlagReceiver{&done, &err});
+    fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    fail_min_size.store(1, std::memory_order_relaxed);
+    fail_once_armed.store(true, std::memory_order_release);
+    stdexec::start(op);
+    bool const injected = !fail_once_armed.exchange(false, std::memory_order_acq_rel);
+    EXPECT_TRUE(injected);
+    ASSERT_EQ(done.load(std::memory_order_acquire), 2);
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::bad_alloc);
+    ASSERT_TRUE(kvikio::test::wait_for(std::move(moved)).succeeded());
+  }
+}
+
+TEST_F(IoAllocTest, reactor_start_oom_rolls_back_without_leaking_fds_and_allows_retry)
+{
+  constexpr std::size_t bytes = 4096;
+  kvikio::test::PatternFile const file{bytes};
+  kvikio::test::AlignedBuffer dst{bytes};
+  auto const object        = kd::LocalFile::open_read(file.path(), false);
+  auto const baseline_fds  = count_open_fds();
+  std::size_t oom_failures = 0;
+
+  bool finished = false;
+  for (std::size_t skip = 0; skip < 32; ++skip) {
+    {
+      kd::IoUringReactor reactor{kd::ReactorConfig{false, 4, 4}, "oom-start"};
+      bool threw_bad_alloc = false;
+      StartupFault fault{skip};
+      {
+        kvikio::detail::ScopeExit disarm([] { startup_fault = nullptr; });
+        startup_fault = &fault;
+        try {
+          reactor.start();
+        } catch (std::bad_alloc const&) {
+          threw_bad_alloc = true;
+        }
+      }
+      ASSERT_EQ(threw_bad_alloc, fault.hit);
+      if (!threw_bad_alloc) {
+        reactor.shutdown();
+        finished = true;
+      } else {
+        ++oom_failures;
+        EXPECT_FALSE(reactor.is_accepting());
+        if (baseline_fds.has_value()) { EXPECT_EQ(count_open_fds(), baseline_fds); }
+
+        // Rollback must leave the reactor cleanly restartable.
+        reactor.start();
+        EXPECT_TRUE(reactor.is_accepting());
+        kx::ReadSlice const slice{{0, bytes}, dst.data()};
+        DirectRequest req;
+        kd::RequestNode node;
+        req.reset(bytes);
+        node.init(req, *object, nullptr, &slice, 0, 1, bytes, 1, kx::IoPriority::HIGH);
+        reactor.enqueue(&node);
+        wait_flag(req.done);
+        ASSERT_EQ(req.done.load(), 1);
+        EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, bytes));
+        reactor.shutdown();
+      }
+    }
+    if (baseline_fds.has_value()) { EXPECT_EQ(count_open_fds(), baseline_fds); }
+    if (finished) break;
+  }
+  EXPECT_TRUE(finished);
+  EXPECT_GE(oom_failures, 3U);
+}
+
+TEST_F(IoAllocTest, odirect_fallback_warning_oom_still_returns_buffered_file)
+{
+  constexpr std::size_t bytes = 4096;
+  auto& logger                = kvikio::default_logger();
+  auto const baseline_fds     = count_open_fds();
+  auto const prev_level       = logger.level();
+  kvikio::detail::ScopeExit restore([&] {
+    fail_once_armed.store(false, std::memory_order_release);
+    fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+    logger.set_level(prev_level);
+  });
+
+  auto verify_fallback = [&](bool inject_warn_oom) {
+    kvikio::test::PatternFile const file{bytes};
+    auto const path      = file.path();
+    auto const ref       = kd::LocalFile::open_read(path, false);
+    std::string const id = std::string{ref->identity()};
+    std::size_t const sz = ref->size();
+    struct UnlinkState {
+      std::filesystem::path path;
+      bool arm_oom{false};
+      bool unlinked{false};
+    } state{path, inject_warn_oom, false};
+
+    auto const object = kd::LocalFile::open_read_for_testing(
+      path,
+      /*use_direct_io=*/true,
+      kd::DirectIoAlignment{4096, 4096, true},
+      [](void* arg) {
+        auto* st = static_cast<UnlinkState*>(arg);
+        std::error_code ec;
+        st->unlinked = std::filesystem::remove(st->path, ec) && !ec;
+        if (st->arm_oom) {
+          fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
+          fail_min_size.store(1, std::memory_order_relaxed);
+          fail_once_armed.store(true, std::memory_order_release);
+        }
+      },
+      &state,
+      /*bypass_procfs=*/true);
+    bool const injected = !fail_once_armed.exchange(false, std::memory_order_acq_rel);
+    fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+
+    ASSERT_TRUE(state.unlinked);
+    if (inject_warn_oom) { EXPECT_TRUE(injected); }
+    ASSERT_NE(object, nullptr);
+    EXPECT_EQ(object->direct_io_fd(), -1);
+    EXPECT_GE(object->buffered_fd(), 0);
+    EXPECT_EQ(object->size(), sz);
+    EXPECT_EQ(object->identity(), id);
+    kvikio::test::AlignedBuffer dst{bytes, 0xEE};
+    ASSERT_TRUE(
+      probe_direct_pread(object->buffered_fd(), dst.data(), bytes, 0, static_cast<ssize_t>(bytes)));
+    EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, bytes));
+  };
+
+#if KVIKIO_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_WARN
+  logger.set_level(rapids_logger::level_enum::warn);
+  verify_fallback(/*inject_warn_oom=*/true);
+#endif
+  // Verify normal fallback with runtime logging disabled (never arm OOM when WARN is inactive).
+  logger.set_level(rapids_logger::level_enum::off);
+  verify_fallback(/*inject_warn_oom=*/false);
+  if (baseline_fds.has_value()) { EXPECT_EQ(count_open_fds(), baseline_fds); }
 }
