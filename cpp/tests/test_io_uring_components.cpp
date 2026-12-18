@@ -8,8 +8,11 @@
 
 #include <fcntl.h>
 #include <liburing.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <unistd.h>
 
 #include <array>
 #include <cerrno>
@@ -373,6 +376,7 @@ TEST(IoUringRingTest, setup_failure_seam_and_basic_ring_lifecycle)
         ASSERT_NE(sqe, nullptr);
         io_uring_prep_nop(sqe);
         io_uring_sqe_set_data64(sqe, first_tag + 1);
+        ASSERT_EQ(ring.run_deferred_taskwork(), 0);
       }
       unsigned count = 0;
       do {
@@ -388,6 +392,42 @@ TEST(IoUringRingTest, setup_failure_seam_and_basic_ring_lifecycle)
 
     EXPECT_EQ(ring.probe_enter(), 0);
     EXPECT_EQ(ring.run_deferred_taskwork(), 0);
+    EXPECT_FALSE(ring.has_pending_taskwork());
+
+    // Verify filesystem-independent deferred taskwork visibility and zero-submit flush via poll.
+    kd::FileDescriptor efd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    ASSERT_TRUE(efd);
+    constexpr std::uint64_t poll_tag = 0x5555ULL;
+    sqe                              = ring.get_sqe();
+    ASSERT_NE(sqe, nullptr);
+    io_uring_prep_poll_add(sqe, efd.get(), POLLIN);
+    io_uring_sqe_set_data64(sqe, poll_tag);
+    ASSERT_EQ(ring.submit(1, inflight, stop_source.get_token()), 0);
+    ASSERT_EQ(inflight, 1U);
+    std::uint64_t const wake_value = 1;
+    ASSERT_EQ(::write(efd.get(), &wake_value, sizeof(wake_value)),
+              static_cast<ssize_t>(sizeof(wake_value)));
+    if (ring.defers_taskwork()) {
+      EXPECT_EQ(ring.cq_ready(), 0U);
+      EXPECT_TRUE(ring.has_pending_taskwork());
+    }
+    ASSERT_EQ(ring.run_deferred_taskwork(), 0);
+    // peek() can issue GETEVENTS itself on an empty CQ and mask a missing flush.
+    if (ring.defers_taskwork()) { ASSERT_EQ(ring.cq_ready(), 1U); }
+    unsigned poll_count = ring.peek(cqes);
+    while (poll_count == 0U) {
+      ASSERT_EQ(ring.wait_without_submit(), 0);
+      poll_count = ring.peek(cqes);
+    }
+    ASSERT_EQ(poll_count, 1U);
+    EXPECT_GE(cqes[0]->res, 0);
+    EXPECT_NE(cqes[0]->res & POLLIN, 0);
+    EXPECT_EQ(io_uring_cqe_get_data64(cqes[0]), poll_tag);
+    ring.seen(cqes[0]);
+    --inflight;
+    EXPECT_EQ(ring.cq_ready(), 0U);
+    EXPECT_FALSE(ring.has_pending_taskwork());
+
     int const cancel_rc = ring.cancel_all_sync();
     EXPECT_NE(cancel_rc, -EPERM);
     EXPECT_NE(cancel_rc, -EACCES);

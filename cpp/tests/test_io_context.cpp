@@ -6,10 +6,16 @@
 // Tests for kvikio::experimental::IoContext on the local io_uring transport (host reads).
 // Tests requiring io_uring skip when unavailable; seccomp refusal tests run in a child process.
 
+#include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1533,5 +1539,416 @@ TEST_F(IoContextTest, concurrent_stop_token_and_start_never_hangs)
     EXPECT_EQ(calls.load(std::memory_order_relaxed), 1) << "round " << round;
     EXPECT_TRUE(result == 1 || result == 3);
     ASSERT_TRUE(in_time) << "round " << round;
+  }
+}
+
+TEST_F(IoContextTest, direct_read_completes_while_page_cache_hits_continue)
+{
+  constexpr std::size_t direct_bytes = 64 * 1024;
+  PatternFile const cached_file{8192};
+  PatternFile const direct_file{direct_bytes};
+  {
+    // tmpfs can accept O_DIRECT even though reads are served from memory.
+    auto const path = direct_file.path();
+    struct statfs fs{};
+    ASSERT_EQ(::statfs(path.c_str(), &fs), 0);
+    if (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC) {
+      GTEST_SKIP() << "Temporary filesystem has no backing block device";
+    }
+    int const dio_fd = ::open(path.c_str(), O_RDWR | O_DIRECT | O_CLOEXEC);
+    if (dio_fd < 0) {
+      int const error = errno;
+      ASSERT_TRUE(error == EINVAL || error == EOPNOTSUPP) << std::generic_category().message(error);
+      GTEST_SKIP() << "O_DIRECT is unavailable on temporary filesystem: "
+                   << std::generic_category().message(error);
+    }
+    int const sync_result = ::fsync(dio_fd);
+    ::close(dio_fd);
+    ASSERT_EQ(sync_result, 0);
+  }
+  AlignedBuffer cached_buf{4096};
+  AlignedBuffer direct_buf{direct_bytes};
+
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors    = 1;
+  options.io_uring.use_direct_io   = true;
+  options.io_uring.slices_per_pass = 4;
+  kx::IoContext context{options};
+  auto const cached_obj = context.open(cached_file.path());
+  auto const direct_obj = context.open(direct_file.path());
+
+  // Warm the page cache with an unaligned buffered read so subsequent unaligned reads hit the
+  // cache and complete inline on the ring.
+  kx::ReadSlice const warm_slice{{1, 64}, cached_buf.data() + 1};
+  ASSERT_TRUE(kvikio::test::wait_for(context.read(cached_obj, warm_slice)).succeeded());
+
+  std::atomic<bool> stop_cache{false};
+  std::atomic<int> active_cache{0};
+  std::atomic<std::uint64_t> cache_hits{0};
+
+  struct CacheStream {
+    kx::IoContext* ctx{nullptr};
+    kx::IoObject const* obj{nullptr};
+    std::uint8_t* dst{nullptr};
+    std::atomic<bool>* stop{nullptr};
+    std::atomic<int>* active{nullptr};
+    std::atomic<std::uint64_t>* hits{nullptr};
+
+    struct Recv {
+      using receiver_concept = stdexec::receiver_t;
+      CacheStream* stream;
+      int idx;
+
+      void set_value(std::size_t) && noexcept
+      {
+        stream->hits->fetch_add(1, std::memory_order_relaxed);
+        if (!stream->stop->load(std::memory_order_acquire)) {
+          stream->launch(1 - idx);
+          return;
+        }
+        stream->active->fetch_sub(1, std::memory_order_release);
+      }
+      void set_error(std::exception_ptr) && noexcept
+      {
+        stream->active->fetch_sub(1, std::memory_order_release);
+      }
+      void set_stopped() && noexcept { stream->active->fetch_sub(1, std::memory_order_release); }
+    };
+
+    using Op = stdexec::connect_result_t<kx::BytesSender, Recv>;
+    struct InPlace {
+      kx::BytesSender sender;
+      Recv recv;
+      operator Op() && { return stdexec::connect(std::move(sender), std::move(recv)); }
+    };
+    std::array<std::optional<Op>, 2> ops;
+
+    void launch(int idx) noexcept
+    {
+      try {
+        ops[static_cast<std::size_t>(idx)].emplace(
+          InPlace{ctx->read(*obj, kx::ReadSlice{{1, 64}, dst}), Recv{this, idx}});
+        stdexec::start(*ops[static_cast<std::size_t>(idx)]);
+      } catch (...) {
+        active->fetch_sub(1, std::memory_order_release);
+      }
+    }
+  };
+
+  std::array<CacheStream, 2> streams;
+  for (std::size_t i = 0; i < streams.size(); ++i) {
+    streams[i].ctx    = &context;
+    streams[i].obj    = &cached_obj;
+    streams[i].dst    = cached_buf.data() + 1 + i * 128;
+    streams[i].stop   = &stop_cache;
+    streams[i].active = &active_cache;
+    streams[i].hits   = &cache_hits;
+  }
+
+  // Always drain the cache stream before tearing down stack objects.
+  struct StreamGuard {
+    std::atomic<bool>& stop;
+    std::atomic<int>& active;
+    ~StreamGuard() noexcept
+    {
+      stop.store(true, std::memory_order_release);
+      while (active.load(std::memory_order_acquire) != 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      }
+    }
+  } const stop_streams{stop_cache, active_cache};
+
+  active_cache.store(static_cast<int>(streams.size()), std::memory_order_release);
+  for (auto& stream : streams) {
+    stream.launch(0);
+  }
+  ASSERT_TRUE(eventually([&] { return cache_hits.load(std::memory_order_relaxed) >= 64; }));
+
+  std::atomic<int> direct_state{0};
+  std::atomic<std::size_t> direct_read_bytes{0};
+  struct DirectRecv {
+    using receiver_concept = stdexec::receiver_t;
+    std::atomic<int>* state;
+    std::atomic<std::size_t>* bytes;
+    void set_value(std::size_t n) && noexcept
+    {
+      bytes->store(n, std::memory_order_relaxed);
+      state->store(1, std::memory_order_release);
+    }
+    void set_error(std::exception_ptr) && noexcept { state->store(2, std::memory_order_release); }
+    void set_stopped() && noexcept { state->store(3, std::memory_order_release); }
+  };
+
+  auto direct_op =
+    stdexec::connect(context.read(direct_obj, kx::ReadSlice{{0, direct_bytes}, direct_buf.data()}),
+                     DirectRecv{&direct_state, &direct_read_bytes});
+  // Keep `direct_op` alive until it settles even if the in-stream wait times out.
+  struct DirectGuard {
+    std::atomic<bool>& stop;
+    std::atomic<int>& state;
+    ~DirectGuard() noexcept
+    {
+      stop.store(true, std::memory_order_release);
+      while (state.load(std::memory_order_acquire) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      }
+    }
+  } const drain_direct{stop_cache, direct_state};
+
+  stdexec::start(direct_op);
+  bool const completed_during_stream = eventually(
+    [&] { return direct_state.load(std::memory_order_acquire) != 0; }, std::chrono::seconds{5});
+
+  // Stop the cache stream only AFTER measuring whether the O_DIRECT read finished during it.
+  EXPECT_EQ(active_cache.load(std::memory_order_acquire), static_cast<int>(streams.size()));
+  stop_cache.store(true, std::memory_order_release);
+  ASSERT_TRUE(eventually([&] { return direct_state.load(std::memory_order_acquire) != 0; }));
+  ASSERT_TRUE(eventually([&] { return active_cache.load(std::memory_order_acquire) == 0; }));
+
+  EXPECT_TRUE(completed_during_stream)
+    << "O_DIRECT read starved until the page-cache stream stopped (cache_hits="
+    << cache_hits.load(std::memory_order_relaxed) << ")";
+  EXPECT_EQ(direct_state.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(direct_read_bytes.load(std::memory_order_relaxed), direct_bytes);
+  EXPECT_TRUE(holds_pattern(direct_buf.data(), 0, direct_bytes));
+}
+
+TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
+{
+  if (!kvikio::test::in_child_process()) {
+    kvikio::test::TempDir marker_dir;
+    auto const marker_path = marker_dir.path() / "wake_recovery.done";
+    // Keep the child's PatternFile under parent cleanup even on _Exit or a timeout.
+    auto const status = kvikio::test::run_current_test_in_child(
+      {"KVIKIO_WAKE_RECOVERY_MARKER=" + marker_path.string(),
+       "TMPDIR=" + marker_dir.path().string()},
+      std::chrono::seconds{10});
+    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+    ASSERT_EQ(status, 0);
+    std::ifstream in{marker_path};
+    ASSERT_TRUE(in.is_open()) << "child exited 0 without writing completion marker";
+    std::string const content{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(content, "case1_ok\ncase2_ok\n");
+    return;
+  }
+
+  auto const* const marker_env = std::getenv("KVIKIO_WAKE_RECOVERY_MARKER");
+  ASSERT_NE(marker_env, nullptr);
+  std::filesystem::path const marker_path{marker_env};
+
+  auto list_eventfds = []() -> std::vector<int> {
+    std::vector<int> fds;
+    std::error_code ec;
+    for (auto const& entry : std::filesystem::directory_iterator{"/proc/self/fd", ec}) {
+      if (ec) break;
+      std::error_code link_ec;
+      auto const target = std::filesystem::read_symlink(entry.path(), link_ec);
+      if (link_ec || target.native() != "anon_inode:[eventfd]") continue;
+      auto const name = entry.path().filename().string();
+      try {
+        std::size_t pos = 0;
+        int const fd    = std::stoi(name, &pos);
+        if (pos == name.size() && fd >= 0) { fds.push_back(fd); }
+      } catch (...) {
+      }
+    }
+    std::sort(fds.begin(), fds.end());
+    return fds;
+  };
+
+  auto find_new_eventfd = [&](std::vector<int> const& before) -> int {
+    auto const after = list_eventfds();
+    std::vector<int> added;
+    std::set_difference(
+      after.begin(), after.end(), before.begin(), before.end(), std::back_inserter(added));
+    return added.size() == 1U ? added.front() : -1;
+  };
+
+  // Restrict only 8-byte `write(2)` calls targeting the reactor's `eventfd` (or any fd > 2 if
+  // `/proc/self/fd` is unavailable), leaving sanitizer 16-byte pipe probes and stdio intact.
+  auto deny_eventfd_write = [](int target_fd, int errno_value = EPERM) -> bool {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    constexpr auto fd_hi    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]));
+    constexpr auto fd_lo    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]) + 4U);
+    constexpr auto count_hi = static_cast<std::uint32_t>(offsetof(seccomp_data, args[2]));
+    constexpr auto count_lo = static_cast<std::uint32_t>(offsetof(seccomp_data, args[2]) + 4U);
+#else
+    constexpr auto fd_lo    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]));
+    constexpr auto fd_hi    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]) + 4U);
+    constexpr auto count_lo = static_cast<std::uint32_t>(offsetof(seccomp_data, args[2]));
+    constexpr auto count_hi = static_cast<std::uint32_t>(offsetof(seccomp_data, args[2]) + 4U);
+#endif
+    sock_filter const fd_check =
+      target_fd >= 0 ? sock_filter BPF_JUMP(
+                         BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(target_fd), 0, 5)
+                     : sock_filter BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, 2U, 0, 5);
+    std::array<sock_filter, 12> filter{{
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, nr))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(SYS_write), 0, 9),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, fd_hi),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 7),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, fd_lo),
+      fd_check,
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, count_hi),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 3),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, count_lo),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(sizeof(std::uint64_t)), 0, 1),
+      BPF_STMT(BPF_RET | BPF_K,
+               SECCOMP_RET_ERRNO | (static_cast<unsigned>(errno_value) & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    }};
+    sock_fprog prog{static_cast<unsigned short>(filter.size()), filter.data()};
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+  };
+
+  constexpr std::size_t block = 4096;
+  PatternFile const file{block};
+  AlignedBuffer warmup_buf{block, 0xCC};
+  AlignedBuffer buf1{block, 0xAA};
+  AlignedBuffer buf2{block, 0xBB};
+
+  struct TrackedRecv {
+    using receiver_concept = stdexec::receiver_t;
+    std::atomic<int>* settlements;
+    std::atomic<int>* outcome;
+    std::atomic<std::size_t>* bytes;
+    void set_value(std::size_t n) && noexcept
+    {
+      bytes->store(n, std::memory_order_relaxed);
+      settlements->fetch_add(1, std::memory_order_relaxed);
+      outcome->store(1, std::memory_order_release);
+    }
+    void set_error(std::exception_ptr) && noexcept
+    {
+      settlements->fetch_add(1, std::memory_order_relaxed);
+      outcome->store(2, std::memory_order_release);
+    }
+    void set_stopped() && noexcept
+    {
+      settlements->fetch_add(1, std::memory_order_relaxed);
+      outcome->store(3, std::memory_order_release);
+    }
+  };
+  using Op = stdexec::connect_result_t<kx::BytesSender, TrackedRecv>;
+  struct InPlace {
+    kx::BytesSender sender;
+    TrackedRecv recv;
+    operator Op() && { return stdexec::connect(std::move(sender), std::move(recv)); }
+  };
+
+  enum class DeniedSubmitStatus { STALLED, SKIPPED, FAILED };
+  auto submit_while_sleeping = [&](kx::IoContext& ctx,
+                                   kx::IoObject const& obj,
+                                   int target_fd,
+                                   std::uint8_t* dst,
+                                   std::optional<Op>& op,
+                                   std::atomic<int>& settlements,
+                                   std::atomic<int>& outcome,
+                                   std::atomic<std::size_t>& bytes) -> DeniedSubmitStatus {
+    auto const warmup =
+      kvikio::test::wait_for(ctx.read(obj, kx::ReadSlice{{0, block}, warmup_buf.data()}));
+    if (!warmup.succeeded() || *warmup.value != block) return DeniedSubmitStatus::FAILED;
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      op.reset();
+      settlements.store(0, std::memory_order_relaxed);
+      outcome.store(0, std::memory_order_relaxed);
+      bytes.store(0, std::memory_order_relaxed);
+      // Let the idle worker re-enter `wait_cqe()` before the write-denied thread submits.
+      std::this_thread::sleep_for(std::chrono::milliseconds{30 * (attempt + 1)});
+      bool skipped       = false;
+      bool filter_active = (target_fd < 0);
+      std::thread restricted([&] {
+        if (!deny_eventfd_write(target_fd, EPERM)) {
+          skipped = true;
+          return;
+        }
+        if (target_fd >= 0) {
+          // A 0-increment write never wakes a healthy eventfd and deterministically proves the
+          // seccomp filter rejects 8-byte writes on `target_fd` with `EPERM`.
+          std::uint64_t const zero = 0;
+          auto const rc            = ::write(target_fd, &zero, sizeof(zero));
+          filter_active            = (rc == -1 && errno == EPERM);
+          if (!filter_active) return;
+        }
+        op.emplace(InPlace{ctx.read(obj, kx::ReadSlice{{0, block}, dst}),
+                           TrackedRecv{&settlements, &outcome, &bytes}});
+        stdexec::start(*op);
+      });
+      restricted.join();
+      if (skipped) return DeniedSubmitStatus::SKIPPED;
+      if (!filter_active) return DeniedSubmitStatus::FAILED;
+      std::this_thread::sleep_for(std::chrono::milliseconds{30});
+      if (outcome.load(std::memory_order_acquire) == 0) { return DeniedSubmitStatus::STALLED; }
+      if (!eventually([&] { return outcome.load(std::memory_order_acquire) != 0; })) {
+        return DeniedSubmitStatus::FAILED;
+      }
+    }
+    return DeniedSubmitStatus::FAILED;
+  };
+
+  // Case 1: healthy close() unconditionally wakes the sleeping worker and settles the queued read
+  // exactly once even after a write-denied producer cleared `_wake` and failed `write(eventfd)`.
+  {
+    kx::IoContextOptions options;
+    options.io_uring.num_reactors = 1;
+    std::atomic<int> settlements{0};
+    std::atomic<int> outcome{0};
+    std::atomic<std::size_t> bytes{0};
+    std::optional<Op> op;
+    auto const before_fds = list_eventfds();
+    kx::IoContext context{options};
+    int const wake_fd = find_new_eventfd(before_fds);
+    auto const obj    = context.open(file.path());
+    auto const state =
+      submit_while_sleeping(context, obj, wake_fd, buf1.data(), op, settlements, outcome, bytes);
+    if (state == DeniedSubmitStatus::SKIPPED) {
+      std::ignore = kvikio::test::wait_for(context.close());
+      std::_Exit(kvikio::test::child_skipped);
+    }
+    ASSERT_EQ(state, DeniedSubmitStatus::STALLED);
+    ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
+    EXPECT_EQ(settlements.load(std::memory_order_acquire), 1);
+    int const code = outcome.load(std::memory_order_acquire);
+    EXPECT_TRUE(code == 1 || code == 3) << "unexpected outcome=" << code;
+    if (!::testing::Test::HasFailure()) {
+      std::ofstream out{marker_path, std::ios::trunc};
+      out << "case1_ok\n";
+    }
+  }
+
+  // Case 2: restoring `_wake` on `write(eventfd)` failure lets a subsequent healthy submission wake
+  // the sleeping worker and complete both reads without waiting for shutdown.
+  {
+    kx::IoContextOptions options;
+    options.io_uring.num_reactors = 1;
+    std::atomic<int> settlements1{0};
+    std::atomic<int> outcome1{0};
+    std::atomic<std::size_t> bytes1{0};
+    std::optional<Op> op1;
+    auto const before_fds = list_eventfds();
+    kx::IoContext context{options};
+    int const wake_fd = find_new_eventfd(before_fds);
+    auto const obj    = context.open(file.path());
+    ASSERT_EQ(submit_while_sleeping(
+                context, obj, wake_fd, buf1.data(), op1, settlements1, outcome1, bytes1),
+              DeniedSubmitStatus::STALLED);
+
+    auto const healthy =
+      kvikio::test::wait_for(context.read(obj, kx::ReadSlice{{0, block}, buf2.data()}));
+    ASSERT_TRUE(healthy.succeeded()) << healthy.what();
+    EXPECT_EQ(*healthy.value, block);
+    EXPECT_TRUE(holds_pattern(buf2.data(), 0, block));
+    ASSERT_TRUE(eventually([&] { return outcome1.load(std::memory_order_acquire) != 0; }));
+    EXPECT_EQ(settlements1.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(outcome1.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bytes1.load(std::memory_order_relaxed), block);
+    EXPECT_TRUE(holds_pattern(buf1.data(), 0, block));
+    ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
+    if (!::testing::Test::HasFailure()) {
+      std::ofstream out{marker_path, std::ios::app};
+      out << "case2_ok\n";
+    }
   }
 }

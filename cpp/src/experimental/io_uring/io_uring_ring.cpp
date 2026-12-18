@@ -68,10 +68,11 @@ IoUringRing::IoUringRing(unsigned depth)
     throw std::system_error(injected, std::generic_category(), init_error_hint(injected));
   }
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_COOP_TASKRUN) && \
-  defined(IORING_SETUP_DEFER_TASKRUN)
+  defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG) &&   \
+  defined(IORING_SQ_TASKRUN)
   io_uring_params params{};
-  params.flags =
-    IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN;
+  params.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN |
+                 IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
   if (auto const rc = io_uring_queue_init_params(depth, &_ring, &params); rc == 0) {
     // Best-effort ring fd registration avoids per-enter fd table lookups on kernels >= 5.18.
     (void)io_uring_register_ring_fd(&_ring);

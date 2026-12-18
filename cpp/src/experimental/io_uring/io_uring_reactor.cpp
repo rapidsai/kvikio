@@ -18,6 +18,7 @@
 #include <exception>
 #include <future>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -375,7 +376,11 @@ class IoUringReactor::Worker {
     while (fifo != nullptr) {
       auto* const next = fifo->next;
       fifo->next       = nullptr;
-      enqueue_local(fifo);
+      if (!fifo->owner->should_continue()) {
+        cancel_node(fifo, canceled_error());
+      } else {
+        enqueue_local(fifo);
+      }
       fifo = next;
     }
   }
@@ -406,20 +411,60 @@ class IoUringReactor::Worker {
     owner->report_error(error);
   }
 
+  void clear_low_grant() noexcept
+  {
+    _low_grant_node     = nullptr;
+    _low_grant_ops_left = 0;
+  }
+
+  void clear_low_queue_state() noexcept
+  {
+    clear_low_grant();
+    _low_in_progress_node = nullptr;
+    _low_pass_blocker     = nullptr;
+    _high_turns_over_low  = 0;
+  }
+
   void cancel_stopped_work() noexcept
   {
+    auto const epoch = _reactor._stop_epoch.load(std::memory_order_seq_cst);
+    if (epoch == _scanned_stop_epoch) return;
+    // Record the observed epoch before sweeping so a stop arriving concurrently bumps `_stop_epoch`
+    // past `_scanned_stop_epoch` and triggers another pass.
+    _scanned_stop_epoch = epoch;
+
+    bool const had_high      = !_local_high.empty();
+    bool removed_grant_owner = false;
+    bool removed_low_blocker = false;
+
     auto const stopped = [](RequestNode const& node) noexcept {
       return !node.owner->should_continue();
     };
-    auto const on_cancel = [this](RequestNode* node) noexcept {
-      cancel_node(node, canceled_error());
-    };
+    auto const on_cancel =
+      [this, &removed_grant_owner, &removed_low_blocker](RequestNode* node) noexcept {
+        // Compare tracked pointers before `cancel_node` settles the credit and may destroy `node`.
+        if (node == _low_grant_node) {
+          removed_grant_owner = true;
+          clear_low_grant();
+        }
+        if (node == _low_pass_blocker) {
+          removed_low_blocker = true;
+          _low_pass_blocker   = nullptr;
+        }
+        if (node == _low_in_progress_node) { _low_in_progress_node = nullptr; }
+        cancel_node(node, canceled_error());
+      };
     _local_high.remove_if(stopped, on_cancel);
     _local_low.remove_if(stopped, on_cancel);
-    if (_local_low.empty()) {
-      _low_in_progress     = false;
-      _low_grant_ops_left  = 0;
-      _high_turns_over_low = 0;
+    if (_local_low.empty()) { clear_low_queue_state(); }
+
+    bool const low_runnable_now =
+      !_local_low.empty() &&
+      (_local_high.empty() ||
+       (_low_service_interval != 0 && _high_turns_over_low >= _low_service_interval));
+    if ((had_high && _local_high.empty() && !_local_low.empty()) ||
+        ((removed_low_blocker || removed_grant_owner) && low_runnable_now)) {
+      _may_expand = true;
     }
   }
 
@@ -625,84 +670,117 @@ class IoUringReactor::Worker {
   void expand_work() noexcept
   {
     if (!_may_expand) return;
+    // Clear `_low_pass_blocker` only after passing `!_may_expand` so a pure `wake()` early return
+    // never erases the blocker recorded by the previous pass.
+    _low_pass_blocker = nullptr;
 
-    // Visit each distinct currently-queued request at most once per pass so multiple concurrent
-    // high-priority requests fill free slots without letting a single request exceed its pass cap.
-    // Requests under `_rotation_quantum` stay ahead in FIFO order for the next pass so front
-    // requests finish promptly when slots are saturated, while giant requests rotate to the back.
+    // Visit each distinct queued HIGH request at most once per pass so concurrent HIGH requests
+    // fill free slots and rotate after `_rotation_quantum`. LOW requests drain strictly FIFO at
+    // `_local_low.front()` without interleaving or rotating behind younger LOW requests.
     IntrusiveNodeList deferred_high;
     IntrusiveNodeList rotated_high;
     IntrusiveNodeList deferred_low;
-    IntrusiveNodeList rotated_low;
+    bool low_head_ran = false;
 
     while (!_available_slots.empty() && !_stop_token.stop_requested()) {
       bool const any_high = !_local_high.empty() || !deferred_high.empty() || !rotated_high.empty();
-      bool const any_low  = !_local_low.empty() || !deferred_low.empty() || !rotated_low.empty();
+      bool const any_low  = !_local_low.empty() || !deferred_low.empty();
       if (!any_high && !any_low) {
-        _low_grant_ops_left = 0;
+        clear_low_queue_state();
         break;
       }
-      if (!any_low) { _low_grant_ops_left = 0; }
+      if (!any_low) { clear_low_queue_state(); }
 
-      bool const continuing_grant = _low_grant_ops_left != 0 && any_low;
+      bool const continuing_grant = _low_grant_node != nullptr && any_low;
       bool const trigger_grant    = !continuing_grant && any_low && _low_service_interval != 0 &&
                                  _high_turns_over_low >= _low_service_interval;
       bool const want_low = continuing_grant || trigger_grant || !any_high;
 
       bool serve_low = want_low;
-      if (serve_low && _local_low.empty()) {
-        // Every remaining low request already took a turn in this pass (deferred/rotated). Keep
-        // `_low_grant_ops_left` / `_high_turns_over_low` for the next pass instead of stranding
-        // queued high-priority requests while ring slots are free.
-        if (_local_high.empty()) break;
-        serve_low = false;
-      } else if (!serve_low && _local_high.empty()) {
+      if (serve_low) {
+        bool const low_available = !low_head_ran && !_local_low.empty() &&
+                                   (!continuing_grant || _local_low.front() == _low_grant_node);
+        if (!low_available) {
+          // The front LOW request already ran this pass (or is deferred). Keep grant/turn state
+          // for the next pass instead of stranding queued HIGH requests while ring slots are free.
+          if (_local_high.empty()) break;
+          serve_low = false;
+        }
+      } else if (_local_high.empty()) {
         break;
       }
 
-      auto& queue       = serve_low ? _local_low : _local_high;
-      std::size_t limit = _reactor._slices_per_pass;
-      bool grant_active = false;
-      if (serve_low) {
-        _high_turns_over_low = 0;
-        if (trigger_grant) {
-          ++_low_service_grants;
-          _low_grant_ops_left = _reactor._low_service_quantum;
-        }
-        if (_low_grant_ops_left != 0) {
-          grant_active = true;
-          limit        = std::min(limit, _low_grant_ops_left);
-        }
-      } else {
-        if (_low_in_progress) {
-          ++_preemptions;
-          _low_in_progress = false;
-        }
-        if (any_low) { ++_high_turns_over_low; }
+      auto& queue             = serve_low ? _local_low : _local_high;
+      bool const grant_active = serve_low && (continuing_grant || trigger_grant);
+      std::size_t limit       = _reactor._slices_per_pass;
+      if (grant_active) {
+        std::size_t const grant_budget =
+          continuing_grant ? _low_grant_ops_left : _reactor._low_service_quantum;
+        limit = std::min(limit, grant_budget);
       }
 
-      auto* const node  = queue.pop_front();
-      auto const result = expand_node_pass(node, limit);
-      if (serve_low) {
-        if (grant_active) { _low_grant_ops_left -= std::min(_low_grant_ops_left, result.ops_done); }
-        _low_in_progress = result.kept && !grant_active;
-      }
-      if (!result.kept) continue;
+      auto* const node = queue.pop_front();
+      // Cache tracked pointer identity before `expand_node_pass` because `!result.kept` may
+      // destroy `node` before returning; never read or compare `node` when `!result.kept`.
+      bool const was_grant_owner      = (node == _low_grant_node);
+      bool const was_in_progress_node = (node == _low_in_progress_node);
+      auto const result               = expand_node_pass(node, limit);
 
-      auto& deferred = serve_low ? deferred_low : deferred_high;
-      auto& rotated  = serve_low ? rotated_low : rotated_high;
-      if (node->quantum_ops_used >= _reactor._rotation_quantum) {
-        node->quantum_ops_used = 0;
-        rotated.push_back(node);
+      if (serve_low) {
+        if (!result.kept) {
+          if (was_grant_owner) { clear_low_grant(); }
+          if (was_in_progress_node) { _low_in_progress_node = nullptr; }
+        }
+        if (result.ops_done > 0) {
+          _high_turns_over_low = 0;
+          if (trigger_grant) {
+            ++_low_service_grants;
+            auto const rem = _reactor._low_service_quantum -
+                             std::min(_reactor._low_service_quantum, result.ops_done);
+            if (result.kept && rem > 0) {
+              _low_grant_node     = node;
+              _low_grant_ops_left = rem;
+            } else {
+              clear_low_grant();
+            }
+          } else if (continuing_grant) {
+            _low_grant_ops_left -= std::min(_low_grant_ops_left, result.ops_done);
+            if (!result.kept || _low_grant_ops_left == 0) { clear_low_grant(); }
+          }
+          if (result.kept) {
+            if (!grant_active && _low_in_progress_node == nullptr) {
+              _low_in_progress_node = node;
+            } else if (grant_active) {
+              _low_in_progress_node = nullptr;
+            }
+          }
+        }
+        if (!result.kept) continue;
+        deferred_low.push_back(node);
+        low_head_ran      = true;
+        _low_pass_blocker = node;
       } else {
-        deferred.push_back(node);
+        if (result.ops_done > 0) {
+          if (_low_in_progress_node != nullptr) {
+            ++_preemptions;
+            _low_in_progress_node = nullptr;
+          }
+          if (any_low) { ++_high_turns_over_low; }
+        }
+        if (!result.kept) continue;
+        if (node->quantum_ops_used >= _reactor._rotation_quantum) {
+          node->quantum_ops_used = 0;
+          rotated_high.push_back(node);
+        } else {
+          deferred_high.push_back(node);
+        }
       }
     }
 
     _local_high.prepend(deferred_high);
     _local_high.append(rotated_high);
     _local_low.prepend(deferred_low);
-    _local_low.append(rotated_low);
+    if (_local_low.empty()) { clear_low_queue_state(); }
   }
 
   bool wait_for_events()
@@ -723,20 +801,33 @@ class IoUringReactor::Worker {
       drain_incoming();
       cancel_stopped_work();
       if (_stop_token.stop_requested() || !_reactor._incoming.is_open()) { return false; }
-      if (_may_expand && !_available_slots.empty() &&
-          (!_local_high.empty() || !_local_low.empty())) {
+
+      // Flush pending DEFER_TASKRUN taskwork / CQ overflow with zero submission before any early
+      // return, `cq_ready()` check, or `_stop_epoch` loop so continuous inline page-cache
+      // completions or cross-reactor stop bursts cannot starve async O_DIRECT completions.
+      if (_inflight != 0 && _ring.has_pending_taskwork()) {
+        if (auto const error = _ring.run_deferred_taskwork(); error != 0) {
+          throw std::system_error(
+            error, std::generic_category(), "io_uring reactor: io_uring_get_events");
+        }
+      }
+
+      if (!_incomplete.empty() || (_may_expand && !_available_slots.empty() &&
+                                   (!_local_high.empty() || !_local_low.empty()))) {
         return true;
       }
 
       if (_ring.cq_ready() != 0) {
         reap_completions();
-        if (_may_expand || _inflight == 0) { return true; }
+        if (!_incomplete.empty() || _may_expand || _inflight == 0) { return true; }
         continue;
       }
 
-      if (auto const epoch = _reactor._stop_epoch.load(std::memory_order_seq_cst);
-          epoch != _seen_stop_epoch) {
-        _seen_stop_epoch = epoch;
+      auto const stop_epoch = _reactor._stop_epoch.load(std::memory_order_seq_cst);
+      auto const sat_epoch  = _reactor._saturated_wake_epoch.load(std::memory_order_seq_cst);
+      if (stop_epoch != _seen_stop_epoch || sat_epoch != _seen_saturated_wake_epoch) {
+        _seen_stop_epoch           = stop_epoch;
+        _seen_saturated_wake_epoch = sat_epoch;
         continue;
       }
 
@@ -748,8 +839,9 @@ class IoUringReactor::Worker {
       std::uint32_t const sleep_state =
         has_free_slots ? wake_sleeping_has_slots : wake_sleeping_full;
 
-      // Publish sleeping state before seq_cst re-checking `_incoming`, `_stop_epoch`, and
-      // `stop_token` (Dekker pairs with `try_push` / `wake()` / `close` + `_wake.load(seq_cst)`).
+      // Publish sleeping state before seq_cst re-checking `_incoming`, `_stop_epoch`,
+      // `_saturated_wake_epoch`, and `stop_token` (Dekker pairs with `try_push` / `wake()` /
+      // `close` + `_wake.load(seq_cst)`).
       _reactor._wake.store(sleep_state, std::memory_order_seq_cst);
       auto const state = _reactor._incoming.peek_state_seq_cst();
       if (state == IntrusiveMpscQueue<RequestNode>::State::CLOSED) {
@@ -760,7 +852,9 @@ class IoUringReactor::Worker {
         _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
         continue;
       }
-      if (_reactor._stop_epoch.load(std::memory_order_seq_cst) != _seen_stop_epoch) {
+      if (_reactor._stop_epoch.load(std::memory_order_seq_cst) != _seen_stop_epoch ||
+          _reactor._saturated_wake_epoch.load(std::memory_order_seq_cst) !=
+            _seen_saturated_wake_epoch) {
         _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
         continue;
       }
@@ -819,6 +913,7 @@ class IoUringReactor::Worker {
     while (auto* node = _local_low.pop_front()) {
       cancel_node(node, terminal_error);
     }
+    clear_low_queue_state();
     _reactor.cancel_node_chain(stranded, terminal_error);
 
     if (fatal_error == nullptr) {
@@ -886,12 +981,16 @@ class IoUringReactor::Worker {
   IntrusiveNodeList _local_low;
   std::size_t _inflight{0};
   bool _may_expand{true};
-  bool _low_in_progress{false};
   bool _wake_armed{false};
   std::uint64_t _seen_stop_epoch{0};
+  std::uint64_t _seen_saturated_wake_epoch{0};
+  std::uint64_t _scanned_stop_epoch{0};
   std::size_t const _low_service_interval;
   std::size_t _high_turns_over_low{0};
   std::size_t _low_grant_ops_left{0};
+  RequestNode* _low_grant_node{nullptr};
+  RequestNode* _low_in_progress_node{nullptr};
+  RequestNode* _low_pass_blocker{nullptr};
   std::uint64_t _requests_started{0};
   std::uint64_t _bytes_submitted{0};
   std::uint64_t _direct_ops{0};
@@ -910,7 +1009,7 @@ IoUringReactor::IoUringReactor(ReactorConfig config,
     _on_exit{on_exit},
     _slices_per_pass{effective_slices_per_pass(config.slices_per_pass)},
     _low_service_quantum{std::min(_slices_per_pass, max_slices_per_pass)},
-    _rotation_quantum{std::max(_slices_per_pass, min_rotation_quantum)}
+    _rotation_quantum{std::max(_low_service_quantum, min_rotation_quantum)}
 {
 }
 
@@ -939,6 +1038,9 @@ IoUringReactor::Gauges IoUringReactor::take_gauges() noexcept
 
 void IoUringReactor::start()
 {
+  // Keep the promise here until the thread actually starts. If launching fails, destroy all
+  // futures first so abandoning the promise cannot allocate a broken_promise during OOM unwind.
+  std::optional<std::promise<void>> startup;
   std::shared_future<void> ring_ready;
   {
     std::lock_guard lock(_lifecycle_mutex);
@@ -950,29 +1052,40 @@ void IoUringReactor::start()
     } else {
       FileDescriptor wake_fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
       if (!wake_fd) {
-        throw std::system_error(errno, std::generic_category(), "io_uring reactor: eventfd");
+        int const error = errno;
+        throw std::system_error(error, std::generic_category(), "io_uring reactor: eventfd");
       }
-      _wake_fd = std::move(wake_fd);
-      std::promise<void> ready;
-      ring_ready       = ready.get_future().share();
-      _ready_future    = ring_ready;
-      _started         = true;
+      // Allocate all startup control state before publishing `_wake_fd` / `_started` so an OOM
+      // leaves the reactor cleanly unstarted with no leaked descriptor.
+      auto ready_future = startup.emplace().get_future().share();
+      std::stop_source stop_source;
+
+      _wake_fd         = std::move(wake_fd);
+      ring_ready       = ready_future;
+      _ready_future    = std::move(ready_future);
+      _stop_source     = std::move(stop_source);
       _rejection_error = nullptr;
-      _stop_source     = std::stop_source{};
+      _started         = true;
       try {
-        _worker =
-          std::jthread([this, ready = std::move(ready)](
-                         std::stop_token stop_token) mutable { worker_loop(stop_token, ready); },
-                       _stop_source.get_token());
+        _worker = std::jthread(
+          [this, &startup](std::stop_token stop_token) {
+            // start() waits on ring_ready, so the move precedes destruction of its stack frame.
+            auto ready = std::move(*startup);
+            worker_loop(stop_token, ready);
+          },
+          _stop_source.get_token());
       } catch (...) {
         _started      = false;
         _ready_future = {};
+        _stop_source  = std::stop_source{std::nostopstate};
         _wake_fd      = FileDescriptor{};
         throw;
       }
       if (!_name.empty()) {
-        std::ignore = ::pthread_setname_np(_worker.native_handle(),
-                                           _name.substr(0, max_thread_name_length).c_str());
+        std::array<char, max_thread_name_length + 1> thread_name{};
+        auto const len = std::min(_name.size(), max_thread_name_length);
+        std::copy_n(_name.data(), len, thread_name.data());
+        std::ignore = ::pthread_setname_np(_worker.native_handle(), thread_name.data());
       }
     }
   }
@@ -995,15 +1108,18 @@ void IoUringReactor::start()
   }
 }
 
-void IoUringReactor::signal_wake_fd() noexcept
+bool IoUringReactor::signal_wake_fd() noexcept
 {
   int const fd = _wake_fd.get();
-  if (fd >= 0) {
-    std::uint64_t const one = 1;
-    for (;;) {
-      auto const rc = ::write(fd, &one, sizeof(one));
-      if (rc >= 0 || errno != EINTR) break;
-    }
+  if (fd < 0) return true;
+  std::uint64_t const one = 1;
+  for (;;) {
+    auto const rc = ::write(fd, &one, sizeof(one));
+    if (rc >= 0) return true;
+    int const error = errno;
+    if (error == EINTR) continue;
+    // EAGAIN on a non-blocking eventfd means the counter is already saturated and POLLIN is ready.
+    return error == EAGAIN || error == EWOULDBLOCK;
   }
 }
 
@@ -1015,16 +1131,22 @@ void IoUringReactor::notify_worker_for_work() noexcept
   if (_wake.load(std::memory_order_seq_cst) == expected &&
       _wake.compare_exchange_strong(
         expected, wake_awake, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-    signal_wake_fd();
+    if (!signal_wake_fd()) {
+      // Restore the previous sleeping state if `write(eventfd)` failed (e.g. thread-scoped seccomp
+      // EPERM) so a permitted caller can still wake the sleeping worker.
+      std::uint32_t awake = wake_awake;
+      _wake.compare_exchange_strong(
+        awake, wake_sleeping_has_slots, std::memory_order_acq_rel, std::memory_order_relaxed);
+    }
   }
 }
 
 void IoUringReactor::notify_worker_if_sleeping() noexcept
 {
-  if (_wake.load(std::memory_order_seq_cst) != wake_awake &&
-      _wake.exchange(wake_awake, std::memory_order_acq_rel) != wake_awake) {
-    signal_wake_fd();
-  }
+  // Observe without modifying `_wake` so `wake_sleeping_full` remains exclusively written by the
+  // worker thread; otherwise a failed `write(eventfd)` restoring a stale `wake_sleeping_full` could
+  // mask a later `wake_sleeping_has_slots` from a healthy `enqueue()` (ABA).
+  if (_wake.load(std::memory_order_seq_cst) != wake_awake) { std::ignore = signal_wake_fd(); }
 }
 
 void IoUringReactor::close_admission_locked(std::exception_ptr fatal_error) noexcept
@@ -1034,7 +1156,10 @@ void IoUringReactor::close_admission_locked(std::exception_ptr fatal_error) noex
     assert(_closed_drain == nullptr && "admission can only close from open once");
     _closed_drain = stranded;
   }
-  notify_worker_if_sleeping();
+  // Unconditionally signal `eventfd` on shutdown/fatal close so a healthy caller never skips
+  // waking the worker even if an earlier restricted thread cleared `_wake` before failing `write`.
+  _wake.store(wake_awake, std::memory_order_seq_cst);
+  std::ignore = signal_wake_fd();
 }
 
 void IoUringReactor::reject_closed(RequestNode* request) noexcept
@@ -1127,7 +1252,11 @@ void IoUringReactor::enqueue(RequestNode* request) noexcept
     return;
   }
   if (_stop_epoch.load(std::memory_order_seq_cst) != stop_epoch_before) {
-    wake();
+    // A real stop raced with `try_push()`; wake even a saturated worker so `drain_incoming()`
+    // intercepts this node without bumping `_stop_epoch` (which would cascade into concurrent
+    // producers and trigger repeated full `_local_*` cancel sweeps).
+    _saturated_wake_epoch.fetch_add(1, std::memory_order_seq_cst);
+    notify_worker_if_sleeping();
   } else {
     notify_worker_for_work();
   }

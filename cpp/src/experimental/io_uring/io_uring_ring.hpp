@@ -6,6 +6,7 @@
 
 #include <liburing.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -42,6 +43,26 @@ class IoUringRing {
 
   [[nodiscard]] unsigned cq_ready() const noexcept { return io_uring_cq_ready(&_ring); }
 
+  [[nodiscard]] bool defers_taskwork() const noexcept
+  {
+#ifdef IORING_SETUP_DEFER_TASKRUN
+    return (_ring.flags & IORING_SETUP_DEFER_TASKRUN) != 0U;
+#else
+    return false;
+#endif
+  }
+
+  /// True when the kernel has pending deferred taskwork or CQ overflow awaiting `GETEVENTS`.
+  [[nodiscard]] bool has_pending_taskwork() const noexcept
+  {
+#if defined(IORING_SQ_TASKRUN)
+    return (std::atomic_ref<unsigned>{*_ring.sq.kflags}.load(std::memory_order_relaxed) &
+            (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN)) != 0U;
+#else
+    return io_uring_cq_has_overflow(&_ring);
+#endif
+  }
+
   void seen(io_uring_cqe* cqe) noexcept { io_uring_cqe_seen(&_ring, cqe); }
 
   /// Count each accepted prefix, stopping before any further submit on shutdown. Returns errno.
@@ -49,6 +70,8 @@ class IoUringRing {
                            std::size_t& inflight,
                            std::stop_token const& stop_token) noexcept;
 
+  /// Best-effort zero-timeout cancellation of in-flight requests. Returns a non-negative count of
+  /// canceled requests (`>= 0`) or negative `-errno` directly from `io_uring_register_sync_cancel`.
   [[nodiscard]] int cancel_all_sync() noexcept;
 
   /// Ensure a `POLLIN` poll SQE on @p wake_fd is armed (with @p wake_udata) and wait until at

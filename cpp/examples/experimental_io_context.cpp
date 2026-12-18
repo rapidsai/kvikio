@@ -31,7 +31,8 @@ int main()
   }
   auto dir_template = (tmp_root / "kvikio_experimental_example.XXXXXX").string();
   if (::mkdtemp(dir_template.data()) == nullptr) {
-    std::cerr << "Failed to create temporary directory: " << std::generic_category().message(errno)
+    int const error = errno;
+    std::cerr << "Failed to create temporary directory: " << std::generic_category().message(error)
               << '\n';
     return 1;
   }

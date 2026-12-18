@@ -111,7 +111,7 @@ class IoUringReactor {
   class Worker;
 
   void worker_loop(std::stop_token const& stop_token, std::promise<void>& ready);
-  void signal_wake_fd() noexcept;
+  [[nodiscard]] bool signal_wake_fd() noexcept;
   void notify_worker_for_work() noexcept;
   void notify_worker_if_sleeping() noexcept;
   void close_admission_locked(std::exception_ptr fatal_error) noexcept;
@@ -125,7 +125,7 @@ class IoUringReactor {
   std::size_t _slices_per_pass{1};
   /// Ops a low request granted service expands before it can be parked again.
   std::size_t _low_service_quantum{1};
-  /// Ops a front request expands before rotating to the back when another request waits.
+  /// Ops a front high-priority request expands before rotating to the back when another waits.
   std::size_t _rotation_quantum{8};
 
   // Hot enqueue/routing cache line: updated together on enqueue, read together on routing.
@@ -136,8 +136,11 @@ class IoUringReactor {
   // paired with `_wake_fd` (`eventfd`) armed via `IORING_OP_POLL_ADD` on the ring. Producers take
   // a read-only fast path while busy (0) and skip `eventfd` when saturated (2), while stop/cancel
   // bumps `_stop_epoch` (Dekker-paired with worker sleep) and wakes from both states (1 and 2).
+  // `_saturated_wake_epoch` shares this cache line for `enqueue()` race follow-up wakeups so
+  // concurrent producers never cascade `_stop_epoch` bumps or trigger redundant full cancel scans.
   alignas(64) std::atomic<std::uint32_t> _wake{0};
   std::atomic<std::uint64_t> _stop_epoch{0};
+  std::atomic<std::uint64_t> _saturated_wake_epoch{0};
 
   // Worker-written diagnostic gauges and cold-path lifecycle state.
   alignas(64) std::atomic<std::uint32_t> _gauge_inflight{0};
@@ -150,7 +153,7 @@ class IoUringReactor {
   std::atomic<std::uint64_t> _gauge_low_service_grants{0};
 
   FileDescriptor _wake_fd;
-  std::stop_source _stop_source;
+  std::stop_source _stop_source{std::nostopstate};
   std::jthread _worker;
   /// Published by `worker_loop` on entry and cleared after `_on_exit->worker_exited()` returns so
   /// `on_worker_thread()` never races `_worker` assignment or `join()`.
