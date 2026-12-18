@@ -185,6 +185,20 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     -L '^experimental_io$' \
     -E '^IO_ALLOC_TEST$'
 
+# Keep this build last. Remove only liburing from the disposable CI environment without
+# re-solving the other dependencies or relying on cached channel metadata.
+rapids-logger "Remove liburing and check that the toolchain can no longer find it"
+# conda remove reactivates the environment. CUDA activation hooks can read unset variables.
+set +u
+conda remove --yes --offline --force-remove liburing
+set -u
+if pkg-config --exists liburing ||
+  "${CXX}" -E -x c++ -include liburing.h /dev/null &>/dev/null ||
+  "${CXX}" -x c++ - -luring -o /dev/null <<< 'int main() {}' 2>/dev/null; then
+  echo "ERROR: liburing is still available to the experimental-only build." >&2
+  exit 1
+fi
+
 rapids-logger "Build and test experimental API without io_uring support"
 cmake -S cpp -B cpp/build-exp-only -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
