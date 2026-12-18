@@ -52,3 +52,24 @@ install(
   DESTINATION ${TEST_INSTALL_PATH}
   EXCLUDE_FROM_ALL
 )
+
+if(_kvikio_build_experimental_io)
+  # Example: experimental_io_context
+  add_executable(EXPERIMENTAL_IO_CONTEXT_EXAMPLE experimental_io_context.cpp)
+  set_target_properties(
+    EXPERIMENTAL_IO_CONTEXT_EXAMPLE
+    PROPERTIES INSTALL_RPATH "\$ORIGIN/../../../lib"
+               CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+  )
+  target_link_libraries(EXPERIMENTAL_IO_CONTEXT_EXAMPLE PRIVATE kvikio::kvikio)
+  target_compile_options(
+    EXPERIMENTAL_IO_CONTEXT_EXAMPLE PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
+  )
+  install(
+    TARGETS EXPERIMENTAL_IO_CONTEXT_EXAMPLE
+    COMPONENT testing
+    DESTINATION ${TEST_INSTALL_PATH}
+    EXCLUDE_FROM_ALL
+  )
+endif()
