@@ -309,9 +309,14 @@ class BasicSender {
     {
       auto* const op = active_op();
       if (op == nullptr) {
-        stdexec::set_error(
-          std::move(_receiver),
-          std::make_exception_ptr(std::logic_error("kvikio: cannot start a moved-from sender")));
+        std::exception_ptr error;
+        try {
+          error =
+            std::make_exception_ptr(std::logic_error("kvikio: cannot start a moved-from sender"));
+        } catch (...) {
+          error = std::current_exception();
+        }
+        stdexec::set_error(std::move(_receiver), std::move(error));
         return;
       }
       this->notify = &Operation::on_notify;

@@ -49,18 +49,20 @@ class IntrusiveMpscQueue {
     return State::NON_EMPTY;
   }
 
-  /// Lock-free MPSC push (`seq_cst` on success). Returns false when closed, leaving @p node
-  /// untouched.
+  /// Lock-free MPSC push (`seq_cst` on success). Requires @p node->next to be initialized; returns
+  /// false when closed, leaving @p node untouched.
   [[nodiscard]] bool try_push(Node* node) noexcept
   {
     assert(node != nullptr);
     auto head = _head.load(std::memory_order_relaxed);
     if (head == closed_tag) return false;
+    Node* const saved_next = node->next;
     _count.fetch_add(1, std::memory_order_relaxed);
     auto const node_raw = reinterpret_cast<std::uintptr_t>(node);
     assert((node_raw & std::uintptr_t{1}) == 0);
     for (;;) {
       if (head == closed_tag) {
+        node->next = saved_next;
         _count.fetch_sub(1, std::memory_order_relaxed);
         return false;
       }

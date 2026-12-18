@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -255,6 +256,7 @@ TEST(IoRequestConcurrencyTest, concurrent_push_callback_preserves_every_chunk_be
   kd::SliceObserver* observer = nullptr;
   std::span<kx::ReadSlice const> active_slices;
   std::size_t current_round = 0;
+  bool stop_early           = false;
 
   std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_producers + 1)};
   std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_producers + 1)};
@@ -278,9 +280,21 @@ TEST(IoRequestConcurrencyTest, concurrent_push_callback_preserves_every_chunk_be
         }
         request->on_complete();
         end_barrier.arrive_and_wait();
+        if (stop_early) { break; }
       }
     });
   }
+
+  struct Failure {
+    std::size_t round{0};
+    bool timed_out{false};
+    int notifications{0};
+    kd::Outcome result{kd::Outcome::PENDING};
+    std::optional<std::size_t> value{};
+    std::size_t bad_payloads{0};
+    std::optional<std::pair<std::size_t, int>> chunk_mismatch{};
+  };
+  std::optional<Failure> first_failure;
 
   for (std::size_t round = 0; round < num_rounds; ++round) {
     current_round        = round;
@@ -308,21 +322,71 @@ TEST(IoRequestConcurrencyTest, concurrent_push_callback_preserves_every_chunk_be
 
     start_barrier.arrive_and_wait();
 
-    ASSERT_TRUE(waiter.wait_once()) << "lost completion in round " << round;
-    EXPECT_EQ(waiter.notifications.load(std::memory_order_acquire), 1);
-    ASSERT_EQ(waiter.result, kd::Outcome::VALUE);
-    EXPECT_EQ(*waiter.value, total_bytes);
-    EXPECT_EQ(callback_state.bad_payloads.load(std::memory_order_relaxed), 0);
-    for (std::size_t i = 0; i < total_chunks; ++i) {
-      EXPECT_EQ(callback_state.counts[i].load(std::memory_order_relaxed), 1)
-        << "chunk " << i << " count mismatch in round " << round;
+    if (first_failure.has_value()) {
+      stop_early = true;
+    } else if (!waiter.wait_once()) {
+      Failure fail{};
+      fail.round     = round;
+      fail.timed_out = true;
+      first_failure.emplace(fail);
+      stop_early = true;
+    } else {
+      auto const notifications = waiter.notifications.load(std::memory_order_acquire);
+      auto const result        = waiter.result;
+      auto const value         = waiter.value;
+      auto const bad_payloads  = callback_state.bad_payloads.load(std::memory_order_relaxed);
+      std::optional<std::pair<std::size_t, int>> chunk_mismatch;
+      for (std::size_t i = 0; i < total_chunks; ++i) {
+        auto const count = callback_state.counts[i].load(std::memory_order_relaxed);
+        if (count != 1) {
+          chunk_mismatch.emplace(i, count);
+          break;
+        }
+      }
+      if (notifications != 1 || result != kd::Outcome::VALUE || !value.has_value() ||
+          *value != total_bytes || bad_payloads != 0 || chunk_mismatch.has_value()) {
+        Failure fail{};
+        fail.round          = round;
+        fail.notifications  = notifications;
+        fail.result         = result;
+        fail.value          = value;
+        fail.bad_payloads   = bad_payloads;
+        fail.chunk_mismatch = chunk_mismatch;
+        first_failure.emplace(fail);
+        stop_early = true;
+      }
     }
 
     end_barrier.arrive_and_wait();
+    if (stop_early) { break; }
+
+    auto const final_notifications = waiter.notifications.load(std::memory_order_acquire);
+    if (final_notifications != 1) {
+      Failure fail{};
+      fail.round         = round;
+      fail.notifications = final_notifications;
+      fail.result        = waiter.result;
+      fail.value         = waiter.value;
+      first_failure.emplace(fail);
+    }
   }
 
   for (auto& producer : producers) {
     producer.join();
+  }
+
+  if (first_failure.has_value()) {
+    auto const& fail = *first_failure;
+    ASSERT_FALSE(fail.timed_out) << "lost completion in round " << fail.round;
+    EXPECT_EQ(fail.notifications, 1) << "round " << fail.round;
+    ASSERT_EQ(fail.result, kd::Outcome::VALUE) << "round " << fail.round;
+    ASSERT_TRUE(fail.value.has_value()) << "round " << fail.round;
+    EXPECT_EQ(*fail.value, total_bytes) << "round " << fail.round;
+    EXPECT_EQ(fail.bad_payloads, 0) << "round " << fail.round;
+    if (fail.chunk_mismatch.has_value()) {
+      EXPECT_EQ(fail.chunk_mismatch->second, 1)
+        << "chunk " << fail.chunk_mismatch->first << " count mismatch in round " << fail.round;
+    }
   }
 }
 
@@ -391,14 +455,22 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
 
     stdexec::inplace_stop_source stop_source;
     active_stop_source = &stop_source;
-    auto op =
-      kvikio::test::start_with_stop(kx::BytesSender{std::move(desc)}, stop_source.get_token());
+    // Only the barrier participants can touch this operation. Own it directly so a lost
+    // notification cannot block in ~Started() before the workers are joined.
+    auto state = std::make_shared<kvikio::test::SharedOutcome<std::size_t>>();
+    auto op    = stdexec::connect(
+      kx::BytesSender{std::move(desc)},
+      kvikio::test::StoppableTestReceiver<std::size_t>{state, stop_source.get_token()});
+    stdexec::start(op);
     request       = transport.last_owner;
     active_slices = transport.last_slices;
 
     start_barrier.arrive_and_wait();
 
-    auto const outcome = op.wait(wait_timeout);
+    std::unique_lock lock(state->mutex);
+    state->cv.wait_for(lock, wait_timeout, [&] { return state->done.load(); });
+    auto const outcome = state->result;
+    lock.unlock();
     bool const round_ok =
       outcome.ready() &&
       (((round % 2) == 0)
@@ -424,7 +496,7 @@ TEST(IoRequestConcurrencyTest, stop_token_racing_completion_and_error_is_race_fr
     if ((round % 2) == 0) {
       EXPECT_TRUE(outcome.succeeded() || outcome.stopped())
         << "round " << round << ": " << outcome.what();
-      if (outcome.succeeded()) { EXPECT_EQ(*outcome.value, total_bytes) << "round " << round; }
+      if (outcome.succeeded()) { EXPECT_EQ(outcome.value, total_bytes) << "round " << round; }
     } else {
       EXPECT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR)
         << "round " << round << ": " << outcome.what();
@@ -458,6 +530,7 @@ TEST(IoRequestConcurrencyTest, concurrent_report_error_from_many_workers_preserv
 
   CaptureTransport transport;
   kd::RequestCore* request = nullptr;
+  bool stop_early          = false;
 
   std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
   std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
@@ -469,9 +542,20 @@ TEST(IoRequestConcurrencyTest, concurrent_report_error_from_many_workers_preserv
         start_barrier.arrive_and_wait();
         request->report_error(std::make_error_code(injected[worker]));
         end_barrier.arrive_and_wait();
+        if (stop_early) { break; }
       }
     });
   }
+
+  struct Failure {
+    std::size_t round{0};
+    bool timed_out{false};
+    int notifications{0};
+    kd::Outcome result{kd::Outcome::PENDING};
+    std::error_code code{};
+    std::size_t wakes{0};
+  };
+  std::optional<Failure> first_failure;
 
   for (std::size_t round = 0; round < num_rounds; ++round) {
     auto desc =
@@ -484,18 +568,60 @@ TEST(IoRequestConcurrencyTest, concurrent_report_error_from_many_workers_preserv
 
     start_barrier.arrive_and_wait();
 
-    ASSERT_TRUE(waiter.wait_once());
-    EXPECT_EQ(waiter.notifications.load(std::memory_order_acquire), 1);
-    ASSERT_EQ(waiter.result, kd::Outcome::ERROR);
-    auto const code = extract_error_code(waiter.error);
-    EXPECT_TRUE(valid_codes.contains(code)) << code.message();
-    EXPECT_LE(transport.wake_count.exchange(0), 1);
+    if (first_failure.has_value()) {
+      stop_early = true;
+    } else if (!waiter.wait_once()) {
+      Failure fail{};
+      fail.round     = round;
+      fail.timed_out = true;
+      first_failure.emplace(fail);
+      stop_early = true;
+    } else {
+      auto const notifications = waiter.notifications.load(std::memory_order_acquire);
+      auto const result        = waiter.result;
+      auto const code =
+        result == kd::Outcome::ERROR ? extract_error_code(waiter.error) : std::error_code{};
+      if (notifications != 1 || result != kd::Outcome::ERROR || !valid_codes.contains(code)) {
+        Failure fail{};
+        fail.round         = round;
+        fail.notifications = notifications;
+        fail.result        = result;
+        fail.code          = code;
+        first_failure.emplace(fail);
+        stop_early = true;
+      }
+    }
 
     end_barrier.arrive_and_wait();
+    if (stop_early) { break; }
+
+    // Safe after `end_barrier`: every worker has finished `report_error()` for this round. Do not
+    // write `stop_early` here while workers are still reading it after `end_barrier`.
+    auto const final_notifications = waiter.notifications.load(std::memory_order_acquire);
+    auto const wakes               = transport.wake_count.exchange(0, std::memory_order_relaxed);
+    if (final_notifications != 1 || wakes > 1) {
+      Failure fail{};
+      fail.round         = round;
+      fail.notifications = final_notifications;
+      fail.result        = waiter.result;
+      fail.code          = extract_error_code(waiter.error);
+      fail.wakes         = wakes;
+      first_failure.emplace(fail);
+    }
   }
 
   for (auto& thread : threads) {
     thread.join();
+  }
+
+  if (first_failure.has_value()) {
+    auto const& fail = *first_failure;
+    ASSERT_FALSE(fail.timed_out) << "lost completion in round " << fail.round;
+    EXPECT_EQ(fail.notifications, 1) << "round " << fail.round;
+    ASSERT_EQ(fail.result, kd::Outcome::ERROR) << "round " << fail.round;
+    EXPECT_TRUE(valid_codes.contains(fail.code))
+      << "round " << fail.round << ": " << fail.code.message();
+    EXPECT_LE(fail.wakes, 1) << "round " << fail.round;
   }
 }
 
@@ -520,6 +646,7 @@ TEST(IoRequestConcurrencyTest, add_tasks_expansion_and_settle_release_sequence_s
   CaptureTransport transport;
   kd::RequestCore* request  = nullptr;
   std::size_t current_round = 0;
+  bool stop_early           = false;
 
   std::barrier start_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
   std::barrier end_barrier{static_cast<std::ptrdiff_t>(num_workers + 1)};
@@ -538,9 +665,20 @@ TEST(IoRequestConcurrencyTest, add_tasks_expansion_and_settle_release_sequence_s
           request->on_complete();
         }
         end_barrier.arrive_and_wait();
+        if (stop_early) { break; }
       }
     });
   }
+
+  struct Failure {
+    std::size_t round{0};
+    bool timed_out{false};
+    int notifications{0};
+    kd::Outcome result{kd::Outcome::PENDING};
+    std::optional<std::size_t> value{};
+    std::optional<std::pair<std::size_t, std::uint64_t>> slot_mismatch{};
+  };
+  std::optional<Failure> first_failure;
 
   for (std::size_t round = 0; round < num_rounds; ++round) {
     current_round = round;
@@ -555,19 +693,68 @@ TEST(IoRequestConcurrencyTest, add_tasks_expansion_and_settle_release_sequence_s
 
     start_barrier.arrive_and_wait();
 
-    ASSERT_TRUE(waiter.wait_once()) << "lost completion in round " << round;
-    ASSERT_EQ(waiter.result, kd::Outcome::VALUE);
-    EXPECT_EQ(*waiter.value, total_bytes);
-    for (std::size_t slot = 0; slot < total_subtasks; ++slot) {
-      EXPECT_EQ(buffers[slot], payload_word(round, slot, 0))
-        << "missing release-sequence visibility for slot " << slot << " in round " << round;
+    if (first_failure.has_value()) {
+      stop_early = true;
+    } else if (!waiter.wait_once()) {
+      Failure fail{};
+      fail.round     = round;
+      fail.timed_out = true;
+      first_failure.emplace(fail);
+      stop_early = true;
+    } else {
+      auto const notifications = waiter.notifications.load(std::memory_order_acquire);
+      auto const result        = waiter.result;
+      auto const value         = waiter.value;
+      std::optional<std::pair<std::size_t, std::uint64_t>> slot_mismatch;
+      for (std::size_t slot = 0; slot < total_subtasks; ++slot) {
+        if (buffers[slot] != payload_word(round, slot, 0)) {
+          slot_mismatch.emplace(slot, buffers[slot]);
+          break;
+        }
+      }
+      if (notifications != 1 || result != kd::Outcome::VALUE || !value.has_value() ||
+          *value != total_bytes || slot_mismatch.has_value()) {
+        Failure fail{};
+        fail.round         = round;
+        fail.notifications = notifications;
+        fail.result        = result;
+        fail.value         = value;
+        fail.slot_mismatch = slot_mismatch;
+        first_failure.emplace(fail);
+        stop_early = true;
+      }
     }
 
     end_barrier.arrive_and_wait();
+    if (stop_early) { break; }
+
+    auto const final_notifications = waiter.notifications.load(std::memory_order_acquire);
+    if (final_notifications != 1) {
+      Failure fail{};
+      fail.round         = round;
+      fail.notifications = final_notifications;
+      fail.result        = waiter.result;
+      fail.value         = waiter.value;
+      first_failure.emplace(fail);
+    }
   }
 
   for (auto& worker : workers) {
     worker.join();
+  }
+
+  if (first_failure.has_value()) {
+    auto const& fail = *first_failure;
+    ASSERT_FALSE(fail.timed_out) << "lost completion in round " << fail.round;
+    EXPECT_EQ(fail.notifications, 1) << "round " << fail.round;
+    ASSERT_EQ(fail.result, kd::Outcome::VALUE) << "round " << fail.round;
+    ASSERT_TRUE(fail.value.has_value()) << "round " << fail.round;
+    EXPECT_EQ(*fail.value, total_bytes) << "round " << fail.round;
+    if (fail.slot_mismatch.has_value()) {
+      EXPECT_EQ(fail.slot_mismatch->second, payload_word(fail.round, fail.slot_mismatch->first, 0))
+        << "missing release-sequence visibility for slot " << fail.slot_mismatch->first
+        << " in round " << fail.round;
+    }
   }
 }
 
@@ -782,6 +969,34 @@ TEST(IntrusiveMpscQueueTest, fifo_order_and_idempotent_close)
   EXPECT_EQ(queue.size_approx(), 0);
 }
 
+TEST(IntrusiveMpscQueueTest, close_between_link_and_publish_restores_original_link)
+{
+  // Intercept the tentative link write to force close() before the first CAS.
+  struct Node {
+    struct Link {
+      Node* value{};
+      kd::IntrusiveMpscQueue<Node>* close_on_write{};
+
+      operator Node*() const noexcept { return value; }
+      void operator=(Node* next) noexcept
+      {
+        value = next;
+        if (auto* queue = std::exchange(close_on_write, nullptr)) { (void)queue->close(); }
+      }
+    } next;
+  };
+
+  kd::IntrusiveMpscQueue<Node> queue;
+  queue.open();
+  Node node{};
+  node.next.value          = &node;
+  node.next.close_on_write = &queue;
+  EXPECT_FALSE(queue.try_push(&node));
+  EXPECT_FALSE(queue.is_open());
+  EXPECT_EQ(node.next.value, &node);
+  EXPECT_EQ(queue.size_approx(), 0);
+}
+
 TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stress)
 {
   constexpr std::size_t num_rounds         = 200;
@@ -810,6 +1025,7 @@ TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stres
     std::atomic<std::size_t> order_errors{0};
     std::atomic<std::size_t> payload_errors{0};
     std::atomic<std::size_t> duplicate_errors{0};
+    std::atomic<std::size_t> rejected_next_errors{0};
     std::atomic<std::size_t> producers_done{0};
 
     bool const race_close = (round % 2) == 1;
@@ -865,7 +1081,7 @@ TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stres
         start_barrier.arrive_and_wait();
         for (std::size_t seq = 0; seq < nodes_per_producer; ++seq) {
           auto& node    = nodes[prod_idx * nodes_per_producer + seq];
-          node.next     = nullptr;
+          node.next     = &node;
           node.producer = prod_idx;
           node.seq      = seq;
           node.payload  = payload_word(round, prod_idx, seq);
@@ -873,6 +1089,9 @@ TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stres
             accepted.fetch_add(1, std::memory_order_relaxed);
             notify_if_sleeping();
           } else {
+            if (node.next != &node) {
+              rejected_next_errors.fetch_add(1, std::memory_order_relaxed);
+            }
             rejected.fetch_add(1, std::memory_order_relaxed);
           }
         }
@@ -889,7 +1108,12 @@ TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stres
         std::this_thread::yield();
       }
     } else if ((round % 4) == 3) {
-      std::this_thread::yield();
+      // Vary the close point to increase the chance of racing an active producer.
+      auto const target = std::size_t{1} + (round % (total_nodes / 2));
+      while (accepted.load(std::memory_order_relaxed) < target &&
+             producers_done.load(std::memory_order_acquire) < num_producers) {
+        std::this_thread::yield();
+      }
     }
     auto* stranded = queue.close();
     notify_if_sleeping();
@@ -908,6 +1132,7 @@ TEST(IntrusiveMpscQueueTest, concurrent_push_drain_close_and_dekker_wakeup_stres
     ASSERT_EQ(order_errors.load(), 0) << "round " << round;
     ASSERT_EQ(payload_errors.load(), 0) << "round " << round;
     ASSERT_EQ(duplicate_errors.load(), 0) << "round " << round;
+    ASSERT_EQ(rejected_next_errors.load(), 0) << "round " << round;
     ASSERT_EQ(accepted.load() + rejected.load(), total_nodes) << "round " << round;
     ASSERT_EQ(drained_count.load() + stranded_count.load(), accepted.load()) << "round " << round;
     ASSERT_EQ(queue.size_approx(), 0) << "round " << round;
