@@ -67,14 +67,16 @@ class LocalFile final : public ObjectImpl {
   [[nodiscard]] static std::shared_ptr<LocalFile const> open_read(std::string_view path,
                                                                   bool use_direct_io);
 
-  /// Test-only overload allowing callers to override `DirectIoAlignment` or inject @p reopen_hook
-  /// right before reopening the `O_DIRECT` descriptor to deterministically exercise rename races.
+  /// Test-only overload allowing callers to override `DirectIoAlignment`, inject @p reopen_hook
+  /// right before reopening the `O_DIRECT` descriptor to deterministically exercise rename races,
+  /// or set @p bypass_procfs to force the pathname fallback even when `/proc` is mounted.
   [[nodiscard]] static std::shared_ptr<LocalFile const> open_read_for_testing(
     std::string_view path,
     bool use_direct_io,
     std::optional<DirectIoAlignment> alignment_override = std::nullopt,
     void (*reopen_hook)(void*)                          = nullptr,
-    void* reopen_hook_arg                               = nullptr);
+    void* reopen_hook_arg                               = nullptr,
+    bool bypass_procfs                                  = false);
 
   LocalFile(std::string path,
             FileDescriptor buffered_fd,

@@ -152,14 +152,28 @@ TEST(LocalFileTest, query_direct_io_alignment_falls_back_on_error_and_reports_va
 TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
 {
   PatternFile const file{2 * block};
+  // TMPDIR may be relative or contain bytes that must be escaped in a file URI.
+  auto const path      = std::filesystem::absolute(file.path()).string();
+  constexpr char hex[] = "0123456789ABCDEF";
+  std::string encoded;
+  for (unsigned char const byte : path) {
+    if (byte == '/') {
+      encoded += '/';
+    } else {
+      encoded += '%';
+      encoded += hex[byte >> 4];
+      encoded += hex[byte & 15];
+    }
+  }
   auto const bare      = kd::LocalFile::open_read(file.path(), true);
-  auto const uri       = kd::LocalFile::open_read("file://" + file.path(), false);
-  auto const localhost = kd::LocalFile::open_read("file://localhost" + file.path(), false);
+  auto const uri       = kd::LocalFile::open_read("file://" + encoded, false);
+  auto const localhost = kd::LocalFile::open_read("file://localhost" + encoded, false);
 
   EXPECT_EQ(bare->size(), 2 * block);
   EXPECT_FALSE(bare->writable());
   EXPECT_GE(bare->buffered_fd(), 0);
   EXPECT_EQ(uri->direct_io_fd(), -1);
+  EXPECT_EQ(uri->path(), path);
   EXPECT_EQ(bare->identity(), uri->identity());
   EXPECT_EQ(bare->identity(), localhost->identity());
   expect_regular_read_flags(*bare);
@@ -167,13 +181,13 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
 
   // Reject malformed file URIs, remote authority, directories, FIFOs, and missing paths.
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://example.com" + file.path(), false); },
+    [&] { (void)kd::LocalFile::open_read("file://example.com" + encoded, false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://" + file.path() + "?q=1", false); },
+    [&] { (void)kd::LocalFile::open_read("file://" + encoded + "?q=1", false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
-    [&] { (void)kd::LocalFile::open_read("file://" + file.path() + "#frag", false); },
+    [&] { (void)kd::LocalFile::open_read("file://" + encoded + "#frag", false); },
     std::errc::invalid_argument));
   EXPECT_TRUE(kvikio::test::throws_system_error(
     [] { (void)kd::LocalFile::open_read("file:relative/path", false); },
@@ -204,10 +218,11 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
     std::filesystem::path target;
     std::filesystem::path replacement;
     int calls{0};
+    int remaining_replacements{2};
     bool ok{true};
   };
   auto const base = dir / ("kvikio_rename_race_" + std::to_string(::getpid()));
-  ReplaceState state{base.string() + ".a", base.string() + ".b", 0, true};
+  ReplaceState state{base.string() + ".a", base.string() + ".b", 0, 2, true};
   kvikio::detail::ScopeExit cleanup([&] {
     std::error_code ec;
     std::filesystem::remove(state.target, ec);
@@ -218,6 +233,8 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
   auto const replace_hook = [](void* arg) {
     auto* st = static_cast<ReplaceState*>(arg);
     ++st->calls;
+    if (st->remaining_replacements <= 0) { return; }
+    --st->remaining_replacements;
     if (!write_block(st->replacement, 'b')) {
       st->ok = false;
       return;
@@ -281,6 +298,54 @@ TEST(LocalFileTest, open_read_parses_paths_and_file_uris_and_anchors_identity)
     } else {
       FAIL() << "unexpected error reopening via " << proc_path << ": " << proc_errno;
     }
+
+    // Exercise the pathname-fallback dev/ino mismatch retry and EXDEV paths (using the natural
+    // ENOENT fallback when /proc is absent, and bypass_procfs=true when /proc is mounted).
+    bool const bypass_procfs = (proc_errno != ENOENT);
+    // A stale size from the first attempt must differ from the replacement's size.
+    std::filesystem::resize_file(state.target, 2 * block);
+    struct stat pre_retry_stat{};
+    ASSERT_EQ(::stat(state.target.c_str(), &pre_retry_stat), 0);
+    ASSERT_EQ(pre_retry_stat.st_size, static_cast<off_t>(2 * block));
+    state.calls                  = 0;
+    state.remaining_replacements = 1;
+    state.ok                     = true;
+    auto const retried           = kd::LocalFile::open_read_for_testing(
+      state.target.string(), true, std::nullopt, replace_hook, &state, bypass_procfs);
+    ASSERT_TRUE(state.ok);
+    EXPECT_EQ(state.calls, 2);
+    ASSERT_GE(retried->direct_io_fd(), 0);
+    EXPECT_EQ(retried->size(), block);
+    expect_regular_read_flags(*retried);
+    struct stat retried_buffered_stat{};
+    struct stat retried_direct_stat{};
+    struct stat post_retry_path_stat{};
+    ASSERT_EQ(::fstat(retried->buffered_fd(), &retried_buffered_stat), 0);
+    ASSERT_EQ(::fstat(retried->direct_io_fd(), &retried_direct_stat), 0);
+    ASSERT_EQ(::stat(state.target.c_str(), &post_retry_path_stat), 0);
+    EXPECT_EQ(retried_buffered_stat.st_dev, retried_direct_stat.st_dev);
+    EXPECT_EQ(retried_buffered_stat.st_ino, retried_direct_stat.st_ino);
+    EXPECT_TRUE(retried_buffered_stat.st_dev != pre_retry_stat.st_dev ||
+                retried_buffered_stat.st_ino != pre_retry_stat.st_ino);
+    EXPECT_EQ(retried_buffered_stat.st_dev, post_retry_path_stat.st_dev);
+    EXPECT_EQ(retried_buffered_stat.st_ino, post_retry_path_stat.st_ino);
+    EXPECT_NE(retried->identity(), opened_direct->identity());
+    auto const post_retry_fresh = kd::LocalFile::open_read(state.target.string(), false);
+    EXPECT_EQ(retried->identity(), post_retry_fresh->identity());
+
+    if (bypass_procfs) {
+      state.calls                  = 0;
+      state.remaining_replacements = 2;
+      state.ok                     = true;
+      EXPECT_TRUE(kvikio::test::throws_system_error(
+        [&] {
+          (void)kd::LocalFile::open_read_for_testing(
+            state.target.string(), true, std::nullopt, replace_hook, &state, true);
+        },
+        std::errc::cross_device_link));
+      EXPECT_TRUE(state.ok);
+      EXPECT_EQ(state.calls, 2);
+    }
   }
 }
 
@@ -315,27 +380,36 @@ TEST(IoUringRingTest, setup_failure_seam_and_basic_ring_lifecycle)
     kd::IoUringRing ring{8};
     EXPECT_EQ(ring.cq_ready(), 0U);
 
-    io_uring_sqe* const sqe = ring.get_sqe();
+    auto* sqe = ring.get_sqe();
     ASSERT_NE(sqe, nullptr);
-    constexpr std::uint64_t tag = 0x1234ULL;
+    constexpr std::uint64_t first_tag = 0x1234ULL;
     io_uring_prep_nop(sqe);
-    io_uring_sqe_set_data64(sqe, tag);
+    io_uring_sqe_set_data64(sqe, first_tag);
 
     std::size_t inflight = 0;
     std::stop_source stop_source;
-    ASSERT_EQ(ring.submit(1, inflight, stop_source.get_token()), 0);
-    EXPECT_EQ(inflight, 1U);
-
     std::array<io_uring_cqe*, 4> cqes{};
-    unsigned count = 0;
-    while ((count = ring.peek(cqes)) == 0U) {
-      ASSERT_EQ(ring.wait_without_submit(), 0);
+    for (auto const tag : {first_tag, first_tag + 1}) {
+      ASSERT_EQ(ring.submit(1, inflight, stop_source.get_token()), 0);
+      ASSERT_EQ(inflight, 1U);
+      if (tag == first_tag) {
+        // Draining accepted work must leave the next SQE for the next explicit submit.
+        sqe = ring.get_sqe();
+        ASSERT_NE(sqe, nullptr);
+        io_uring_prep_nop(sqe);
+        io_uring_sqe_set_data64(sqe, first_tag + 1);
+      }
+      unsigned count = 0;
+      do {
+        ASSERT_EQ(ring.wait_without_submit(), 0);
+      } while ((count = ring.peek(cqes)) == 0U);
+      ASSERT_EQ(count, 1U);
+      EXPECT_EQ(cqes[0]->res, 0);
+      EXPECT_EQ(io_uring_cqe_get_data64(cqes[0]), tag);
+      ring.seen(cqes[0]);
+      --inflight;
+      EXPECT_EQ(ring.cq_ready(), 0U);
     }
-    ASSERT_EQ(count, 1U);
-    EXPECT_EQ(cqes[0]->res, 0);
-    EXPECT_EQ(io_uring_cqe_get_data64(cqes[0]), tag);
-    ring.seen(cqes[0]);
-    EXPECT_EQ(ring.cq_ready(), 0U);
 
     EXPECT_EQ(ring.run_deferred_taskwork(), 0);
     int const cancel_rc = ring.cancel_all_sync();
@@ -496,6 +570,22 @@ TEST(IoUringPlannerTest, plan_next_op_handles_direct_buffered_eof_padding_and_wi
     EXPECT_EQ(step.bytes, wide_bytes);
     EXPECT_EQ(op.iovecs.size(), chunk_count);
     EXPECT_EQ(op.chunks.count, chunk_count);
+
+    // Moving a spilled IovecVec resets the source to an empty, valid inline state.
+    auto const* const spilled = op.iovecs.data();
+    kd::IoUringOp moved_op{std::move(op)};
+    ASSERT_TRUE(op.iovecs.empty());
+    EXPECT_EQ(op.iovecs.span().size(), 0U);
+    ASSERT_EQ(moved_op.iovecs.size(), chunk_count);
+    ASSERT_EQ(moved_op.iovecs.data(), spilled);
+    EXPECT_EQ(moved_op.iovecs.back().iov_base, chunks.back().data);
+    op.iovecs.push_back(iovec{backing.data() + block, block / 2});
+    EXPECT_EQ(op.iovecs.size(), 1U);
+    moved_op = std::move(op);
+    EXPECT_TRUE(op.iovecs.empty());
+    ASSERT_EQ(moved_op.iovecs.size(), 1U);
+    EXPECT_EQ(moved_op.iovecs.front().iov_base, backing.data() + block);
+    EXPECT_EQ(moved_op.iovecs.front().iov_len, block / 2);
   }
 }
 

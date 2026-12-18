@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "experimental/local_file.hpp"
@@ -37,6 +38,25 @@ class SmallVec {
   static_assert(SpillCap >= InlineCap);
 
  public:
+  SmallVec()                           = default;
+  SmallVec(SmallVec const&)            = delete;
+  SmallVec& operator=(SmallVec const&) = delete;
+
+  SmallVec(SmallVec&& other) noexcept
+    : _inline(other._inline), _heap(std::move(other._heap)), _size(std::exchange(other._size, 0))
+  {
+  }
+
+  SmallVec& operator=(SmallVec&& other) noexcept
+  {
+    if (this != &other) {
+      _inline = other._inline;
+      _heap   = std::move(other._heap);
+      _size   = std::exchange(other._size, 0);
+    }
+    return *this;
+  }
+
   void clear() noexcept
   {
     _size = 0;

@@ -175,18 +175,24 @@ constexpr int max_open_attempts = 2;
 
 // Reopen @p fd via /proc/self/fd to avoid racing a concurrent rename; falls back to @p path if
 // procfs is unavailable. Caller still verifies matching dev/inode.
-[[nodiscard]] int reopen_local_descriptor(
-  int fd, char const* path, int flags, void (*reopen_hook)(void*), void* reopen_hook_arg) noexcept
+[[nodiscard]] int reopen_local_descriptor(int fd,
+                                          char const* path,
+                                          int flags,
+                                          void (*reopen_hook)(void*),
+                                          void* reopen_hook_arg,
+                                          bool bypass_procfs) noexcept
 {
   if (reopen_hook != nullptr) { reopen_hook(reopen_hook_arg); }
-  constexpr std::string_view prefix = "/proc/self/fd/";
-  std::array<char, prefix.size() + 16> proc_path{};
-  char* const out      = std::copy(prefix.begin(), prefix.end(), proc_path.data());
-  auto const [end, ec] = std::to_chars(out, proc_path.data() + proc_path.size() - 1, fd);
-  if (ec == std::errc{}) {
-    *end             = '\0';
-    int const direct = ::open(proc_path.data(), flags);
-    if (direct >= 0 || errno != ENOENT) return direct;
+  if (!bypass_procfs) {
+    constexpr std::string_view prefix = "/proc/self/fd/";
+    std::array<char, prefix.size() + 16> proc_path{};
+    char* const out      = std::copy(prefix.begin(), prefix.end(), proc_path.data());
+    auto const [end, ec] = std::to_chars(out, proc_path.data() + proc_path.size() - 1, fd);
+    if (ec == std::errc{}) {
+      *end             = '\0';
+      int const direct = ::open(proc_path.data(), flags);
+      if (direct >= 0 || errno != ENOENT) return direct;
+    }
   }
   return ::open(path, flags);
 }
@@ -196,9 +202,13 @@ constexpr int max_open_attempts = 2;
 void clear_nonblock(int fd, std::string const& path)
 {
   int const flags = ::fcntl(fd, F_GETFL);
-  if (flags < 0) { throw_errno(errno, "kvikio: cannot get status flags for '" + path + "'"); }
+  if (flags < 0) {
+    int const error = errno;
+    throw_errno(error, "kvikio: cannot get status flags for '" + path + "'");
+  }
   if ((flags & O_NONBLOCK) != 0 && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
-    throw_errno(errno, "kvikio: cannot clear O_NONBLOCK for '" + path + "'");
+    int const error = errno;
+    throw_errno(error, "kvikio: cannot clear O_NONBLOCK for '" + path + "'");
   }
 }
 
@@ -255,7 +265,10 @@ struct OpenedFileStat {
   }
 
   struct stat info{};
-  if (::fstat(fd, &info) != 0) { throw_errno(errno, "kvikio: cannot stat '" + path + "'"); }
+  if (::fstat(fd, &info) != 0) {
+    int const error = errno;
+    throw_errno(error, "kvikio: cannot stat '" + path + "'");
+  }
   if (!S_ISREG(info.st_mode)) {
     throw_errno(EINVAL, "kvikio: '" + path + "' is not a regular file");
   }
@@ -305,7 +318,8 @@ std::shared_ptr<LocalFile const> LocalFile::open_read_for_testing(
   bool use_direct_io,
   std::optional<DirectIoAlignment> alignment_override,
   void (*reopen_hook)(void*),
-  void* reopen_hook_arg)
+  void* reopen_hook_arg,
+  bool bypass_procfs)
 {
   auto local = strip_file_scheme(path);
   if (local.find('\0') != std::string::npos) {
@@ -315,7 +329,10 @@ std::shared_ptr<LocalFile const> LocalFile::open_read_for_testing(
     // Open with O_NONBLOCK so a FIFO without a writer does not block before the S_ISREG check;
     // cleared below via fcntl once each descriptor is verified.
     FileDescriptor buffered{::open(local.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-    if (!buffered) { throw_errno(errno, "kvikio: cannot open '" + local + "' for reading"); }
+    if (!buffered) {
+      int const error = errno;
+      throw_errno(error, "kvikio: cannot open '" + local + "' for reading");
+    }
 
     auto const file_stat = stat_opened_regular_file(buffered.get(), local);
     auto identity        = make_local_identity(file_stat);
@@ -327,16 +344,21 @@ std::shared_ptr<LocalFile const> LocalFile::open_read_for_testing(
                                                       local.c_str(),
                                                       O_RDONLY | O_DIRECT | O_CLOEXEC | O_NONBLOCK,
                                                       reopen_hook,
-                                                      reopen_hook_arg)};
+                                                      reopen_hook_arg,
+                                                      bypass_procfs)};
       if (!direct) {
         [[maybe_unused]] int const error = errno;
-        KVIKIO_LOG_WARN("kvikio: O_DIRECT unavailable for '%s': %s; using buffered I/O",
-                        local.c_str(),
-                        std::generic_category().message(error).c_str());
+        try {
+          KVIKIO_LOG_WARN("kvikio: O_DIRECT unavailable for '%s': %s; using buffered I/O",
+                          local.c_str(),
+                          std::generic_category().message(error).c_str());
+        } catch (...) {
+        }
       } else {
         struct stat direct_info{};
         if (::fstat(direct.get(), &direct_info) != 0) {
-          throw_errno(errno, "kvikio: cannot stat the O_DIRECT descriptor of '" + local + "'");
+          int const error = errno;
+          throw_errno(error, "kvikio: cannot stat the O_DIRECT descriptor of '" + local + "'");
         }
         if (static_cast<std::uint64_t>(direct_info.st_dev) != file_stat.dev ||
             static_cast<std::uint64_t>(direct_info.st_ino) != file_stat.ino) {
