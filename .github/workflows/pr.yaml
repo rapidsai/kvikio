@@ -188,7 +188,7 @@ jobs:
       pull-requests: read
     uses: rapidsai/shared-workflows/.github/workflows/checks.yaml@main
     with:
-      ignored_pr_jobs: "docs-preview"
+      ignored_pr_jobs: "docs-preview docs-upload-readthedocs"
       # Main builds seed this cache. PR merge refs can restore it but should not create
       # duplicate archives that are inaccessible to other PRs.
       pre-commit-cache-read-only: true
@@ -295,15 +295,27 @@ jobs:
       arch: "${{ matrix.arch }}"
       container_image: "rapidsai/ci-conda:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
       script: "ci/build_docs.sh"
-  docs-preview:
+      file_to_upload: docs-preview
+      artifact-name: kvikio-docs-html
+  docs-upload-readthedocs:
     needs: [docs-build]
-    if: needs.docs-build.result == 'success'
+    permissions:
+      pull-requests: read
+    secrets:
+      readthedocs-token: ${{ secrets.READTHEDOCS_TOKEN }}
+    uses: rapidsai/shared-workflows/.github/workflows/docs-upload-readthedocs.yaml@rtd-preview-url
+    with:
+      artifact-name: kvikio-docs-html
+      docs-project: kvikio
+  docs-preview:
+    needs: [docs-upload-readthedocs]
+    if: needs.docs-upload-readthedocs.result == 'success'
     permissions:
       statuses: write
-    uses: rapidsai/shared-workflows/.github/workflows/docs-preview-status.yaml@main
+    uses: rapidsai/shared-workflows/.github/workflows/docs-preview-status.yaml@rtd-preview-url
     with:
       docs-project: kvikio
-      docs-preview-urls: ${{ needs.docs-build.outputs.docs-preview-urls }}
+      docs-preview-urls: ${{ needs.docs-upload-readthedocs.outputs.docs-preview-urls }}
       sha: ${{ github.sha }}
   publish-api-docs:
     needs: [docs-build]
