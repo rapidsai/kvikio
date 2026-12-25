@@ -254,7 +254,8 @@ class UrlBuilder {
    * @brief Construct a URL builder from parsed URL components
    *
    * @param components The parsed URL components to start with
-   * @param bitmask_url_flags Optional flags for URL handling
+   * @param bitmask_url_flags Optional flags applied to each component. `CURLU_URLENCODE` is not
+   * applied to the query, because it would also encode the `=` and `&` separators.
    * @exception std::runtime_error if the components cannot be set
    */
   explicit UrlBuilder(UrlParser::UrlComponents const& components,
