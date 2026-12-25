@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <curl/curl.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -149,6 +150,23 @@ TEST(UrlTest, build_url)
        << "?" << query;
 
     EXPECT_EQ(actual_new_url, ss.str());
+  }
+
+  // Build from components with URL flags
+  {
+    kvikio::detail::UrlParser::UrlComponents components;
+    components.scheme = "s3";
+    components.host   = "my-bucket";
+    components.path   = "/my file.txt";
+    components.query  = "page=1&limit=10";
+
+    // libcurl rejects the "s3" scheme unless it is told to accept it
+    EXPECT_THROW(kvikio::detail::UrlBuilder{components}, std::runtime_error);
+
+    // The path is encoded, and the query separators are kept
+    auto url =
+      kvikio::detail::UrlBuilder(components, CURLU_NON_SUPPORT_SCHEME | CURLU_URLENCODE).build();
+    EXPECT_EQ(url, "s3://my-bucket/my%20file.txt?page=1&limit=10");
   }
 
   // AWS S3-like URL

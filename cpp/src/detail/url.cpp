@@ -141,18 +141,25 @@ UrlBuilder::UrlBuilder(std::string const& url, std::optional<unsigned int> bitma
     curl_url_set(_handle.get(), CURLUPART_URL, url.c_str(), bitmask_url_flags.value()));
 }
 
-// TODO: `bitmask_url_flags` is currently ignored; each component is set with the default flags.
 UrlBuilder::UrlBuilder(UrlParser::UrlComponents const& components,
-                       [[maybe_unused]] std::optional<unsigned int> bitmask_url_flags)
+                       std::optional<unsigned int> bitmask_url_flags)
 {
   // Start with an empty builder
   // Set each component if present
-  if (components.scheme.has_value()) { set_scheme(components.scheme); }
-  if (components.host.has_value()) { set_host(components.host); }
-  if (components.port.has_value()) { set_port(components.port); }
-  if (components.path.has_value()) { set_path(components.path); }
-  if (components.query.has_value()) { set_query(components.query); }
-  if (components.fragment.has_value()) { set_fragment(components.fragment); }
+  auto const set_if_present = [&](CURLUPart part, std::optional<std::string> const& value) {
+    if (value.has_value()) { set_component(part, value->c_str(), bitmask_url_flags); }
+  };
+  set_if_present(CURLUPART_SCHEME, components.scheme);
+  set_if_present(CURLUPART_HOST, components.host);
+  set_if_present(CURLUPART_PORT, components.port);
+  set_if_present(CURLUPART_PATH, components.path);
+  // For a query, CURLU_URLENCODE would also encode the "=" and "&" that separate its parameters
+  if (components.query.has_value()) {
+    set_component(CURLUPART_QUERY,
+                  components.query->c_str(),
+                  bitmask_url_flags.value_or(0U) & ~static_cast<unsigned int>(CURLU_URLENCODE));
+  }
+  set_if_present(CURLUPART_FRAGMENT, components.fragment);
 }
 
 UrlBuilder& UrlBuilder::set_component(CURLUPart part,
