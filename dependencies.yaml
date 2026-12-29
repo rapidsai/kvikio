@@ -29,6 +29,15 @@ files:
       - cuda_version
       - test_libkvikio
       - test_cpp
+  test_cpp_io_uring:
+    output: none
+    includes:
+      - build-universal
+      - build-cpp
+      - cuda
+      - cuda_version
+      - depends_on_rapids_logger
+      - io_uring
   test_python:
     output: none
     includes:
@@ -562,3 +571,9 @@ dependencies:
           - make
           - maven
           - openjdk=11.*
+  io_uring:
+    common:
+      - output_types: conda
+        packages:
+          - liburing>=2.3
+          - pkg-config
