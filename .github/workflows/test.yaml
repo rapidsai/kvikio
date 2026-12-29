@@ -89,3 +89,27 @@ jobs:
       arch: "amd64"
       container_image: "rapidsai/ci-conda:27.02-latest"
       script: "ci/test_java.sh"
+  conda-cpp-io-uring-tests:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["amd64", "arm64"]
+    with:
+      build_type: ${{ inputs.build_type }}
+      branch: ${{ inputs.branch }}
+      date: ${{ inputs.date }}
+      sha: ${{ inputs.sha }}
+      node_type: "cpu8"
+      arch: "${{ matrix.arch }}"
+      container_image: "rapidsai/ci-conda:27.02-latest"
+      # Docker's default seccomp blocks io_uring_*; container.options runs before checkout so a
+      # repo-local profile cannot be passed without a runner-host profile.
+      container-options: "--security-opt seccomp=unconfined"
+      script: "ci/test_cpp_io_uring.sh"
