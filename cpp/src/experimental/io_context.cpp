@@ -22,6 +22,7 @@
 
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/logger.hpp>
+#include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
 #include "experimental/io_context_impl.hpp"
@@ -35,8 +36,6 @@ namespace kvikio::experimental {
 namespace detail {
 
 namespace {
-
-constexpr std::size_t staging_block_alignment = 4096;
 
 [[nodiscard]] std::uint64_t next_context_id() noexcept
 {
@@ -74,6 +73,49 @@ constexpr std::size_t staging_block_alignment = 4096;
     if (is_file) return false;
   }
   return true;
+}
+
+[[nodiscard]] std::string format_cuda_error(CUresult code, std::string_view context)
+{
+  char const* err_name = nullptr;
+  char const* err_str  = nullptr;
+  if (code == CUDA_ERROR_STUB_LIBRARY) {
+    err_name = "CUDA_ERROR_STUB_LIBRARY";
+    err_str  = "The CUDA driver loaded is a stub library";
+  } else {
+    try {
+      auto const& api = kvikio::cudaAPI::instance();
+      if (api.GetErrorName == nullptr || api.GetErrorName(code, &err_name) != CUDA_SUCCESS) {
+        err_name = nullptr;
+      }
+      if (api.GetErrorString == nullptr || api.GetErrorString(code, &err_str) != CUDA_SUCCESS) {
+        err_str = nullptr;
+      }
+    } catch (...) {
+      err_name = nullptr;
+      err_str  = nullptr;
+    }
+  }
+
+  std::string message;
+  if (!context.empty()) {
+    if (!context.starts_with("kvikio:")) { message += "kvikio: "; }
+    message.append(context);
+    message += ": ";
+  } else {
+    message += "kvikio: CUDA driver error: ";
+  }
+  if (err_name != nullptr) {
+    message += err_name;
+  } else {
+    message += "CUresult(" + std::to_string(static_cast<int>(code)) + ")";
+  }
+  if (err_str != nullptr) {
+    message += " (";
+    message += err_str;
+    message += ")";
+  }
+  return message;
 }
 
 void validate_host_staging(HostStagingOptions const& staging)
@@ -397,6 +439,18 @@ SourceRef IoContextImpl::close()
 IoContextImpl& IoContextAccess::impl(IoContext& context) { return *context._impl; }
 
 }  // namespace detail
+
+// -------------------------------------------------------------------------------------------------
+// CudaError
+
+CudaError::CudaError(CUresult code) : CudaError(code, {}) {}
+
+CudaError::CudaError(CUresult code, std::string_view context)
+  : std::runtime_error(detail::format_cuda_error(code, context)), _code{code}
+{
+}
+
+CudaError::~CudaError() noexcept = default;
 
 // -------------------------------------------------------------------------------------------------
 // IoObject

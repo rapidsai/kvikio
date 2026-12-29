@@ -38,6 +38,13 @@ files:
       - cuda_version
       - depends_on_rapids_logger
       - io_uring
+  test_cpp_io_uring_gpu:
+    output: none
+    includes:
+      - cuda
+      - cuda_version
+      - depends_on_rapids_logger
+      - io_uring_gpu_runtime
   test_python:
     output: none
     includes:
@@ -577,3 +584,11 @@ dependencies:
         packages:
           - liburing>=2.3
           - pkg-config
+  io_uring_gpu_runtime:
+    common:
+      - output_types: conda
+        packages:
+          - libcurl>=8.13.0,<9.0
+          - libsanitizer=14.*
+          - liburing>=2.3
+          - openssl

@@ -113,3 +113,27 @@ jobs:
       # repo-local profile cannot be passed without a runner-host profile.
       container-options: "--security-opt seccomp=unconfined"
       script: "ci/test_cpp_io_uring.sh"
+      file_to_upload: "cpp/io-uring-gpu-test-artifacts/io-uring-gpu-tests.tar.gz"
+      artifact-name: "kvikio_io_uring_gpu_tests_${{ matrix.arch }}"
+  conda-cpp-io-uring-gpu-tests:
+    needs: [conda-cpp-io-uring-tests]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
+    with:
+      build_type: ${{ inputs.build_type }}
+      branch: ${{ inputs.branch }}
+      date: ${{ inputs.date }}
+      sha: ${{ inputs.sha }}
+      build_workflow_name: "test.yaml"
+      node_type: "gpu-rtxpro6000-latest-1"
+      arch: "amd64"
+      container_image: "rapidsai/ci-conda:27.02-latest"
+      # Docker's default seccomp blocks io_uring_*; container.options runs before checkout so a
+      # repo-local profile cannot be passed without a runner-host profile.
+      container-options: "--security-opt seccomp=unconfined"
+      script: "ci/test_cpp_io_uring_gpu.sh"

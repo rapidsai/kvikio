@@ -188,7 +188,11 @@ the exported ``libkvikio.so`` boundary.
    kvikio_add_io_whitebox_test(NAME <name> [NO_GPU] SOURCES <sources>)
 #]=======================================================================]
 if(_kvikio_build_experimental_io)
-  add_library(kvikio_experimental_whitebox_support OBJECT "${KvikIO_SOURCE_DIR}/src/logger.cpp")
+  add_library(
+    kvikio_experimental_whitebox_support OBJECT
+    "${KvikIO_SOURCE_DIR}/src/error.cpp" "${KvikIO_SOURCE_DIR}/src/logger.cpp"
+    "${KvikIO_SOURCE_DIR}/src/shim/cuda.cpp" "${KvikIO_SOURCE_DIR}/src/shim/utils.cpp"
+  )
   target_include_directories(
     kvikio_experimental_whitebox_support
     PRIVATE "${KvikIO_SOURCE_DIR}/include" "${KvikIO_BINARY_DIR}/include"
@@ -247,6 +251,7 @@ function(kvikio_add_io_whitebox_test)
     PRIVATE Threads::Threads
             STDEXEC::stdexec
             rapids_logger::rapids_logger
+            ${CMAKE_DL_LIBS}
             GTest::gmock
             GTest::gmock_main
             GTest::gtest
@@ -295,6 +300,11 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(IO_URING_COMPONENTS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 30)
     add_dependencies(kvikio_experimental_tests IO_URING_COMPONENTS_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_URING_COMPONENTS_TEST)
+
+    kvikio_add_io_whitebox_test(NAME IO_HOST_STAGING_TEST SOURCES test_io_host_staging.cpp)
+    set_tests_properties(IO_HOST_STAGING_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 30)
+    add_dependencies(kvikio_experimental_tests IO_HOST_STAGING_TEST)
+    add_dependencies(kvikio_experimental_asan_tests IO_HOST_STAGING_TEST)
 
     # Public API tests link only `kvikio::kvikio` so GTest exercises the exported DSO boundary.
     kvikio_add_test(NAME IO_CONTEXT_TEST NO_GPU SOURCES test_io_context.cpp utils/child_process.cpp)

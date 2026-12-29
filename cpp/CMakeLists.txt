@@ -274,10 +274,12 @@ if(_kvikio_build_experimental_io)
     list(
       APPEND
       _experimental_sources
+      "src/experimental/io_uring/host_staging.cpp"
       "src/experimental/io_uring/io_uring_planner.cpp"
       "src/experimental/io_uring/io_uring_reactor.cpp"
       "src/experimental/io_uring/io_uring_ring.cpp"
       "src/experimental/io_uring/io_uring_transport.cpp"
+      "src/experimental/io_uring/worker_cuda_context.cpp"
     )
   endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public

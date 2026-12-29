@@ -11,6 +11,7 @@
 #include <optional>
 #include <ranges>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <variant>
@@ -73,6 +74,27 @@ class ObjectImpl;
 class IoContextImpl;
 struct IoContextAccess;
 }  // namespace detail
+
+/**
+ * @brief Error reported by the CUDA Driver API, carrying its `CUresult` status code.
+ *
+ * Callers can inspect `code()` to distinguish sticky context-invalidating failures (such as
+ * `CUDA_ERROR_ILLEGAL_ADDRESS`) from non-fatal errors.
+ */
+class KVIKIO_EXPORT CudaError : public std::runtime_error {
+ public:
+  explicit CudaError(CUresult code);
+  CudaError(CUresult code, std::string_view context);
+  CudaError(CudaError const&)            = default;
+  CudaError& operator=(CudaError const&) = default;
+  ~CudaError() noexcept override;
+
+  /// The CUDA Driver API status code that triggered this error.
+  [[nodiscard]] CUresult code() const noexcept { return _code; }
+
+ private:
+  CUresult _code{CUDA_SUCCESS};
+};
 
 /**
  * @brief Options of an `IoContext`, fixed for its lifetime.

@@ -33,9 +33,51 @@ fi
 # Share CPM downloads (stdexec, gtest) across the builds below so stdexec is downloaded only once.
 export CPM_SOURCE_CACHE="${PWD}/cpp/.cpm-cache"
 
+ctest_log=$(mktemp)
+gpu_stage_root=$(mktemp -d)
+install_prefix=$(mktemp -d)
+consumer_dir=$(mktemp -d)
+trap 'rm -rf "${ctest_log}" "${gpu_stage_root}" "${install_prefix}" "${consumer_dir}"' EXIT
+
+gpu_artifact_dir="${PWD}/cpp/io-uring-gpu-test-artifacts"
+rm -rf "${gpu_artifact_dir}"
+mkdir -p "${gpu_artifact_dir}"
+
+stage_gpu_test_variant() {
+  local variant="$1"
+  local build_dir="$2"
+  local stage_dir="${gpu_stage_root}/${variant}"
+  mkdir -p "${stage_dir}/gtests"
+
+  cp -a "${build_dir}"/libkvikio.so* "${stage_dir}/"
+
+  # Keep discovery in the pipefail pipeline so partial ctest output cannot be staged.
+  local tests_list="${stage_dir}/tests.list"
+  ctest --test-dir "${build_dir}" -L '^experimental_io_gpu$' -N \
+    | sed -nE 's/^[[:space:]]*Test[[:space:]]+#[0-9]+:[[:space:]]+([^[:space:]]+).*$/\1/p' \
+    | sed '/^generate_resource_spec$/d' > "${tests_list}"
+
+  local -a required_tests=(IO_HOST_STAGING_TEST)
+  local test_name
+  for test_name in "${required_tests[@]}"; do
+    if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then
+      echo "ERROR: expected exactly one ${test_name} in ${tests_list}." >&2
+      exit 1
+    fi
+  done
+  while IFS= read -r test_name; do
+    if [[ ! -x "${build_dir}/gtests/${test_name}" ]]; then
+      echo "ERROR: experimental_io_gpu test '${test_name}' was not built at '${build_dir}/gtests/${test_name}'." >&2
+      exit 1
+    fi
+    cp -a "${build_dir}/gtests/${test_name}" "${stage_dir}/gtests/"
+  done < "${tests_list}"
+}
+
 rapids-logger "Build KvikIO (Release) with io_uring and remote support"
 cmake -S cpp -B cpp/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
   -DKvikIO_WARNINGS_AS_ERRORS=ON \
   -DKvikIO_IO_URING_SUPPORT=ON \
   -DKvikIO_REMOTE_SUPPORT=ON \
@@ -44,7 +86,9 @@ cmake -S cpp -B cpp/build -G Ninja \
   -DKvikIO_BUILD_TESTS=ON
 
 cmake --build cpp/build \
-  --target generate_ctest_json kvikio_experimental_tests
+  --target kvikio_experimental_tests
+
+stage_gpu_test_variant release cpp/build
 
 if [[ -x cpp/build/examples/EXPERIMENTAL_IO_CONTEXT_EXAMPLE ]]; then
   rapids-logger "Run experimental IoContext example"
@@ -53,10 +97,6 @@ if [[ -x cpp/build/examples/EXPERIMENTAL_IO_CONTEXT_EXAMPLE ]]; then
 fi
 
 rapids-logger "Run io_uring C++ tests (Release)"
-ctest_log=$(mktemp)
-install_prefix=$(mktemp -d)
-consumer_dir=$(mktemp -d)
-trap 'rm -rf "${ctest_log}" "${install_prefix}" "${consumer_dir}"' EXIT
 LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   ctest --test-dir cpp/build \
     --no-tests=error \
@@ -137,6 +177,7 @@ LD_LIBRARY_PATH="${install_prefix}/lib:${install_prefix}/lib64:${CONDA_PREFIX}/l
 rapids-logger "Build and run io_uring C++ tests (Debug, logging compiled out)"
 cmake -S cpp -B cpp/build-debug -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
   -DKVIKIO_LOGGING_LEVEL=OFF \
   -DKvikIO_WARNINGS_AS_ERRORS=ON \
   -DKvikIO_IO_URING_SUPPORT=ON \
@@ -145,9 +186,12 @@ cmake -S cpp -B cpp/build-debug -G Ninja \
   -DKvikIO_BUILD_NSYS_PLUGIN=OFF \
   -DKvikIO_BUILD_TESTS=ON
 
-# IO_ALLOC_TEST requires an optimized build without sanitizer allocator interceptors.
+# IO_ALLOC_TEST and IoGpuAllocTest require an optimized build without sanitizer allocator
+# interceptors; IoGpuAllocLifetimeTest does not depend on the alloc hook and runs in Debug/ASan too.
 cmake --build cpp/build-debug \
-  --target generate_ctest_json kvikio_experimental_asan_tests
+  --target kvikio_experimental_asan_tests
+
+stage_gpu_test_variant debug cpp/build-debug
 
 LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
   ctest --test-dir cpp/build-debug \
@@ -162,6 +206,7 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
 rapids-logger "Build and run io_uring C++ tests under ASan + UBSan"
 cmake -S cpp -B cpp/build-asan -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
   -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
@@ -173,7 +218,9 @@ cmake -S cpp -B cpp/build-asan -G Ninja \
   -DKvikIO_BUILD_TESTS=ON
 
 cmake --build cpp/build-asan \
-  --target generate_ctest_json kvikio_experimental_asan_tests
+  --target kvikio_experimental_asan_tests
+
+stage_gpu_test_variant asan cpp/build-asan
 
 ASAN_OPTIONS=detect_leaks=0 \
 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
@@ -184,6 +231,12 @@ LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
     --verbose \
     -L '^experimental_io$' \
     -E '^IO_ALLOC_TEST$'
+
+rapids-logger "Package io_uring GPU test artifacts for GPU runner"
+tar -czf "${gpu_artifact_dir}/io-uring-gpu-tests.tar.gz" \
+  -C "${gpu_stage_root}" \
+  release debug asan
+ls -lh "${gpu_artifact_dir}/io-uring-gpu-tests.tar.gz"
 
 # Keep this build last. Remove only liburing from the disposable CI environment without
 # re-solving the other dependencies or relying on cached channel metadata.
@@ -211,7 +264,7 @@ cmake -S cpp -B cpp/build-exp-only -G Ninja \
   -DKvikIO_BUILD_TESTS=ON
 
 cmake --build cpp/build-exp-only \
-  --target generate_ctest_json kvikio_experimental_exp_only_tests
+  --target kvikio_experimental_exp_only_tests
 
 if [[ -x cpp/build-exp-only/examples/EXPERIMENTAL_IO_CONTEXT_EXAMPLE ]]; then
   LD_LIBRARY_PATH="${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
