@@ -839,9 +839,9 @@ class IoUringReactor::Worker {
       std::uint32_t const sleep_state =
         has_free_slots ? wake_sleeping_has_slots : wake_sleeping_full;
 
-      // Publish sleeping state before seq_cst re-checking `_incoming`, `_stop_epoch`,
-      // `_saturated_wake_epoch`, and `stop_token` (Dekker pairs with `try_push` / `wake()` /
-      // `close` + `_wake.load(seq_cst)`).
+      // Pair the sleep publication and queue/epoch rechecks with producers publishing work or
+      // bumping an epoch before loading `_wake` (seq_cst). Closing the queue signals
+      // unconditionally.
       _reactor._wake.store(sleep_state, std::memory_order_seq_cst);
       auto const state = _reactor._incoming.peek_state_seq_cst();
       if (state == IntrusiveMpscQueue<RequestNode>::State::CLOSED) {
@@ -1108,45 +1108,26 @@ void IoUringReactor::start()
   }
 }
 
-bool IoUringReactor::signal_wake_fd() noexcept
+void IoUringReactor::signal_wake_fd() noexcept
 {
   int const fd = _wake_fd.get();
-  if (fd < 0) return true;
+  if (fd < 0) return;
   std::uint64_t const one = 1;
-  for (;;) {
-    auto const rc = ::write(fd, &one, sizeof(one));
-    if (rc >= 0) return true;
-    int const error = errno;
-    if (error == EINTR) continue;
-    // EAGAIN on a non-blocking eventfd means the counter is already saturated and POLLIN is ready.
-    return error == EAGAIN || error == EWOULDBLOCK;
-  }
+  // EAGAIN means POLLIN is already ready. A thread-local denial leaves other callers free to
+  // signal independently.
+  while (::write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
 }
 
 void IoUringReactor::notify_worker_for_work() noexcept
 {
-  // Use CAS from `wake_sleeping_has_slots` -> `wake_awake` so a racing transition to
-  // `wake_sleeping_full` is never clobbered to `wake_awake` (which could hide a concurrent stop).
-  std::uint32_t expected = wake_sleeping_has_slots;
-  if (_wake.load(std::memory_order_seq_cst) == expected &&
-      _wake.compare_exchange_strong(
-        expected, wake_awake, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-    if (!signal_wake_fd()) {
-      // Restore the previous sleeping state if `write(eventfd)` failed (e.g. thread-scoped seccomp
-      // EPERM) so a permitted caller can still wake the sleeping worker.
-      std::uint32_t awake = wake_awake;
-      _wake.compare_exchange_strong(
-        awake, wake_sleeping_has_slots, std::memory_order_acq_rel, std::memory_order_relaxed);
-    }
-  }
+  // Clearing the sleep state here would hide the worker from other producers and stop requests
+  // if this thread stalls or its write fails.
+  if (_wake.load(std::memory_order_seq_cst) == wake_sleeping_has_slots) { signal_wake_fd(); }
 }
 
 void IoUringReactor::notify_worker_if_sleeping() noexcept
 {
-  // Observe without modifying `_wake` so `wake_sleeping_full` remains exclusively written by the
-  // worker thread; otherwise a failed `write(eventfd)` restoring a stale `wake_sleeping_full` could
-  // mask a later `wake_sleeping_has_slots` from a healthy `enqueue()` (ABA).
-  if (_wake.load(std::memory_order_seq_cst) != wake_awake) { std::ignore = signal_wake_fd(); }
+  if (_wake.load(std::memory_order_seq_cst) != wake_awake) { signal_wake_fd(); }
 }
 
 void IoUringReactor::close_admission_locked(std::exception_ptr fatal_error) noexcept
@@ -1156,10 +1137,8 @@ void IoUringReactor::close_admission_locked(std::exception_ptr fatal_error) noex
     assert(_closed_drain == nullptr && "admission can only close from open once");
     _closed_drain = stranded;
   }
-  // Unconditionally signal `eventfd` on shutdown/fatal close so a healthy caller never skips
-  // waking the worker even if an earlier restricted thread cleared `_wake` before failing `write`.
-  _wake.store(wake_awake, std::memory_order_seq_cst);
-  std::ignore = signal_wake_fd();
+  // Signal even if admission was already closed by a thread that could not write the eventfd.
+  signal_wake_fd();
 }
 
 void IoUringReactor::reject_closed(RequestNode* request) noexcept

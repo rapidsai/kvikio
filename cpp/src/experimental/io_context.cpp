@@ -142,9 +142,12 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
 
   /// Serialize stopping the transport once so concurrent `close()` calls and `~IoContextImpl()`
   /// cannot outrun an in-progress `Transport::request_stop()` and destroy `_transport` early.
-  void stop_transport_once() noexcept
+  /// Returns true only to the caller that initiated shutdown.
+  bool stop_transport_once() noexcept
   {
-    std::call_once(_stop_once, [this]() noexcept {
+    bool initiated = false;
+    std::call_once(_stop_once, [this, &initiated]() noexcept {
+      initiated                       = true;
       bool const no_active_submitters = close_gate();
       if (_transport != nullptr) { _transport->request_stop(); }
       if (no_active_submitters) {
@@ -153,6 +156,7 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
         _drained_cv.notify_all();
       }
     });
+    return initiated;
   }
 
   /// Block until all in-flight `ReadOp::start_bytes()` calls have exited `Transport::submit()`.
@@ -171,12 +175,15 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
 
   void start_done(Waiter<void>& waiter) noexcept override
   {
-    stop_transport_once();
+    bool const initiated = stop_transport_once();
 
     WaiterBase* waiters = nullptr;
     bool done_now       = false;
     {
       std::lock_guard lock(_mutex);
+      // A thread-local policy may have denied the first caller's eventfd write. While workers
+      // remain, this lock keeps the last worker_exited() and thus transport destruction at bay.
+      if (!initiated && _workers != 0) { _transport->wake(); }
       _close_requested = true;
       if (can_complete_locked()) {
         waiters  = std::exchange(_waiters, nullptr);

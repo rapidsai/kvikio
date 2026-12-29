@@ -111,7 +111,7 @@ class IoUringReactor {
   class Worker;
 
   void worker_loop(std::stop_token const& stop_token, std::promise<void>& ready);
-  [[nodiscard]] bool signal_wake_fd() noexcept;
+  void signal_wake_fd() noexcept;
   void notify_worker_for_work() noexcept;
   void notify_worker_if_sleeping() noexcept;
   void close_admission_locked(std::exception_ptr fatal_error) noexcept;
@@ -132,12 +132,13 @@ class IoUringReactor {
   alignas(64) IntrusiveMpscQueue<RequestNode> _incoming;
   std::atomic<std::size_t> _queued_bytes{0};
 
-  // Read-mostly sleeping state (0 = awake, 1 = sleeping with free slots, 2 = sleeping saturated),
-  // paired with `_wake_fd` (`eventfd`) armed via `IORING_OP_POLL_ADD` on the ring. Producers take
-  // a read-only fast path while busy (0) and skip `eventfd` when saturated (2), while stop/cancel
-  // bumps `_stop_epoch` (Dekker-paired with worker sleep) and wakes from both states (1 and 2).
-  // `_saturated_wake_epoch` shares this cache line for `enqueue()` race follow-up wakeups so
-  // concurrent producers never cascade `_stop_epoch` bumps or trigger redundant full cancel scans.
+  // Worker-written sleeping state (0 = awake, 1 = sleeping with free slots, 2 = sleeping
+  // saturated), paired with `_wake_fd` (`eventfd`) armed via `IORING_OP_POLL_ADD` on the ring.
+  // Producers only load `_wake` (`seq_cst`), taking a read-only fast path while busy (0) and
+  // skipping `eventfd` when saturated (2), while stop/cancel bumps `_stop_epoch` (Dekker-paired
+  // with worker sleep) and wakes from both sleeping states (1 and 2). `_saturated_wake_epoch`
+  // shares this cache line for `enqueue()` race follow-up wakeups so concurrent producers never
+  // cascade `_stop_epoch` bumps or trigger redundant full cancel scans.
   alignas(64) std::atomic<std::uint32_t> _wake{0};
   std::atomic<std::uint64_t> _stop_epoch{0};
   std::atomic<std::uint64_t> _saturated_wake_epoch{0};

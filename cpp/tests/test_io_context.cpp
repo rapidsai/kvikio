@@ -8,6 +8,8 @@
 
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -20,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1713,7 +1716,27 @@ TEST_F(IoContextTest, direct_read_completes_while_page_cache_hits_continue)
   EXPECT_TRUE(holds_pattern(direct_buf.data(), 0, direct_bytes));
 }
 
-TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
+namespace {
+
+enum class WakeRecovery : std::uint8_t {
+  CLOSE,
+  REPEAT_CLOSE,
+  SUBMIT_AFTER_DENIAL,
+  SUBMIT_DURING_DENIAL,
+  STOP_DURING_DENIAL
+};
+
+template <class Sender, class Receiver>
+struct WakeOperation {
+  Sender sender;
+  Receiver recv;
+  operator stdexec::connect_result_t<Sender, Receiver>() &&
+  {
+    return stdexec::connect(std::move(sender), std::move(recv));
+  }
+};
+
+void check_wake_recovery(WakeRecovery scenario)
 {
   if (!kvikio::test::in_child_process()) {
     kvikio::test::TempDir marker_dir;
@@ -1722,19 +1745,58 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
     auto const status = kvikio::test::run_current_test_in_child(
       {"KVIKIO_WAKE_RECOVERY_MARKER=" + marker_path.string(),
        "TMPDIR=" + marker_dir.path().string()},
-      std::chrono::seconds{10});
-    if (status == kvikio::test::child_skipped) GTEST_SKIP() << "cannot install a seccomp filter";
+      std::chrono::seconds{20});
+    if (status == kvikio::test::child_skipped) {
+      GTEST_SKIP() << "required seccomp operation unavailable";
+    }
     ASSERT_EQ(status, 0);
     std::ifstream in{marker_path};
     ASSERT_TRUE(in.is_open()) << "child exited 0 without writing completion marker";
     std::string const content{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-    EXPECT_EQ(content, "case1_ok\ncase2_ok\n");
+    EXPECT_EQ(content, "ok\n");
     return;
   }
 
   auto const* const marker_env = std::getenv("KVIKIO_WAKE_RECOVERY_MARKER");
   ASSERT_NE(marker_env, nullptr);
   std::filesystem::path const marker_path{marker_env};
+
+  // Conda sysroot kernel headers (Linux 4.18) predate seccomp_unotify (Linux 5.0+); define the
+  // stable UAPI constants/structs locally so the test builds on older sysroots too.
+#ifndef SECCOMP_GET_NOTIF_SIZES
+  constexpr unsigned long seccomp_get_notif_sizes = 3UL;
+#else
+  constexpr unsigned long seccomp_get_notif_sizes = SECCOMP_GET_NOTIF_SIZES;
+#endif
+#ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
+  constexpr unsigned long seccomp_filter_flag_new_listener = 1UL << 3;
+#else
+  constexpr unsigned long seccomp_filter_flag_new_listener = SECCOMP_FILTER_FLAG_NEW_LISTENER;
+#endif
+#ifndef SECCOMP_RET_USER_NOTIF
+  constexpr std::uint32_t seccomp_ret_user_notif = 0x7fc00000U;
+#else
+  constexpr std::uint32_t seccomp_ret_user_notif = SECCOMP_RET_USER_NOTIF;
+#endif
+  struct SeccompNotifSizes {
+    std::uint16_t seccomp_notif{};
+    std::uint16_t seccomp_notif_resp{};
+    std::uint16_t seccomp_data{};
+  };
+  struct SeccompNotif {
+    std::uint64_t id{};
+    std::uint32_t pid{};
+    std::uint32_t flags{};
+    seccomp_data data{};
+  };
+  struct SeccompNotifResp {
+    std::uint64_t id{};
+    std::int64_t val{};
+    std::int32_t error{};
+    std::uint32_t flags{};
+  };
+  constexpr unsigned long seccomp_ioctl_notif_recv = _IOWR('!', 0, SeccompNotif);
+  constexpr unsigned long seccomp_ioctl_notif_send = _IOWR('!', 1, SeccompNotifResp);
 
   auto list_eventfds = []() -> std::vector<int> {
     std::vector<int> fds;
@@ -1764,9 +1826,9 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
     return added.size() == 1U ? added.front() : -1;
   };
 
-  // Restrict only 8-byte `write(2)` calls targeting the reactor's `eventfd` (or any fd > 2 if
+  // Match only 8-byte `write(2)` calls targeting the reactor's `eventfd` (or any fd > 2 if
   // `/proc/self/fd` is unavailable), leaving sanitizer 16-byte pipe probes and stdio intact.
-  auto deny_eventfd_write = [](int target_fd, int errno_value = EPERM) -> bool {
+  auto make_eventfd_write_filter = [](int target_fd, std::uint32_t ret_action) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
     constexpr auto fd_hi    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]));
     constexpr auto fd_lo    = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0]) + 4U);
@@ -1782,7 +1844,7 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
       target_fd >= 0 ? sock_filter BPF_JUMP(
                          BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(target_fd), 0, 5)
                      : sock_filter BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, 2U, 0, 5);
-    std::array<sock_filter, 12> filter{{
+    return std::array<sock_filter, 12>{{
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, nr))),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(SYS_write), 0, 9),
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, fd_hi),
@@ -1793,13 +1855,9 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 3),
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, count_lo),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(sizeof(std::uint64_t)), 0, 1),
-      BPF_STMT(BPF_RET | BPF_K,
-               SECCOMP_RET_ERRNO | (static_cast<unsigned>(errno_value) & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, ret_action),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     }};
-    sock_fprog prog{static_cast<unsigned short>(filter.size()), filter.data()};
-    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
-           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
   };
 
   constexpr std::size_t block = 4096;
@@ -1813,7 +1871,12 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
     std::atomic<int>* settlements;
     std::atomic<int>* outcome;
     std::atomic<std::size_t>* bytes;
-    void set_value(std::size_t n) && noexcept
+    stdexec::inplace_stop_token token{};
+    [[nodiscard]] auto get_env() const noexcept
+    {
+      return stdexec::prop{stdexec::get_stop_token, token};
+    }
+    void set_value(std::size_t n = 0) && noexcept
     {
       bytes->store(n, std::memory_order_relaxed);
       settlements->fetch_add(1, std::memory_order_relaxed);
@@ -1830,125 +1893,257 @@ TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
       outcome->store(3, std::memory_order_release);
     }
   };
-  using Op = stdexec::connect_result_t<kx::BytesSender, TrackedRecv>;
-  struct InPlace {
-    kx::BytesSender sender;
-    TrackedRecv recv;
-    operator Op() && { return stdexec::connect(std::move(sender), std::move(recv)); }
-  };
+  using Op      = stdexec::connect_result_t<kx::BytesSender, TrackedRecv>;
+  using CloseOp = stdexec::connect_result_t<kx::DoneSender, TrackedRecv>;
 
-  enum class DeniedSubmitStatus { STALLED, SKIPPED, FAILED };
-  auto submit_while_sleeping = [&](kx::IoContext& ctx,
-                                   kx::IoObject const& obj,
-                                   int target_fd,
-                                   std::uint8_t* dst,
-                                   std::optional<Op>& op,
-                                   std::atomic<int>& settlements,
-                                   std::atomic<int>& outcome,
-                                   std::atomic<std::size_t>& bytes) -> DeniedSubmitStatus {
-    auto const warmup =
-      kvikio::test::wait_for(ctx.read(obj, kx::ReadSlice{{0, block}, warmup_buf.data()}));
-    if (!warmup.succeeded() || *warmup.value != block) return DeniedSubmitStatus::FAILED;
-
-    for (int attempt = 0; attempt < 5; ++attempt) {
-      op.reset();
-      settlements.store(0, std::memory_order_relaxed);
-      outcome.store(0, std::memory_order_relaxed);
-      bytes.store(0, std::memory_order_relaxed);
-      // Let the idle worker re-enter `wait_cqe()` before the write-denied thread submits.
-      std::this_thread::sleep_for(std::chrono::milliseconds{30 * (attempt + 1)});
-      bool skipped       = false;
-      bool filter_active = (target_fd < 0);
-      std::thread restricted([&] {
-        if (!deny_eventfd_write(target_fd, EPERM)) {
-          skipped = true;
-          return;
-        }
-        if (target_fd >= 0) {
-          // A 0-increment write never wakes a healthy eventfd and deterministically proves the
-          // seccomp filter rejects 8-byte writes on `target_fd` with `EPERM`.
-          std::uint64_t const zero = 0;
-          auto const rc            = ::write(target_fd, &zero, sizeof(zero));
-          filter_active            = (rc == -1 && errno == EPERM);
-          if (!filter_active) return;
-        }
-        op.emplace(InPlace{ctx.read(obj, kx::ReadSlice{{0, block}, dst}),
-                           TrackedRecv{&settlements, &outcome, &bytes}});
-        stdexec::start(*op);
-      });
-      restricted.join();
-      if (skipped) return DeniedSubmitStatus::SKIPPED;
-      if (!filter_active) return DeniedSubmitStatus::FAILED;
-      std::this_thread::sleep_for(std::chrono::milliseconds{30});
-      if (outcome.load(std::memory_order_acquire) == 0) { return DeniedSubmitStatus::STALLED; }
-      if (!eventually([&] { return outcome.load(std::memory_order_acquire) != 0; })) {
-        return DeniedSubmitStatus::FAILED;
-      }
-    }
-    return DeniedSubmitStatus::FAILED;
-  };
-
-  // Case 1: healthy close() unconditionally wakes the sleeping worker and settles the queued read
-  // exactly once even after a write-denied producer cleared `_wake` and failed `write(eventfd)`.
-  {
-    kx::IoContextOptions options;
-    options.io_uring.num_reactors = 1;
-    std::atomic<int> settlements{0};
-    std::atomic<int> outcome{0};
-    std::atomic<std::size_t> bytes{0};
-    std::optional<Op> op;
-    auto const before_fds = list_eventfds();
-    kx::IoContext context{options};
-    int const wake_fd = find_new_eventfd(before_fds);
-    auto const obj    = context.open(file.path());
-    auto const state =
-      submit_while_sleeping(context, obj, wake_fd, buf1.data(), op, settlements, outcome, bytes);
-    if (state == DeniedSubmitStatus::SKIPPED) {
-      std::ignore = kvikio::test::wait_for(context.close());
+  bool const repeat_close  = scenario == WakeRecovery::REPEAT_CLOSE;
+  bool const cancel        = scenario == WakeRecovery::STOP_DURING_DENIAL;
+  bool const pause         = cancel || scenario == WakeRecovery::SUBMIT_DURING_DENIAL;
+  auto skip_if_unavailable = [](int error, int unsupported = 0) {
+    // EINVAL can mean an invalid BPF program. Only accept it for a capability probe.
+    if ((error == ENOSYS || error == unsupported || error == EACCES || error == EPERM) &&
+        !::testing::Test::HasFailure()) {
       std::_Exit(kvikio::test::child_skipped);
     }
-    ASSERT_EQ(state, DeniedSubmitStatus::STALLED);
-    ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
-    EXPECT_EQ(settlements.load(std::memory_order_acquire), 1);
-    int const code = outcome.load(std::memory_order_acquire);
-    EXPECT_TRUE(code == 1 || code == 3) << "unexpected outcome=" << code;
-    if (!::testing::Test::HasFailure()) {
-      std::ofstream out{marker_path, std::ios::trunc};
-      out << "case1_ok\n";
-    }
+  };
+  SeccompNotifSizes sizes{};
+  if (pause && ::syscall(SYS_seccomp, seccomp_get_notif_sizes, 0, &sizes) != 0) {
+    int const error = errno;
+    skip_if_unavailable(error, EINVAL);
+    FAIL() << "SECCOMP_GET_NOTIF_SIZES failed, errno=" << error;
   }
 
-  // Case 2: restoring `_wake` on `write(eventfd)` failure lets a subsequent healthy submission wake
-  // the sleeping worker and complete both reads without waiting for shutdown.
-  {
-    kx::IoContextOptions options;
-    options.io_uring.num_reactors = 1;
-    std::atomic<int> settlements1{0};
-    std::atomic<int> outcome1{0};
-    std::atomic<std::size_t> bytes1{0};
-    std::optional<Op> op1;
-    auto const before_fds = list_eventfds();
-    kx::IoContext context{options};
-    int const wake_fd = find_new_eventfd(before_fds);
-    auto const obj    = context.open(file.path());
-    ASSERT_EQ(submit_while_sleeping(
-                context, obj, wake_fd, buf1.data(), op1, settlements1, outcome1, bytes1),
-              DeniedSubmitStatus::STALLED);
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors = 1;
+  // On assertion failure the context must drain before either operation or its receiver dies.
+  stdexec::inplace_stop_source stop_a;
+  std::atomic<int> settlements1{0}, settlements2{0};
+  std::atomic<int> outcome1{0}, outcome2{0};
+  std::atomic<std::size_t> bytes1{0}, bytes2{0};
+  std::optional<Op> op1, op2;
+  std::optional<CloseOp> close1, close2;
+  auto const before_fds = list_eventfds();
+  kx::IoContext context{options};
+  int const wake_fd = find_new_eventfd(before_fds);
+  auto const obj    = context.open(file.path());
+  long worker_tid   = -1;
+  auto const warmup =
+    kvikio::test::wait_for(context.read(obj, kx::ReadSlice{{0, block}, warmup_buf.data()}) |
+                           stdexec::then([&](std::size_t n) noexcept {
+                             worker_tid = ::syscall(SYS_gettid);
+                             return n;
+                           }));
+  ASSERT_TRUE(warmup.succeeded()) << warmup.what();
+  ASSERT_EQ(*warmup.value, block);
+  ASSERT_GT(worker_tid, 0);
+  auto const syscall_path = "/proc/self/task/" + std::to_string(worker_tid) + "/syscall";
+  auto const enter_nr     = std::to_string(__NR_io_uring_enter);
 
-    auto const healthy =
-      kvikio::test::wait_for(context.read(obj, kx::ReadSlice{{0, block}, buf2.data()}));
-    ASSERT_TRUE(healthy.succeeded()) << healthy.what();
-    EXPECT_EQ(*healthy.value, block);
-    EXPECT_TRUE(holds_pattern(buf2.data(), 0, block));
-    ASSERT_TRUE(eventually([&] { return outcome1.load(std::memory_order_acquire) != 0; }));
-    EXPECT_EQ(settlements1.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(outcome1.load(std::memory_order_acquire), 1);
-    EXPECT_EQ(bytes1.load(std::memory_order_relaxed), block);
-    EXPECT_TRUE(holds_pattern(buf1.data(), 0, block));
-    ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded());
-    if (!::testing::Test::HasFailure()) {
-      std::ofstream out{marker_path, std::ios::app};
-      out << "case2_ok\n";
+  auto filter =
+    make_eventfd_write_filter(wake_fd, pause ? seccomp_ret_user_notif : SECCOMP_RET_ERRNO | EPERM);
+  sock_fprog prog{static_cast<unsigned short>(filter.size()), filter.data()};
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    settlements1.store(0);
+    outcome1.store(0);
+    bytes1.store(0);
+    if (repeat_close) {
+      close1.emplace(
+        WakeOperation{context.close(), TrackedRecv{&settlements1, &outcome1, &bytes1}});
+      close2.emplace(
+        WakeOperation{context.close(), TrackedRecv{&settlements2, &outcome2, &bytes2}});
+    } else {
+      op1.emplace(
+        WakeOperation{context.read(obj, kx::ReadSlice{{0, block}, buf1.data()}),
+                      TrackedRecv{&settlements1, &outcome1, &bytes1, stop_a.get_token()}});
     }
+    // A worker preempted between publishing its sleep state and rechecking the queue can
+    // drain both requests without a signal. Wait until it is actually in io_uring_enter.
+    bool can_observe_worker = true;
+    ASSERT_TRUE(eventually([&] {
+      std::ifstream in{syscall_path};
+      std::string nr;
+      can_observe_worker = static_cast<bool>(in >> nr);
+      return !can_observe_worker || nr == enter_nr;
+    }));
+    if (!can_observe_worker) {
+      // Restricted procfs. Retain best-effort coverage with the bounded retry below.
+      std::this_thread::sleep_for(std::chrono::milliseconds{30 * (attempt + 1)});
+    }
+
+    int listener      = -1;
+    int install_error = 0;
+    std::atomic<bool> ready{false};
+    std::thread restricted([&] {
+      if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        install_error = errno;
+      } else if (pause) {
+        listener = static_cast<int>(
+          ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, seccomp_filter_flag_new_listener, &prog));
+        if (listener < 0) install_error = errno;
+      } else if (::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        install_error = errno;
+      } else if (wake_fd >= 0) {
+        // Prove the filter is active without incrementing the counter.
+        std::uint64_t const zero = 0;
+        if (::write(wake_fd, &zero, sizeof(zero)) != -1 || errno != EPERM) install_error = EIO;
+      }
+      if (install_error == EINVAL) {
+        // Kernels without CONFIG_SECCOMP_FILTER reject even a valid single-instruction filter.
+        sock_filter allow = BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        sock_fprog probe{1, &allow};
+        if (::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &probe) != 0) {
+          skip_if_unavailable(errno, EINVAL);
+        }
+      }
+      ready.store(true, std::memory_order_release);
+      ready.notify_one();
+      if (install_error != 0) return;
+      if (repeat_close) {
+        stdexec::start(*close1);
+      } else {
+        stdexec::start(*op1);
+      }
+    });
+    ready.wait(false, std::memory_order_acquire);
+    struct Cleanup {
+      int fd;
+      std::thread& thread;
+      ~Cleanup() noexcept
+      {
+        // Closing the listener releases a trapped syscall even on early assertion failure.
+        if (fd >= 0) ::close(fd);
+        if (thread.joinable()) thread.join();
+      }
+    } cleanup{listener, restricted};
+    if (install_error != 0) {
+      skip_if_unavailable(install_error, pause ? EBUSY : 0);
+      FAIL() << "installing the write filter failed, errno=" << install_error;
+    }
+
+    SeccompNotif req{};
+    if (pause) {
+      pollfd pfd{listener, POLLIN, 0};
+      int rc;
+      do {
+        rc = ::poll(&pfd, 1, 2000);
+      } while (rc < 0 && errno == EINTR);
+      ASSERT_GT(rc, 0) << "waiting for write notification";
+      if (!(pfd.revents & POLLIN)) {
+        // A can skip the write if the worker was still awake.
+        ASSERT_NE(pfd.revents & POLLHUP, 0);
+        restricted.join();
+        ASSERT_TRUE(eventually([&] { return outcome1.load() != 0; }));
+        ASSERT_EQ(outcome1.load(), 1);
+        ASSERT_EQ(settlements1.load(), 1);
+        continue;
+      }
+      std::vector<std::uint8_t> buffer(std::max<std::size_t>(sizeof(req), sizes.seccomp_notif));
+      do {
+        std::fill(buffer.begin(), buffer.end(), 0U);
+        rc = ::ioctl(listener, seccomp_ioctl_notif_recv, buffer.data());
+      } while (rc < 0 && errno == EINTR);
+      if (rc < 0) skip_if_unavailable(errno);
+      ASSERT_EQ(rc, 0);
+      std::memcpy(&req, buffer.data(), sizeof(req));
+      ASSERT_EQ(req.data.nr, SYS_write);
+      ASSERT_EQ(req.data.args[2], sizeof(std::uint64_t));
+      if (wake_fd >= 0) { ASSERT_EQ(req.data.args[0], static_cast<std::uint64_t>(wake_fd)); }
+    } else {
+      restricted.join();
+    }
+
+    // A pending notification orders B before EPERM. Retry if the worker already drained A.
+    if (!can_observe_worker) std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    bool const caught_on_recheck = outcome1.load() != 0;
+    if (repeat_close) { ASSERT_FALSE(caught_on_recheck) << "first close already completed"; }
+    if (!caught_on_recheck && scenario != WakeRecovery::CLOSE) {
+      if (repeat_close) {
+        stdexec::start(*close2);
+      } else if (cancel) {
+        stop_a.request_stop();
+      } else {
+        op2.emplace(WakeOperation{context.read(obj, kx::ReadSlice{{0, block}, buf2.data()}),
+                                  TrackedRecv{&settlements2, &outcome2, &bytes2}});
+        stdexec::start(*op2);
+      }
+      // No further submission, close or destruction may be needed for progress.
+      bool const completed_before_close =
+        eventually([&] { return outcome1.load() != 0 && (cancel || outcome2.load() != 0); });
+      EXPECT_TRUE(completed_before_close);
+    }
+
+    if (pause) {
+      SeccompNotifResp resp{};
+      resp.id    = req.id;
+      resp.error = -EPERM;
+      std::vector<std::uint8_t> buffer(
+        std::max<std::size_t>(sizeof(resp), sizes.seccomp_notif_resp));
+      std::memcpy(buffer.data(), &resp, sizeof(resp));
+      int rc;
+      do {
+        rc = ::ioctl(listener, seccomp_ioctl_notif_send, buffer.data());
+      } while (rc < 0 && errno == EINTR);
+      if (rc < 0) skip_if_unavailable(errno);
+      ASSERT_EQ(rc, 0);
+      restricted.join();
+    }
+    if (caught_on_recheck) {
+      ASSERT_EQ(outcome1.load(), 1);
+      ASSERT_EQ(settlements1.load(), 1);
+      continue;
+    }
+
+    if (!repeat_close) { ASSERT_TRUE(kvikio::test::wait_for(context.close()).succeeded()); }
+    EXPECT_EQ(settlements1.load(), 1);
+    if (repeat_close) {
+      EXPECT_EQ(outcome1.load(), 1);
+      EXPECT_EQ(settlements2.load(), 1);
+      EXPECT_EQ(outcome2.load(), 1);
+    } else if (scenario == WakeRecovery::CLOSE) {
+      EXPECT_TRUE(outcome1.load() == 1 || outcome1.load() == 3);
+    } else if (cancel) {
+      EXPECT_EQ(outcome1.load(), 3);
+    } else {
+      EXPECT_EQ(outcome1.load(), 1);
+      EXPECT_EQ(bytes1.load(), block);
+      EXPECT_TRUE(holds_pattern(buf1.data(), 0, block));
+      EXPECT_EQ(settlements2.load(), 1);
+      EXPECT_EQ(outcome2.load(), 1);
+      EXPECT_EQ(bytes2.load(), block);
+      EXPECT_TRUE(holds_pattern(buf2.data(), 0, block));
+    }
+    if (!::testing::Test::HasFailure()) {
+      std::ofstream out{marker_path};
+      out << "ok\n";
+    }
+    return;
   }
+  FAIL() << "worker did not stay idle for the denied write";
+}
+
+}  // namespace
+
+TEST_F(IoContextTest, healthy_shutdown_recovers_after_producer_write_denial)
+{
+  check_wake_recovery(WakeRecovery::CLOSE);
+}
+
+TEST_F(IoContextTest, healthy_submit_after_producer_write_denial)
+{
+  check_wake_recovery(WakeRecovery::SUBMIT_AFTER_DENIAL);
+}
+
+TEST_F(IoContextTest, healthy_submit_during_producer_write_denial)
+{
+  check_wake_recovery(WakeRecovery::SUBMIT_DURING_DENIAL);
+}
+
+TEST_F(IoContextTest, request_stop_during_producer_write_denial)
+{
+  check_wake_recovery(WakeRecovery::STOP_DURING_DENIAL);
+}
+
+TEST_F(IoContextTest, repeated_close_after_close_write_denial)
+{
+  check_wake_recovery(WakeRecovery::REPEAT_CLOSE);
 }
