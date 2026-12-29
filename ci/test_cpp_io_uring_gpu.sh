@@ -137,9 +137,8 @@ run_gpu_variant() {
   rapids-logger "Run prebuilt io_uring GPU C++ tests (${build_label})"
   : > "${gpu_log}"
 
-  local -a required_tests=(IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST)
   local test_name filter
-  for test_name in "${required_tests[@]}"; do
+  for test_name in IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST IO_URING_GPU_REACTOR_TEST IO_GPU_ALLOC_TEST; do
     if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then
       echo "ERROR: expected exactly one ${test_name} in ${tests_list}." >&2
       exit 1

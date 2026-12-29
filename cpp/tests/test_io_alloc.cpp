@@ -7,7 +7,9 @@
 // Global operator new is replaced to count allocations across every thread while counting is on.
 
 #include <dirent.h>
+#include <spawn.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
@@ -40,6 +42,7 @@
 #include <kvikio/logger.hpp>
 
 #include "experimental/io_uring/io_uring_reactor.hpp"
+#include "experimental/io_uring/io_uring_ring.hpp"
 #include "experimental/local_file.hpp"
 #include "experimental/object.hpp"
 #include "experimental/read_request.hpp"
@@ -296,6 +299,147 @@ class IoAllocTest : public ::testing::Test {
 };
 
 }  // namespace
+
+// When compile-time DEBUG logging is enabled, a failed `io_uring_register_buffers` syscall
+// paired with `std::bad_alloc` inside `default_logger()` (first-touch sink allocation even when
+// runtime level is OFF, AND debug formatting allocation when runtime level is DEBUG) must NEVER
+// escape `noexcept` `register_buffers` / `std::terminate()`. Registration returns false and
+// normal reads on both the same ring and `IoContext` succeed afterward.
+TEST_F(IoAllocTest, register_buffers_debug_log_bad_alloc_does_not_terminate)
+{
+#if KVIKIO_LOG_ACTIVE_LEVEL > RAPIDS_LOGGER_LOG_LEVEL_DEBUG
+  GTEST_SKIP() << "debug-log OOM regression requires compile-time DEBUG logging enabled";
+#else
+  kd::IoUringRing ring{8};
+  // Unmapped address guarantees kernel `io_uring_register_buffers` returns -EFAULT.
+  std::array<::iovec, 1> const bad_iovs{
+    ::iovec{reinterpret_cast<void*>(std::uintptr_t{0x1000}), 4096}};
+
+  auto arm_oom = [&]() noexcept {
+    fail_target_tid.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    fail_min_size.store(1, std::memory_order_relaxed);
+    fail_once_armed.store(true, std::memory_order_release);
+  };
+  auto disarm_and_check_triggered = [&]() noexcept {
+    bool const triggered = !fail_once_armed.exchange(false, std::memory_order_acq_rel);
+    fail_target_tid.store(std::thread::id{}, std::memory_order_relaxed);
+    return triggered;
+  };
+  kvikio::detail::ScopeExit reset_oom([&]() noexcept { (void)disarm_and_check_triggered(); });
+
+  if (char const* const child_mode = std::getenv("KVIKIO_REG_BUF_FIRST_TOUCH_CHILD");
+      child_mode != nullptr && std::string_view{child_mode} == "1") {
+    // Clean subprocess: default runtime log level (OFF), first-touch `default_logger()` init
+    // allocates its sink via `std::make_shared`; injecting `bad_alloc` must be caught inside
+    // `register_buffers()`.
+    arm_oom();
+    bool const reg_first_touch = ring.register_buffers(bad_iovs);
+    bool const first_touch_oom = disarm_and_check_triggered();
+    EXPECT_FALSE(reg_first_touch);
+    EXPECT_FALSE(ring.has_registered_buffers());
+    EXPECT_TRUE(first_touch_oom)
+      << "expected first-touch default_logger() allocation to trigger injected bad_alloc";
+    return;
+  }
+
+  // 1. Default runtime log level (OFF): run first-touch `default_logger()` Meyers singleton OOM
+  //    in a fresh `/proc/self/exe` subprocess so this test is order-independent and safe under
+  //    `--gtest_repeat` and `--gtest_shuffle`.
+  {
+    std::vector<std::string> env_storage;
+    auto const should_skip_env = [](std::string_view entry) noexcept {
+      for (std::string_view const prefix : {"KVIKIO_REG_BUF_FIRST_TOUCH_CHILD=",
+                                            "KVIKIO_LOG_LEVEL=",
+                                            "GTEST_OUTPUT=",
+                                            "GTEST_FILTER=",
+                                            "GTEST_REPEAT=",
+                                            "GTEST_SHUFFLE=",
+                                            "GTEST_TOTAL_SHARDS=",
+                                            "GTEST_SHARD_INDEX="}) {
+        if (entry.starts_with(prefix)) { return true; }
+      }
+      return false;
+    };
+    if (::environ != nullptr) {
+      for (char** it = ::environ; *it != nullptr; ++it) {
+        if (!should_skip_env(*it)) { env_storage.emplace_back(*it); }
+      }
+    }
+    env_storage.emplace_back("KVIKIO_REG_BUF_FIRST_TOUCH_CHILD=1");
+    std::vector<char*> child_envp;
+    child_envp.reserve(env_storage.size() + 1);
+    for (auto& entry : env_storage) {
+      child_envp.push_back(entry.data());
+    }
+    child_envp.push_back(nullptr);
+
+    char exe_path[] = "/proc/self/exe";
+    char filter_arg[] =
+      "--gtest_filter=IoAllocTest.register_buffers_debug_log_bad_alloc_does_not_terminate";
+    char repeat_arg[]  = "--gtest_repeat=1";
+    char* child_argv[] = {exe_path, filter_arg, repeat_arg, nullptr};
+
+    pid_t child_pid = -1;
+    int const spawn_rc =
+      ::posix_spawn(&child_pid, exe_path, nullptr, nullptr, child_argv, child_envp.data());
+    ASSERT_EQ(spawn_rc, 0) << "posix_spawn(/proc/self/exe) failed: errno=" << spawn_rc;
+    int status   = 0;
+    pid_t waited = -1;
+    do {
+      waited = ::waitpid(child_pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    ASSERT_EQ(waited, child_pid) << "waitpid failed: errno=" << errno;
+    ASSERT_TRUE(WIFEXITED(status))
+      << "first-touch child terminated abnormally (signal=" << WTERMSIG(status) << ")";
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "first-touch default_logger() OOM child test failed";
+  }
+
+  // 2. Runtime log level = DEBUG: guarantees `KVIKIO_LOG_DEBUG` formats and allocates even if
+  //    `default_logger()` was already initialized before this test.
+  auto& logger           = kvikio::default_logger();
+  auto const saved_level = logger.level();
+  kvikio::detail::ScopeExit restore_level([&]() noexcept { logger.set_level(saved_level); });
+  logger.set_level(rapids_logger::level_enum::debug);
+
+  arm_oom();
+  bool const reg_debug = ring.register_buffers(bad_iovs);
+  bool const debug_oom = disarm_and_check_triggered();
+  EXPECT_FALSE(reg_debug);
+  EXPECT_FALSE(ring.has_registered_buffers());
+  EXPECT_TRUE(debug_oom)
+    << "expected KVIKIO_LOG_DEBUG formatting allocation to trigger injected bad_alloc";
+
+  // 3. Normal read on the SAME `IoUringRing` AND via `IoContext` succeeds cleanly afterward.
+  constexpr std::size_t read_bytes = 4096;
+  kvikio::test::PatternFile const file{read_bytes};
+  kvikio::test::AlignedBuffer ring_buf{read_bytes};
+  auto const local_file = kd::LocalFile::open_read(file.path(), false);
+  auto* const sqe       = ring.get_sqe();
+  ASSERT_NE(sqe, nullptr);
+  io_uring_prep_read(sqe, local_file->buffered_fd(), ring_buf.data(), read_bytes, 0);
+  io_uring_sqe_set_data64(sqe, 42);
+  std::size_t inflight = 0;
+  std::stop_source stop_src;
+  ASSERT_EQ(ring.submit(1, inflight, stop_src.get_token()), 0);
+  ASSERT_EQ(inflight, 1U);
+  ASSERT_EQ(ring.wait_without_submit(), 0);
+  std::array<io_uring_cqe*, 4> cqes{};
+  unsigned const got = ring.peek(cqes);
+  ASSERT_EQ(got, 1U);
+  EXPECT_EQ(cqes[0]->user_data, 42U);
+  EXPECT_EQ(cqes[0]->res, static_cast<int>(read_bytes));
+  ring.seen(cqes[0]);
+  EXPECT_TRUE(kvikio::test::holds_pattern(ring_buf.data(), 0, read_bytes));
+
+  kx::IoContext context;
+  auto const object = context.open(file.path());
+  kvikio::test::AlignedBuffer ctx_buf{read_bytes};
+  auto const res = kvikio::test::wait_for(context.read(object, {{0, read_bytes}, ctx_buf.data()}));
+  ASSERT_TRUE(res.succeeded()) << res.what();
+  EXPECT_EQ(res.value, read_bytes);
+  EXPECT_TRUE(kvikio::test::holds_pattern(ctx_buf.data(), 0, read_bytes));
+#endif
+}
 
 TEST_F(IoAllocTest, single_read_and_64_slice_scatter_batch_read_perform_zero_heap_allocations)
 {
@@ -972,4 +1116,101 @@ TEST_F(IoAllocTest, odirect_fallback_warning_oom_still_returns_buffered_file)
   logger.set_level(rapids_logger::level_enum::off);
   verify_fallback(/*inject_warn_oom=*/false);
   if (baseline_fds.has_value()) { EXPECT_EQ(count_open_fds(), baseline_fds); }
+}
+
+TEST_F(IoAllocTest, slice_device_tracker_and_device_prepare_desc_are_zero_allocation)
+{
+  // 1. SliceDeviceTracker with pre-allocated SliceDeviceStatePool performs zero hot-path allocs.
+  kd::SliceDeviceStatePool pool{8};
+  kd::SliceDeviceTracker tracker;
+  allocations = 0;
+  counting    = true;
+  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(1, 8192, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(2, 8192, 4096, &pool));
+  EXPECT_TRUE(tracker.record_device_bytes_copied(1, 8192, 4096, &pool));
+  tracker.suppress_device_slice(2, 8192, 4096, &pool);
+  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  tracker.release_all(&pool);
+  counting = false;
+  EXPECT_EQ(allocations.load(), 0U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+  EXPECT_EQ(tracker.active_count(), 0U);
+
+  // 2. prepare_read_desc + inline ReadOp construction for pure-device & dual-target slices with
+  //    explicit device_id and named stream perform zero heap allocations.
+  struct DummyObj final : kd::ObjectImpl {
+    DummyObj() : ObjectImpl{Kind::LOCAL_FILE, "d"} {}
+    std::size_t size() const noexcept override { return 65536; }
+    bool writable() const noexcept override { return false; }
+    std::string_view identity() const noexcept override { return {}; }
+  };
+  struct StagedTransport final : kd::Transport {
+    bool accepts(kd::ObjectImpl const&) const noexcept override { return true; }
+    bool supports_device_reads(int) const noexcept override { return true; }
+    std::shared_ptr<kd::ObjectImpl const> open(std::string_view, kx::OpenOptions const&) override
+    {
+      return {};
+    }
+    void submit(kd::RequestCore& owner,
+                kd::ObjectImpl const&,
+                kd::SliceObserver*,
+                std::span<kx::ReadSlice const>,
+                std::size_t,
+                std::size_t,
+                kx::IoPriority,
+                std::span<kd::RequestNode>,
+                int,
+                CUstream,
+                bool) override
+    {
+      owner.set_initial_tasks(1);
+      owner.on_complete();
+    }
+    void request_stop() noexcept override {}
+    void join() noexcept override {}
+    bool on_worker_thread() const noexcept override { return false; }
+  } transport;
+
+  auto const obj = std::make_shared<DummyObj>();
+  std::array<std::byte, 8192> host_buf{};
+  std::array<std::byte, 4096> fake_dev{};
+  std::array<kx::ReadSlice, 2> const slices{
+    kx::ReadSlice{{0, 8192}, host_buf.data(), {}, fake_dev.data(), 1, kx::ByteRange{1024, 4096}},
+    kx::ReadSlice{{8192, 4096}, nullptr, {}, fake_dev.data(), 2},
+  };
+  auto const fake_stream = reinterpret_cast<CUstream>(std::uintptr_t{0x1234});
+
+  allocations = 0;
+  counting    = true;
+  auto desc   = kd::prepare_read_desc(transport,
+                                    nullptr,
+                                    obj,
+                                    slices,
+                                    false,
+                                    kx::IoPriority::HIGH,
+                                      {},
+                                    kx::DirectIoPolicy::AUTO,
+                                    kx::GdsPolicy::AUTO,
+                                    fake_stream,
+                                    0);
+  alignas(std::max_align_t) std::byte storage[kd::bytes_inline_op_size];
+  auto* op = desc.emplace.value(std::move(desc), storage, sizeof(storage));
+  struct LocalWaiter final : kd::Waiter<std::size_t> {
+    bool done{false};
+    LocalWaiter() noexcept { notify = &on_done; }
+    static void on_done(kd::WaiterBase* b) noexcept
+    {
+      static_cast<LocalWaiter&>(static_cast<kd::Waiter<std::size_t>&>(*b)).done = true;
+    }
+  } waiter;
+  op->start_bytes(waiter);
+  op->destroy();
+  counting = false;
+
+  EXPECT_EQ(allocations.load(), 0U);
+  EXPECT_TRUE(waiter.done);
+  EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+  ASSERT_TRUE(waiter.value.has_value());
+  EXPECT_EQ(*waiter.value, 12288U);
 }
