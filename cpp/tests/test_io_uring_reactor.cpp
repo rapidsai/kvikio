@@ -305,7 +305,7 @@ struct ReactorWrapHook {
   std::atomic<unsigned> submit_calls{0};
   std::atomic<unsigned> submit_and_wait_calls{0};
   std::atomic<unsigned> submit_and_wait_returns{0};
-  std::atomic<unsigned> get_events_calls{0};
+  bool empty_after_get_events{false};  ///< Worker-only observation after the real call.
   std::function<void(io_uring*)> on_before_submit{};
   std::function<void(io_uring*)> on_after_submit{};
   std::function<int(io_uring*)> on_get_events{};
@@ -860,6 +860,9 @@ TEST_F(ReactorTest, a_wide_host_read_queues_one_entry_per_target_reactor)
       return kvikio::test::sum_gauges(context, [](auto const& g) { return g.requests_started; }) ==
              expected_entries;
     }));
+    for (auto const& reactor : kvikio::test::io_uring_of(context).reactors()) {
+      EXPECT_LE(reactor->take_gauges().requests_started, 1U);
+    }
   }
 }
 
@@ -1168,13 +1171,15 @@ extern "C" int __wrap_io_uring_get_events(io_uring* ring)
   if (drain_fault && drain_fault->cancels != 0 && !drain_fault->recovered.load()) {
     return ++drain_fault->enters == 1 ? -EAGAIN : -EBADF;
   }
-  if (auto* const hook = wrap_hook.load(std::memory_order_acquire)) {
-    hook->get_events_calls.fetch_add(1, std::memory_order_acq_rel);
-    if (hook->on_get_events) {
-      if (int const rc = hook->on_get_events(ring); rc != 0) { return rc; }
-    }
+  auto* const hook = wrap_hook.load(std::memory_order_acquire);
+  if (hook && hook->on_get_events) {
+    if (int const rc = hook->on_get_events(ring); rc != 0) { return rc; }
   }
-  return __real_io_uring_get_events(ring);
+  int const rc = __real_io_uring_get_events(ring);
+  if (hook && hook->on_get_events) {
+    hook->empty_after_get_events = rc >= 0 && io_uring_cq_ready(ring) == 0;
+  }
+  return rc;
 }
 
 }  // namespace
@@ -2349,246 +2354,285 @@ TEST_F(ReactorTest, deferred_taskwork_flushes_under_stop_epoch_storm_and_resumes
                             [](auto b) { return b == 0x5C; }));
   }
 
+  auto has_taskrun = [](io_uring* ring) {
 #ifdef IORING_SQ_TASKRUN
-  bool const defers_taskwork = kd::IoUringRing{16}.defers_taskwork();
-  if (defers_taskwork) {
-    auto mark_async_and_wait_taskrun =
-      [](ReactorWrapHook& hook, std::atomic<bool>& armed, std::function<void()> on_taskrun = {}) {
-        hook.on_before_submit = [&](io_uring* ring) {
-          if (armed.exchange(false, std::memory_order_acq_rel)) {
-            unsigned const head = ring->sq.sqe_head;
-            unsigned const tail = ring->sq.sqe_tail;
-            unsigned const mask = ring->sq.ring_mask;
-            for (unsigned idx = head; idx != tail; ++idx) {
-              ring->sq.sqes[idx & mask].flags |= IOSQE_ASYNC;
-            }
-          }
-        };
-        hook.on_after_submit = [&, cb = std::move(on_taskrun)](io_uring* ring) {
-          if (hook.submit_calls.load(std::memory_order_acquire) != 1U) return;
-          auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
-          while ((std::atomic_ref<unsigned>{*ring->sq.kflags}.load(std::memory_order_relaxed) &
-                  IORING_SQ_TASKRUN) == 0 &&
-                 std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::yield();
-          }
-          if (cb) cb();
-        };
-      };
+    return (std::atomic_ref<unsigned>{*ring->sq.kflags}.load(std::memory_order_acquire) &
+            IORING_SQ_TASKRUN) != 0;
+#else
+    (void)ring;
+    return false;
+#endif
+  };
+  // A cache hit in io-wq can post directly even on a DEFER_TASKRUN ring (Linux 6.1).
+  // An empty pipe, written only after submission, exercises the poll wakeup instead.
+  auto wait_for_completion = [&](io_uring* ring, bool pipe) {
+    EXPECT_TRUE(eventually([&] { return has_taskrun(ring) || io_uring_cq_ready(ring) != 0; },
+                           std::chrono::seconds{3}));
+    bool const pending = has_taskrun(ring) && io_uring_cq_ready(ring) == 0;
+#if defined(IORING_SETUP_DEFER_TASKRUN) && defined(IORING_SQ_TASKRUN)
+    if (pipe && (ring->flags & IORING_SETUP_DEFER_TASKRUN) != 0) { EXPECT_TRUE(pending); }
+#else
+    (void)pipe;
+#endif
+    return pending;
+  };
 
-    // 2. SP-01: an 8 B short read (submission_cap=4) with both local queues empty receives its
-    //    first 4 B CQE exclusively via `run_deferred_taskwork()` and immediately resumes only the
-    //    remaining 4 B without extra enqueue/wake/wait. Repeat with new runnable work to
-    //    require the flush before wait_for_events() can take its local-work early return.
-    for (bool const busy : {false, true}) {
-      SCOPED_TRACE(busy);
-      ReactorWrapHook hook;
-      std::atomic<bool> armed{true};
-      std::atomic<unsigned> waits_at_first_submit{0};
-      std::atomic<unsigned> get_events_before_second_submit{0};
-      std::atomic<unsigned> waits_before_second_submit{0};
-      std::atomic<unsigned> cq_ready_on_get_events{99};
-      std::atomic<bool> prefix_ready_before_second_submit{false};
-      PatternFile const file{8};
-      AlignedBuffer dst{8, 0xEE};
-      hook.on_get_events = [&](io_uring* ring) {
-        if (hook.submit_calls.load(std::memory_order_acquire) == 1U &&
-            cq_ready_on_get_events.load(std::memory_order_acquire) == 99U) {
-          cq_ready_on_get_events.store(io_uring_cq_ready(ring), std::memory_order_release);
-        }
-        return 0;
-      };
-      kvikio::detail::ScopeExit reset_hook(
-        [] { wrap_hook.store(nullptr, std::memory_order_release); });
-      std::atomic<int> settlements{0};
-      TestRequest req{open(file), std::vector<kx::ByteRange>{{0, 8}}, dst.data()};
-      req.on_settled([&](Settled const&) { settlements.fetch_add(1, std::memory_order_relaxed); });
-      AlignedBuffer extra_dst{4};
-      TestRequest extra{open(file), std::vector<kx::ByteRange>{{0, 4}}, extra_dst.data()};
-      kd::IoUringReactor reactor{
-        kd::ReactorConfig{/*use_direct_io=*/false, 4, 4, /*submission_cap=*/4}, "sp01-resume"};
-      mark_async_and_wait_taskrun(hook, armed, [&] {
-        if (busy) extra.enqueue_on(reactor);
-      });
-      auto orig_before      = std::move(hook.on_before_submit);
-      hook.on_before_submit = [&, orig = std::move(orig_before)](io_uring* ring) {
-        auto const submits = hook.submit_calls.load(std::memory_order_acquire);
-        if (submits == 1U) {
-          waits_at_first_submit.store(hook.submit_and_wait_calls.load(std::memory_order_acquire),
-                                      std::memory_order_release);
-          hook.get_events_calls.store(0, std::memory_order_release);
-        } else if (submits == 2U) {
-          get_events_before_second_submit.store(
-            hook.get_events_calls.load(std::memory_order_acquire), std::memory_order_release);
-          waits_before_second_submit.store(
-            hook.submit_and_wait_calls.load(std::memory_order_acquire), std::memory_order_release);
-          // Only the idle case guarantees the second submission belongs to the short read.
-          // A peer could otherwise race the first read if its task work has not arrived yet.
-          if (!busy) {
-            prefix_ready_before_second_submit.store(kvikio::test::holds_pattern(dst.data(), 0, 4),
-                                                    std::memory_order_release);
-            std::memset(dst.data(), 0xDD, 4);
-          }
-        }
-        orig(ring);
-      };
-      wrap_hook.store(&hook, std::memory_order_release);
-      reactor.start();
-      req.enqueue_on(reactor);
-      auto const res  = req.wait(std::chrono::seconds{5});
-      auto const peer = busy ? extra.wait(std::chrono::seconds{5}) : std::nullopt;
-      reactor.shutdown();
-      if (busy) { ASSERT_TRUE(peer && peer->ok && peer->bytes == 4U); }
-
-      ASSERT_TRUE(res && res->ok && res->bytes == 8U);
-      EXPECT_EQ(settlements.load(), 1);
-      EXPECT_EQ(hook.submit_calls.load(), busy ? 3U : 2U);
-      EXPECT_GE(get_events_before_second_submit.load(), 1U);
-      EXPECT_EQ(waits_before_second_submit.load(), waits_at_first_submit.load());
-      EXPECT_EQ(cq_ready_on_get_events.load(), 0U);
-      if (busy) {
-        EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, 8));
-      } else {
-        EXPECT_TRUE(prefix_ready_before_second_submit.load());
-        EXPECT_TRUE(std::all_of(dst.data(), dst.data() + 4, [](auto b) { return b == 0xDD; }));
-        EXPECT_TRUE(kvikio::test::holds_pattern(dst.data() + 4, 4, 4));
+  // Only the worker touches these observations until shutdown joins it. Sample the explicit
+  // flush before the next submit (busy or resume) or at settlement (idle pipe).
+  struct Progress {
+    unsigned initial_waits{};
+    bool taskrun{};
+    bool flushed{};
+  };
+  auto watch_flush = [&](ReactorWrapHook& hook, Progress& progress) {
+    hook.on_get_events = [&](io_uring* ring) {
+      if (progress.taskrun && !progress.flushed) {
+        EXPECT_TRUE(has_taskrun(ring));
+        EXPECT_EQ(io_uring_cq_ready(ring), 0U);
+        EXPECT_EQ(hook.submit_and_wait_calls.load(), progress.initial_waits);
+        progress.flushed = true;
       }
-      EXPECT_EQ(reactor.take_gauges().bytes_submitted, busy ? 12U : 8U);
+      return 0;
+    };
+  };
+  auto check_progress = [](Progress const& progress, ReactorWrapHook const& hook, bool idle_pipe) {
+    if (progress.taskrun) { EXPECT_TRUE(progress.flushed); }
+    // On Linux 6.1 a poll wake can reissue the read without posting its CQE during GETEVENTS.
+    // Only an idle worker with an empty CQ after that flush may need to wait for the read.
+    if (idle_pipe && progress.taskrun && hook.empty_after_get_events) {
+      EXPECT_LE(hook.submit_and_wait_calls.load(), progress.initial_waits + 1);
+    } else {
+      EXPECT_EQ(hook.submit_and_wait_calls.load(), progress.initial_waits);
     }
+  };
 
-    // 3. Stopping after the first 4 B deferred short-read CQE flushes via `run_deferred_taskwork()`
-    //    (not `wait_cqe()`) and does not resubmit the remaining 4 B.
-    {
-      ReactorWrapHook hook;
-      std::atomic<bool> armed{true};
-      std::atomic<unsigned> waits_at_first_submit{0};
-      std::atomic<unsigned> get_events_at_settle{0};
-      std::atomic<unsigned> waits_at_settle{0};
-      PatternFile const file{8};
-      AlignedBuffer dst{8, 0xEE};
-      TestRequest req{open(file), std::vector<kx::ByteRange>{{0, 8}}, dst.data()};
-      req.on_settled([&](Settled const&) {
-        get_events_at_settle.store(hook.get_events_calls.load(std::memory_order_acquire),
-                                   std::memory_order_release);
-        waits_at_settle.store(hook.submit_and_wait_calls.load(std::memory_order_acquire),
-                              std::memory_order_release);
-      });
-      mark_async_and_wait_taskrun(hook, armed, [&] { req.stop(); });
-      auto orig_before      = std::move(hook.on_before_submit);
-      hook.on_before_submit = [&, orig = std::move(orig_before)](io_uring* ring) {
-        if (hook.submit_calls.load(std::memory_order_acquire) == 1U) {
-          waits_at_first_submit.store(hook.submit_and_wait_calls.load(std::memory_order_acquire),
-                                      std::memory_order_release);
-          hook.get_events_calls.store(0, std::memory_order_release);
+  // 2. SP-01: resume only the unread 4 B of an 8 B file, or stop after the first 4 B.
+  // Keep the stop check on the file too so Linux 6.1 exercises it with a directly posted CQE.
+  enum class Scenario { IDLE, BUSY, STOP };
+  constexpr std::array scenarios{Scenario::IDLE, Scenario::BUSY, Scenario::STOP};
+  for (auto const mode : scenarios) {
+    bool const busy = mode == Scenario::BUSY;
+    bool const stop = mode == Scenario::STOP;
+    SCOPED_TRACE(busy ? "file busy" : stop ? "file stop" : "file idle");
+    ReactorWrapHook hook;
+    kvikio::detail::ScopeExit reset_hook(
+      [] { wrap_hook.store(nullptr, std::memory_order_release); });
+    Progress progress;
+    watch_flush(hook, progress);
+    PatternFile const file{8};
+    AlignedBuffer dst{8, 0xEE};
+    int settlements = 0;
+    TestRequest req{open(file), std::vector<kx::ByteRange>{{0, 8}}, dst.data()};
+    req.on_settled([&](Settled const&) {
+      ++settlements;
+      if (stop) { check_progress(progress, hook, /*idle_pipe=*/false); }
+    });
+    AlignedBuffer extra_dst{4};
+    TestRequest extra{open(file), std::vector<kx::ByteRange>{{0, 4}}, extra_dst.data()};
+    kd::IoUringReactor reactor{
+      kd::ReactorConfig{/*use_direct_io=*/false, 4, 4, /*submission_cap=*/4}, "sp01-resume"};
+
+    hook.on_before_submit = [&](io_uring* ring) {
+      if (hook.submit_calls.load() == 1U) {
+        auto& sq = ring->sq;
+        for (unsigned idx = sq.sqe_head; idx != sq.sqe_tail; ++idx) {
+          sq.sqes[idx & sq.ring_mask].flags |= IOSQE_ASYNC;
         }
-        orig(ring);
-      };
-      wrap_hook.store(&hook, std::memory_order_release);
-      kvikio::detail::ScopeExit reset_hook(
-        [] { wrap_hook.store(nullptr, std::memory_order_release); });
+      } else if (!stop && hook.submit_calls.load() == 2U) {
+        check_progress(progress, hook, /*idle_pipe=*/false);
+        // Only the idle case guarantees this submission belongs to the short read.
+        if (!busy) {
+          EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, 4));
+          std::memset(dst.data(), 0xDD, 4);
+        }
+      }
+    };
+    hook.on_after_submit = [&](io_uring* ring) {
+      if (hook.submit_calls.load() != 1U) return;
+      progress.initial_waits = hook.submit_and_wait_calls.load();
+      progress.taskrun       = wait_for_completion(ring, /*pipe=*/false);
+      if (busy) extra.enqueue_on(reactor);
+      if (stop) req.stop();
+    };
 
-      kd::IoUringReactor reactor{
-        kd::ReactorConfig{/*use_direct_io=*/false, 4, 4, /*submission_cap=*/4}, "sp01-stop"};
-      reactor.start();
-      req.enqueue_on(reactor);
-      auto const res = req.wait(std::chrono::seconds{5});
-      reactor.shutdown();
+    wrap_hook.store(&hook, std::memory_order_release);
+    reactor.start();
+    // Consume the startup wake in the initial wait, outside the measured interval.
+    wait_in_submit_and_wait(reactor, hook);
+    req.enqueue_on(reactor);
+    auto const res  = req.wait(std::chrono::seconds{5});
+    auto const peer = busy ? extra.wait(std::chrono::seconds{5}) : std::nullopt;
+    reactor.shutdown();
 
-      ASSERT_TRUE(res && res->stopped);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(settlements, 1);
+    EXPECT_EQ(reactor.take_gauges().bytes_submitted, busy ? 12U : 8U);
+    if (stop) {
+      EXPECT_TRUE(res->stopped);
       EXPECT_EQ(hook.submit_calls.load(), 1U);
-      EXPECT_GE(get_events_at_settle.load(), 1U);
-      EXPECT_EQ(waits_at_settle.load(), waits_at_first_submit.load());
       EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, 4));
       EXPECT_TRUE(std::all_of(dst.data() + 4, dst.data() + 8, [](auto b) { return b == 0xEE; }));
+      continue;
     }
-
-    // 4. A real error from `run_deferred_taskwork()` enters `drain_on_exit()` fail-closed, keeping
-    //    uncancellable in-flight pipe buffers untouched until the kernel delivers their CQE.
-    {
-      ReactorWrapHook hook;
-      std::atomic<bool> pipe_phase{false};
-      std::atomic<bool> arm_get_events_error{false};
-      std::atomic<bool> injected{false};
-      std::atomic<bool> sync_cancel_reached{false};
-      PipeReads pipe_a{1, 1, 1};
-      PipeReads pipe_b{1, 1, 1};
-      std::memset(pipe_b.destination.data(), 0xEE, pipe_b.destination.size());
-      std::mutex writer_a_mu;
-      kd::FileDescriptor writer_a;
-      hook.on_after_submit = [&](io_uring* ring) {
-        if (!pipe_phase.exchange(false, std::memory_order_acq_rel)) return;
-        {
-          std::lock_guard<std::mutex> const lock{writer_a_mu};
-          if (writer_a.get() >= 0) {
-            std::uint8_t const byte = 0x5A;
-            std::ignore             = ::write(writer_a.get(), &byte, 1);
-          }
-        }
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
-        while ((std::atomic_ref<unsigned>{*ring->sq.kflags}.load(std::memory_order_relaxed) &
-                IORING_SQ_TASKRUN) == 0 &&
-               std::chrono::steady_clock::now() < deadline) {
-          std::this_thread::yield();
-        }
-        arm_get_events_error.store(true, std::memory_order_release);
-      };
-      hook.on_get_events = [&](io_uring*) {
-        if (arm_get_events_error.exchange(false, std::memory_order_acq_rel)) {
-          injected.store(true, std::memory_order_release);
-          return -EIO;
-        }
-        return 0;
-      };
-      hook.on_sync_cancel = [&] {
-        sync_cancel_reached.store(true, std::memory_order_release);
-        return -EOPNOTSUPP;
-      };
-      wrap_hook.store(&hook, std::memory_order_release);
-      kvikio::detail::ScopeExit reset_hook(
-        [] { wrap_hook.store(nullptr, std::memory_order_release); });
-
-      WorkerPlug plug;
-      PatternFile const plug_file{block};
-      AlignedBuffer plug_dst{block};
-      TestRequest plugged{open(plug_file),
-                          std::vector<kx::ByteRange>{{0, block}},
-                          plug_dst.data(),
-                          kx::IoPriority::HIGH,
-                          &plug};
-      TestReactor reactor{/*slices_per_pass=*/4};
-      kvikio::detail::ScopeExit release_plug([&] { plug.release(); });
-      kvikio::detail::ScopeExit close_writer_a([&] {
-        std::lock_guard<std::mutex> const lock{writer_a_mu};
-        writer_a = kd::FileDescriptor{};
-      });
-      plugged.enqueue_on(reactor.get());
-      ASSERT_TRUE(plug.wait_held(1));
-      {
-        std::lock_guard<std::mutex> const lock{writer_a_mu};
-        writer_a = pipe_a.enqueue_on(reactor.get());
-      }
-      auto writer_b = pipe_b.enqueue_on(reactor.get());
-      pipe_phase.store(true, std::memory_order_release);
-      plug.release();
-
-      ASSERT_TRUE(eventually([&] { return injected.load(std::memory_order_acquire); }));
-      ASSERT_TRUE(eventually([&] {
-        return !reactor.get().is_accepting() && sync_cancel_reached.load(std::memory_order_acquire);
-      }));
-      EXPECT_EQ(pipe_b.requests.front().tasks_remaining(), 1U);
-      EXPECT_FALSE(pipe_b.requests.front().wait(std::chrono::seconds{0}).has_value());
-      EXPECT_EQ(pipe_b.destination.data()[0], 0xEE);
-
-      writer_b       = kd::FileDescriptor{};
-      auto const res = pipe_b.requests.front().wait(std::chrono::seconds{5});
-      ASSERT_TRUE(res.has_value());
-      EXPECT_EQ(res->code, std::errc::io_error);
-      auto const res_a = pipe_a.requests.front().wait(std::chrono::seconds{5});
-      ASSERT_TRUE(res_a.has_value());
-      EXPECT_EQ(res_a->code, std::errc::io_error);
+    EXPECT_TRUE(res->ok && res->bytes == 8U);
+    EXPECT_EQ(hook.submit_calls.load(), busy ? 3U : 2U);
+    if (busy) {
+      ASSERT_TRUE(peer && peer->ok && peer->bytes == 4U);
+      EXPECT_TRUE(kvikio::test::holds_pattern(extra_dst.data(), 0, 4));
+      EXPECT_TRUE(kvikio::test::holds_pattern(dst.data(), 0, 8));
+    } else {
+      EXPECT_TRUE(std::all_of(dst.data(), dst.data() + 4, [](auto b) { return b == 0xDD; }));
+      EXPECT_TRUE(kvikio::test::holds_pattern(dst.data() + 4, 4, 4));
     }
   }
-#endif
+
+  // 2b. Exercise the flush before both sleep and the local-work early return even when the
+  //     regular file posted directly.
+  // 3. Stop after the first 4 B and leave the remaining 4 B untouched and unsubmitted.
+  for (auto const mode : scenarios) {
+    bool const busy = mode == Scenario::BUSY;
+    bool const stop = mode == Scenario::STOP;
+    SCOPED_TRACE(busy ? "pipe busy" : stop ? "pipe stop" : "pipe idle");
+    ReactorWrapHook hook;
+    kvikio::detail::ScopeExit reset_hook(
+      [] { wrap_hook.store(nullptr, std::memory_order_release); });
+    Progress progress;
+    watch_flush(hook, progress);
+    std::atomic<bool> submitted{false};
+    int settlements = 0;
+    PipeReads pipe{1, 1, stop ? 8U : 4U};
+    auto& request = pipe.requests.front();
+    std::memset(pipe.destination.data(), 0xEE, pipe.destination.size());
+    request.on_settled([&](Settled const&) {
+      ++settlements;
+      if (!busy) { check_progress(progress, hook, /*idle_pipe=*/true); }
+    });
+    PatternFile const extra_file{4};
+    AlignedBuffer extra_dst{4};
+    TestRequest extra{open(extra_file), std::vector<kx::ByteRange>{{0, 4}}, extra_dst.data()};
+    kd::IoUringReactor reactor{
+      kd::ReactorConfig{/*use_direct_io=*/false, 4, 4, /*submission_cap=*/4}, "sp01-pipe"};
+
+    hook.on_before_submit = [&](io_uring*) {
+      if (busy && hook.submit_calls.load() == 2U) {
+        check_progress(progress, hook, /*idle_pipe=*/false);
+      }
+    };
+    hook.on_after_submit = [&](io_uring* ring) {
+      if (hook.submit_calls.load() != 1U) return;
+      progress.initial_waits = hook.submit_and_wait_calls.load();
+      submitted.store(true);
+      progress.taskrun = wait_for_completion(ring, /*pipe=*/true);
+      if (busy) extra.enqueue_on(reactor);
+      if (stop) request.stop();
+    };
+
+    wrap_hook.store(&hook, std::memory_order_release);
+    reactor.start();
+    wait_in_submit_and_wait(reactor, hook);
+    // The test thread alone owns the writer. Close it before join even on timeout or assertion.
+    auto writer = pipe.enqueue_on(reactor);
+    ASSERT_TRUE(eventually([&] { return submitted.load(); }, std::chrono::seconds{3}));
+    std::array<std::uint8_t, 4> const msg{
+      pattern_byte(0), pattern_byte(1), pattern_byte(2), pattern_byte(3)};
+    ASSERT_TRUE(write_all_nonblocking(writer.get(), msg));
+    auto const res  = request.wait(std::chrono::seconds{5});
+    writer          = kd::FileDescriptor{};
+    auto const peer = busy ? extra.wait(std::chrono::seconds{5}) : std::nullopt;
+    reactor.shutdown();
+
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(settlements, 1);
+    EXPECT_EQ(hook.submit_calls.load(), busy ? 2U : 1U);
+    EXPECT_EQ(reactor.take_gauges().bytes_submitted, stop || busy ? 8U : 4U);
+    EXPECT_TRUE(kvikio::test::holds_pattern(pipe.destination.data(), 0, 4));
+    if (stop) {
+      EXPECT_TRUE(res->stopped);
+      EXPECT_TRUE(std::all_of(pipe.destination.data() + 4, pipe.destination.data() + 8, [](auto b) {
+        return b == 0xEE;
+      }));
+    } else {
+      EXPECT_TRUE(res->ok && res->bytes == 4U);
+    }
+    if (busy) {
+      ASSERT_TRUE(peer && peer->ok && peer->bytes == 4U);
+      EXPECT_TRUE(kvikio::test::holds_pattern(extra_dst.data(), 0, 4));
+    }
+  }
+
+  // 4. Fail the flush for A while B is already in flight. Neither may be released before
+  //    drain observes both CQEs, even when synchronous cancellation is unavailable.
+  {
+    ReactorWrapHook hook;
+    kvikio::detail::ScopeExit reset_hook(
+      [] { wrap_hook.store(nullptr, std::memory_order_release); });
+    std::atomic<bool> submitted{false};
+    std::atomic<bool> observed{false};
+    std::atomic<bool> reaped_a{false};
+    bool taskrun = false;
+    std::optional<unsigned> head_at_error;
+    bool cancel_attempted = false;
+    PipeReads pipe_a{1, 1, 1};
+    PipeReads pipe_b{1, 1, 1};
+    pipe_b.destination.data()[0] = 0xEE;
+    hook.on_after_submit         = [&](io_uring* ring) {
+      if (hook.submit_calls.load() != 2U) return;
+      submitted.store(true);
+      taskrun = wait_for_completion(ring, /*pipe=*/true);
+      observed.store(true);
+    };
+    hook.on_get_events = [&](io_uring* ring) {
+      if (taskrun && !head_at_error) {
+        EXPECT_TRUE(has_taskrun(ring));
+        EXPECT_EQ(io_uring_cq_ready(ring), 0U);
+        head_at_error = *ring->cq.khead;
+        return -EIO;
+      }
+      // B is still empty and the wake CQE has been consumed. Only A can advance the CQ head.
+      if (cancel_attempted && head_at_error && *ring->cq.khead != *head_at_error) {
+        reaped_a.store(true);
+      }
+      return 0;
+    };
+    hook.on_sync_cancel = [&] {
+      cancel_attempted = true;
+      return -EOPNOTSUPP;
+    };
+    wrap_hook.store(&hook, std::memory_order_release);
+
+    TestReactor reactor{/*slices_per_pass=*/4};
+    wait_in_submit_and_wait(reactor.get(), hook);
+    auto writer_b = pipe_b.enqueue_on(reactor.get());
+    ASSERT_TRUE(waiting_with_depth(reactor.get(), 1));
+    wait_in_submit_and_wait(reactor.get(), hook);
+    auto writer_a = pipe_a.enqueue_on(reactor.get());
+    ASSERT_TRUE(eventually([&] { return submitted.load(); }, std::chrono::seconds{3}));
+    ASSERT_TRUE(write_all_nonblocking(writer_a.get(), std::array<std::uint8_t, 1>{0x5A}));
+    ASSERT_TRUE(eventually([&] { return observed.load(); }));
+    if (taskrun) {
+      ASSERT_TRUE(eventually([&] { return reaped_a.load(); }));
+      EXPECT_FALSE(reactor.get().is_accepting());
+      for (auto* request : {&pipe_a.requests.front(), &pipe_b.requests.front()}) {
+        EXPECT_EQ(request->tasks_remaining(), 1U);
+        EXPECT_FALSE(request->wait(std::chrono::seconds{0}).has_value());
+      }
+      EXPECT_EQ(pipe_b.destination.data()[0], 0xEE);
+    }
+    // Supply a real byte: EOF alone would produce EIO even without the injected failure.
+    ASSERT_TRUE(write_all_nonblocking(writer_b.get(), std::array<std::uint8_t, 1>{0x6B}));
+    auto const res_a = pipe_a.requests.front().wait(std::chrono::seconds{5});
+    auto const res_b = pipe_b.requests.front().wait(std::chrono::seconds{5});
+    ASSERT_TRUE(res_a && res_b);
+    EXPECT_EQ(pipe_a.destination.data()[0], 0x5A);
+    EXPECT_EQ(pipe_b.destination.data()[0], 0x6B);
+    if (taskrun) {
+      EXPECT_EQ(res_a->code, std::errc::io_error);
+      EXPECT_EQ(res_b->code, std::errc::io_error);
+    } else {
+      EXPECT_TRUE(res_a->ok && res_a->bytes == 1U);
+      EXPECT_TRUE(res_b->ok && res_b->bytes == 1U);
+    }
+  }
 }
 
 TEST_F(ReactorTest, low_service_grant_is_bound_to_one_request_and_survives_failures)
