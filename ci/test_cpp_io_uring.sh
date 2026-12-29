@@ -57,7 +57,7 @@ stage_gpu_test_variant() {
     | sed -nE 's/^[[:space:]]*Test[[:space:]]+#[0-9]+:[[:space:]]+([^[:space:]]+).*$/\1/p' \
     | sed '/^generate_resource_spec$/d' > "${tests_list}"
 
-  local -a required_tests=(IO_HOST_STAGING_TEST)
+  local -a required_tests=(IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST)
   local test_name
   for test_name in "${required_tests[@]}"; do
     if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then

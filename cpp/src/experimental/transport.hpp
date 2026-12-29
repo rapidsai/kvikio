@@ -12,6 +12,7 @@
 
 #include <cuda.h>
 
+#include <kvikio/experimental/io_context.hpp>
 #include <kvikio/experimental/io_types.hpp>
 
 #include "experimental/request.hpp"
@@ -149,7 +150,8 @@ class Transport {
   Transport() = default;
 };
 
-[[nodiscard]] std::unique_ptr<Transport> make_io_uring_transport(IoUringOptions const& options,
+[[nodiscard]] std::unique_ptr<Transport> make_io_uring_transport(IoContextOptions const& options,
+                                                                 CudaFaultCallback on_cuda_fault,
                                                                  WorkerExitListener* on_exit);
 
 }  // namespace kvikio::experimental::detail

@@ -4,6 +4,7 @@
  */
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <future>
 #include <limits>
@@ -28,10 +30,17 @@
 #include <utility>
 #include <vector>
 
-#include <kvikio/logger.hpp>
+#include <cuda.h>
 
+#include <kvikio/experimental/io_context.hpp>
+#include <kvikio/logger.hpp>
+#include <kvikio/shim/cuda.hpp>
+
+#include "experimental/async_utils.hpp"
+#include "experimental/io_uring/gpu_staging_planner.hpp"
 #include "experimental/io_uring/io_uring_reactor.hpp"
 #include "experimental/io_uring/io_uring_ring.hpp"
+#include "experimental/io_uring/worker_cuda_context.hpp"
 
 namespace kvikio::experimental::detail {
 
@@ -40,6 +49,7 @@ namespace {
 constexpr std::size_t default_num_slots      = 64;
 constexpr std::size_t min_rotation_quantum   = 8;
 constexpr std::size_t max_thread_name_length = 15;  // Linux pthread_setname_np limit
+constexpr std::chrono::microseconds copy_poll_interval{50};
 constexpr std::chrono::milliseconds drain_backoff_initial{1};
 constexpr std::chrono::milliseconds drain_backoff_max{100};
 constexpr std::uint64_t wake_user_data          = LIBURING_UDATA_TIMEOUT - 1;
@@ -49,6 +59,32 @@ constexpr std::uint32_t wake_sleeping_full      = 2;
 
 static_assert(max_slices_per_pass == default_num_slots,
               "max_slices_per_pass must match the reactor's default slot cap");
+static_assert(max_events_per_bucket == default_num_slots,
+              "max_events_per_bucket must match the reactor's default slot cap");
+
+[[nodiscard]] constexpr bool is_fixed_buffer_error(int errc) noexcept
+{
+  return errc == EINVAL || errc == EFAULT || errc == ENOBUFS || errc == ENOMEM ||
+         errc == EOPNOTSUPP;
+}
+
+[[nodiscard]] std::exception_ptr make_cuda_error(CUresult code, std::string_view context) noexcept
+{
+  try {
+    return std::make_exception_ptr(CudaError(code, context));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
+[[nodiscard]] std::exception_ptr make_invalid_arg_error(char const* what) noexcept
+{
+  try {
+    return std::make_exception_ptr(std::invalid_argument(what));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
 
 [[nodiscard]] constexpr std::size_t effective_slices_per_pass(std::size_t configured) noexcept
 {
@@ -116,6 +152,15 @@ class IntrusiveNodeList {
   [[nodiscard]] bool empty() const noexcept { return _head == nullptr; }
   [[nodiscard]] std::size_t size() const noexcept { return _size; }
   [[nodiscard]] RequestNode* front() const noexcept { return _head; }
+
+  void push_front(RequestNode* node) noexcept
+  {
+    assert(node != nullptr && node->next == nullptr);
+    node->next = _head;
+    _head      = node;
+    if (_tail == nullptr) { _tail = node; }
+    ++_size;
+  }
 
   void push_back(RequestNode* node) noexcept
   {
@@ -202,7 +247,7 @@ class IntrusiveNodeList {
   std::size_t _size{0};
 };
 
-enum class SlotState : std::uint8_t { IDLE, READING };
+enum class SlotState : std::uint8_t { IDLE, READING, COPYING };
 
 struct IoSlot {
   explicit IoSlot(int index) : index{index} {}
@@ -213,6 +258,8 @@ struct IoSlot {
   bool use_resume_iovecs{false};
   IoUringOp op;
   IovecVec resume_iovecs;
+  RequestNode* node{nullptr};
+  GpuSlotState gpu;
 
   void reset() noexcept
   {
@@ -221,16 +268,31 @@ struct IoSlot {
     bytes_read        = 0;
     state             = SlotState::IDLE;
     use_resume_iovecs = false;
+    node              = nullptr;
+    gpu.reset();
+  }
+
+  static void strip_trailing_padding(IovecVec& vec, std::size_t pad) noexcept
+  {
+    while (pad > 0 && !vec.empty()) {
+      auto& back = vec.back();
+      if (back.iov_len > pad) {
+        back.iov_len -= pad;
+        pad = 0;
+      } else {
+        pad -= back.iov_len;
+        vec.truncate(vec.size() - 1);
+      }
+    }
   }
 
   void fallback_to_buffered() noexcept
   {
     assert(op.file != nullptr);
-    // Strip EOF-tail alignment padding before retrying on the buffered descriptor.
+    // Strip alignment tail padding before retrying on the buffered descriptor.
     if (op.io_range.size > op.expected_bytes) {
       auto const pad = op.io_range.size - op.expected_bytes;
-      assert(op.iovecs.back().iov_len > pad);
-      op.iovecs.back().iov_len -= pad;
+      strip_trailing_padding(op.iovecs, pad);
       op.io_range.size = op.expected_bytes;
     }
     op.fd            = op.file->buffered_fd();
@@ -257,7 +319,7 @@ struct IoSlot {
       if (!is_direct_io_compatible(remaining, resume_iovecs.span(), op.file->alignment())) {
         auto const pad = op.io_range.size - op.expected_bytes;
         fallback_to_buffered();
-        resume_iovecs.back().iov_len -= pad;
+        strip_trailing_padding(resume_iovecs, pad);
         fell_back = true;
       }
     }
@@ -274,19 +336,33 @@ struct IoSlot {
     return fell_back;
   }
 
-  void prepare_sqe(io_uring_sqe* sqe) noexcept
+  void prepare_sqe(io_uring_sqe* sqe, bool fixed_buffers_registered) noexcept
   {
     assert(sqe != nullptr && state == SlotState::READING);
     auto const iovs = use_resume_iovecs ? resume_iovecs.span() : op.iovecs.span();
     assert(!iovs.empty());
-    auto const offset = op.io_range.offset + bytes_read;
-    if (iovs.size() == 1) {
+    auto const offset        = op.io_range.offset + bytes_read;
+    bool const can_use_fixed = fixed_buffers_registered && gpu.allow_fixed &&
+                               gpu.staging_block_indices.size() == 1 && bytes_read == 0 &&
+                               iovs.size() == 1;
+    if (can_use_fixed) {
+      auto const& iov = iovs.front();
+      io_uring_prep_read_fixed(sqe,
+                               op.fd,
+                               iov.iov_base,
+                               read_sqe_length(iov.iov_len),
+                               static_cast<__u64>(offset),
+                               gpu.staging_block_indices.front());
+      gpu.used_fixed = true;
+    } else if (iovs.size() == 1) {
       auto const& iov = iovs.front();
       io_uring_prep_read(
         sqe, op.fd, iov.iov_base, read_sqe_length(iov.iov_len), static_cast<__u64>(offset));
+      gpu.used_fixed = false;
     } else {
       io_uring_prep_readv(
         sqe, op.fd, iovs.data(), static_cast<unsigned>(iovs.size()), static_cast<__u64>(offset));
+      gpu.used_fixed = false;
     }
     io_uring_sqe_set_data64(sqe, static_cast<__u64>(index));
   }
@@ -294,15 +370,27 @@ struct IoSlot {
 
 }  // namespace
 
-/// Stack-allocated per-worker event-loop state; owns the ring, slots, and priority scheduler.
+/// Stack-allocated per-worker event-loop state; owns the ring, slots, staging free-list,
+/// per-device CUDA event pool, and priority scheduler.
 class IoUringReactor::Worker {
  public:
   Worker(IoUringReactor& reactor, std::stop_token const& stop_token)
     : _reactor{reactor},
       _stop_token{stop_token},
       _ring{static_cast<unsigned>(2 * default_num_slots)},
+      _cuda_ctx_cache{reactor._config.staging_blocks.empty() ? -1 : reactor._config.device_id,
+                      /*enable_cache=*/!reactor._config.staging_blocks.empty()},
+      _event_pool{
+        reactor._config.staging_blocks.empty()
+          ? std::size_t{0}
+          : (reactor._config.device_id >= 0 ? std::size_t{1} : max_direct_cached_devices)},
+      _slice_device_pool{reactor._config.staging_blocks.empty() ? std::size_t{0}
+                                                                : default_num_slots * 4},
+      _staging_blocks{reactor._config.staging_blocks},
+      _staging_block_bytes{reactor._config.staging_block_bytes},
       _available_slots{default_num_slots},
-      _low_service_interval{reactor._config.low_service_interval}
+      _low_service_interval{reactor._config.low_service_interval},
+      _low_preempt_tracker{reactor._config.initial_low_preempt_epoch}
   {
     if (auto const error = _ring.probe_enter(); error != 0) {
       throw std::system_error(
@@ -310,13 +398,57 @@ class IoUringReactor::Worker {
         std::generic_category(),
         IoUringRing::init_error_hint(error, "io_uring reactor: io_uring_enter failed"));
     }
+
+    // Host-only workers (`staging_blocks.empty()`) perform 0 CUDA calls and allocate 0 event
+    // buckets regardless of `device_id`. Only staged grouped workers bind eagerly at startup.
+    if (!_staging_blocks.empty()) {
+      if (reactor._config.device_id >= 0) {
+        if (auto const bind_res = _cuda_ctx_cache.bind_primary(reactor._config.device_id);
+            bind_res.rc != CUDA_SUCCESS) {
+          throw CudaError(bind_res.rc,
+                          "failed to bind grouped reactor worker to target CUDA device");
+        }
+      }
+
+      _slot_iov_capacity =
+        std::min(wide_iovec_capacity, std::max<std::size_t>(64, _staging_blocks.size()));
+      _staging_free.reserve(_staging_blocks.size());
+      for (std::size_t i = _staging_blocks.size(); i > 0; --i) {
+        _staging_free.push_back(static_cast<int>(i - 1));
+      }
+
+      std::vector<::iovec> reg_iovs;
+      reg_iovs.reserve(_staging_blocks.size());
+      for (void* block : _staging_blocks) {
+        reg_iovs.push_back(::iovec{block, _staging_block_bytes});
+      }
+      _fixed_buffers_registered = _ring.register_buffers(reg_iovs);
+
+      // Pre-allocate H2D copy and ready-notification scratch buffers so hot-path GPU reads
+      // perform 0 heap allocations.
+      auto const scratch_cap = wide_iovec_capacity + 1;
+      _copy_dsts.reserve(scratch_cap);
+      _copy_srcs.reserve(scratch_cap);
+      _copy_sizes.reserve(scratch_cap);
+      _copy_dst_scratch.resize(scratch_cap);
+      _copy_src_scratch.resize(scratch_cap);
+      _ready_scratch.reserve(scratch_cap + 1);
+    }
     _slots.reserve(default_num_slots);
     for (std::size_t index = 0; index < default_num_slots; ++index) {
-      _slots.emplace_back(static_cast<int>(index));
+      auto& slot = _slots.emplace_back(static_cast<int>(index));
+      if (!_staging_blocks.empty()) {
+        slot.op.iovecs.reserve(_slot_iov_capacity);
+        slot.resume_iovecs.reserve(_slot_iov_capacity);
+        slot.gpu.staging_block_indices.reserve(_slot_iov_capacity);
+      }
     }
     _incomplete.reserve(default_num_slots);
     _prepared.reserve(default_num_slots);
+    if (!_staging_blocks.empty()) { _pending_copies.reserve(default_num_slots); }
   }
+
+  ~Worker() noexcept = default;
 
   void run()
   {
@@ -324,6 +456,7 @@ class IoUringReactor::Worker {
     try {
       while (!_stop_token.stop_requested()) {
         reap_completions();
+        poll_copy_completions();
         if (_stop_token.stop_requested()) break;
         resubmit_incomplete();
         if (_stop_token.stop_requested()) break;
@@ -346,6 +479,15 @@ class IoUringReactor::Worker {
   }
 
  private:
+  [[nodiscard]] StagingPoolView staging_pool_view() noexcept
+  {
+    return StagingPoolView{_staging_blocks,
+                           _staging_block_bytes,
+                           _slot_iov_capacity,
+                           _reactor._config.use_direct_io,
+                           &_staging_free};
+  }
+
   void publish_gauges() noexcept
   {
     constexpr auto relaxed = std::memory_order_relaxed;
@@ -361,6 +503,8 @@ class IoUringReactor::Worker {
     _reactor._gauge_direct_fallbacks.store(_direct_fallbacks, relaxed);
     _reactor._gauge_preemptions.store(_preemptions, relaxed);
     _reactor._gauge_low_service_grants.store(_low_service_grants, relaxed);
+    _reactor._gauge_slice_device_pool_in_use.store(
+      _slice_device_pool.capacity() - _slice_device_pool.free_count(), relaxed);
   }
 
   void enqueue_local(RequestNode* node) noexcept
@@ -371,7 +515,11 @@ class IoUringReactor::Worker {
       _local_high.push_back(node);
     }
     ++_requests_started;
-    _may_expand = true;
+    // Another blocked request cannot unblock a stalled queue. Keep it queued until a block
+    // returns or runnable work arrives, instead of rescanning the backlog on each arrival.
+    if (_stalled_on_staging && !node_is_runnable_now(*node)) { return; }
+    _may_expand         = true;
+    _stalled_on_staging = false;
   }
 
   void drain_incoming() noexcept
@@ -389,20 +537,465 @@ class IoUringReactor::Worker {
     }
   }
 
+  void release_node_worker_credit(RequestNode* node) noexcept
+  {
+    if (node == nullptr) { return; }
+    assert(node->worker_credits > 0);
+    if (--node->worker_credits == 0) { node->device_tracker.release_all(&_slice_device_pool); }
+  }
+
+  void release_staging_blocks(IoSlot& slot) noexcept
+  {
+    if (slot.gpu.staging_block_indices.empty()) { return; }
+    for (int const blk_idx : slot.gpu.staging_block_indices) {
+      assert(blk_idx >= 0 && static_cast<std::size_t>(blk_idx) < _staging_blocks.size());
+      assert(_staging_free.size() < _staging_blocks.size());
+      _staging_free.push_back(blk_idx);
+    }
+    slot.gpu.staging_block_indices.clear();
+    _stalled_on_staging = false;
+    _may_expand         = true;
+  }
+
+  CUresult release_copy_event(IoSlot& slot,
+                              bool destroy_event = false,
+                              bool driver_dead   = false) noexcept
+  {
+    CUevent const ev = std::exchange(slot.gpu.copy_event, nullptr);
+    if (ev == nullptr || driver_dead) { return CUDA_SUCCESS; }
+    if (!destroy_event && !slot.gpu.copy_event_owned) {
+      _event_pool.release(std::max(0, slot.gpu.copy_device_id), ev);
+      return CUDA_SUCCESS;
+    }
+    if (slot.gpu.copy_ctx != nullptr) {
+      auto const bind = _cuda_ctx_cache.bind_context(slot.gpu.copy_ctx, slot.gpu.copy_device_id);
+      if (bind.rc != CUDA_SUCCESS) { return bind.rc; }
+    }
+    try {
+      return kvikio::cudaAPI::instance().EventDestroy(ev);
+    } catch (...) {
+      return CUDA_ERROR_UNKNOWN;
+    }
+  }
+
+  CUresult release_slot_context(IoSlot& slot, bool driver_dead) noexcept
+  {
+    if (driver_dead) { _cuda_ctx_cache.clear_cache_without_release(); }
+    if (!std::exchange(slot.gpu.owns_primary_ctx, false)) { return CUDA_SUCCESS; }
+    CUcontext const ctx = std::exchange(slot.gpu.copy_ctx, nullptr);
+    if (driver_dead) { return CUDA_SUCCESS; }
+    return _cuda_ctx_cache.release_slot_primary(ctx, slot.gpu.copy_device);
+  }
+
+  void suppress_slot_device(IoSlot& slot) noexcept
+  {
+    if (!slot.gpu.needs_h2d || slot.gpu.device_settled || slot.node == nullptr ||
+        slot.op.slice == nullptr || slot.op.observer == nullptr) {
+      return;
+    }
+    slot.gpu.device_settled = true;
+    auto const expected     = slot.op.slice->device_range.value_or(slot.op.slice->range).size;
+    auto const failed       = slot.gpu.device_copy_range.size;
+    slot.node->device_tracker.suppress_device_slice(
+      slot.op.slice_index, expected, failed, &_slice_device_pool);
+  }
+
   void release_slot(IoSlot& slot) noexcept
   {
     assert(slot.state != SlotState::IDLE);
+    release_copy_event(slot);
+    release_slot_context(slot, /*driver_dead=*/false);
+    release_staging_blocks(slot);
     int const idx = slot.index;
     slot.reset();
     _available_slots.release(idx);
   }
 
-  void settle_slot_error(IoSlot& slot, ErrorType const& error) noexcept
+  /// Emit completed valid `HOST` targets for a dual-target slot (and optionally `DEVICE` if
+  /// @p notify_device is true) in a single `on_ready_batch` callback wherever possible.
+  void emit_device_or_dual_ready(IoSlot& slot, bool emit_host, bool notify_device) noexcept
   {
-    if (slot.state != SlotState::IDLE) {
-      slot.op.finish_error(error);
-      release_slot(slot);
+    if (slot.op.observer == nullptr || slot.op.slice == nullptr) { return; }
+    auto const& slice      = *slot.op.slice;
+    auto const slice_index = slot.op.slice_index;
+
+    if (!emit_host) {
+      if (notify_device) {
+        _ready_scratch.clear();
+        _ready_scratch.push_back(make_device_ready_chunk(slice_index, slice));
+        slot.op.observer->on_ready_batch(_ready_scratch);
+        _cuda_ctx_cache.mark_user_callback_ran();
+      }
+      return;
     }
+
+    if (slice.host_chunks.empty()) {
+      bool const whole_slice = (slot.gpu.logical_range.size == slice.range.size);
+      if (!whole_slice) {
+        slot.op.observer->on_slice_progress(slice_index, slice, slot.gpu.logical_range, {}, true);
+        _cuda_ctx_cache.mark_user_callback_ran();
+      }
+      _ready_scratch.clear();
+      if (whole_slice) {
+        _ready_scratch.push_back(
+          ReadyChunk{slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer});
+      }
+      if (notify_device) { _ready_scratch.push_back(make_device_ready_chunk(slice_index, slice)); }
+      if (!_ready_scratch.empty()) {
+        slot.op.observer->on_ready_batch(_ready_scratch);
+        _cuda_ctx_cache.mark_user_callback_ran();
+      }
+      return;
+    }
+
+    // Scatter `host_chunks`: batch all unpublished chunks of this op plus optional `DEVICE`.
+    _ready_scratch.clear();
+    auto const first = slot.op.published_chunks;
+    auto const count = slot.op.chunks.count;
+    for (std::size_t offset = first; offset < count; ++offset) {
+      auto const& chunk = slice.host_chunks[slot.op.chunks.begin + offset];
+      _ready_scratch.push_back(
+        ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data});
+    }
+    slot.op.published_chunks = count;
+    if (notify_device) { _ready_scratch.push_back(make_device_ready_chunk(slice_index, slice)); }
+    if (!_ready_scratch.empty()) {
+      slot.op.observer->on_ready_batch(_ready_scratch);
+      _cuda_ctx_cache.mark_user_callback_ran();
+    }
+  }
+
+  /// Fail a slot whose disk read never launched H2D (no GPU work accesses its buffers).
+  void settle_slot_reading_error(IoSlot& slot,
+                                 ErrorType const& error,
+                                 bool publish_filled_host = true) noexcept
+  {
+    if (slot.state == SlotState::IDLE) { return; }
+    if (slot.gpu.needs_h2d) { suppress_slot_device(slot); }
+    if (slot.gpu.has_host_target && slot.gpu.needs_h2d && publish_filled_host &&
+        slot.bytes_read > 0) {
+      slot.op.publish_filled_chunks(slot.bytes_read);
+    }
+    release_copy_event(slot);
+    release_slot_context(slot, /*driver_dead=*/false);
+    release_staging_blocks(slot);
+    auto* const req_node = std::exchange(slot.node, nullptr);
+    release_node_worker_credit(req_node);
+    slot.op.finish_error(error);
+    _cuda_ctx_cache.mark_user_callback_ran();
+    release_slot(slot);
+  }
+
+  /// Complete a pure-device or dual-target slot once its H2D copy has landed on the GPU and its
+  /// event/context cleanup has succeeded without error.
+  void finish_device_copy_success(IoSlot& slot) noexcept
+  {
+    release_staging_blocks(slot);
+
+    bool notify_device = false;
+    if (slot.gpu.needs_h2d && !slot.gpu.device_settled && slot.op.slice != nullptr &&
+        slot.op.observer != nullptr) {
+      slot.gpu.device_settled = true;
+      auto const expected     = slot.op.slice->device_range.value_or(slot.op.slice->range).size;
+      if (slot.node != nullptr) {
+        notify_device = slot.node->device_tracker.record_device_bytes_copied(
+          slot.op.slice_index, expected, slot.gpu.device_copy_range.size, &_slice_device_pool);
+      } else {
+        notify_device = (slot.gpu.device_copy_range.size >= expected);
+      }
+    }
+
+    emit_device_or_dual_ready(slot, /*emit_host=*/slot.gpu.has_host_target, notify_device);
+
+    auto* const req_node = std::exchange(slot.node, nullptr);
+    release_node_worker_credit(req_node);
+    slot.op.settle_success_no_notify();
+    _cuda_ctx_cache.mark_user_callback_ran();
+    release_slot(slot);
+    _may_expand = true;
+  }
+
+  // Stop siblings on first failure, but keep this slot's credit until DMA has stopped.
+  // Repeated poll failures must not allocate an exception on every tick.
+  bool record_copy_error(IoSlot& slot, CUresult rc, char const* context) noexcept
+  {
+    if (rc == CUDA_SUCCESS) { return false; }
+    bool const fatal = is_fatal_report_cuda_error(rc);
+    if (slot.gpu.copy_error != CUDA_SUCCESS &&
+        (!fatal || is_fatal_report_cuda_error(slot.gpu.copy_error))) {
+      return false;
+    }
+    slot.gpu.copy_error = rc;
+    suppress_slot_device(slot);
+    slot.op.coordinator->record_error(make_cuda_error(rc, context), fatal);
+    return true;
+  }
+
+  // Notify only while the copy is still outstanding, outside the coordinator's error lock.
+  // A user callback may change the worker's CUDA context. Rebind before the next CUDA query.
+  bool report_pending_fault(IoSlot& slot, CUresult rc, char const* context) noexcept
+  {
+    if (!record_copy_error(slot, rc, context)) { return false; }
+    auto const& callback = _reactor._config.on_cuda_fault;
+    if (callback.invoke == nullptr) { return false; }
+    callback.invoke(slot.gpu.copy_device_id, rc, callback.user_data);
+    _cuda_ctx_cache.mark_user_callback_ran();
+    return true;
+  }
+
+  /// Called before any DMA, or once the target event, stream or driver proves DMA has stopped.
+  /// Merge cleanup errors before publishing DEVICE or retiring the final credit.
+  void settle_device_copy(IoSlot& slot, CUresult rc, char const* context) noexcept
+  {
+    record_copy_error(slot, rc, context);
+    bool const driver_dead = is_driver_dead_cuda_error(rc);
+    bool const destroy     = slot.gpu.copy_error != CUDA_SUCCESS;
+    auto const event_rc    = release_copy_event(slot, destroy, driver_dead);
+    record_copy_error(slot, event_rc, "release copy event");
+    auto const detach_rc =
+      release_slot_context(slot, driver_dead || is_driver_dead_cuda_error(event_rc));
+    record_copy_error(slot, detach_rc, "release slot CUDA context");
+    if (slot.gpu.copy_error == CUDA_SUCCESS) {
+      finish_device_copy_success(slot);
+      return;
+    }
+
+    release_staging_blocks(slot);
+
+    if (slot.gpu.has_host_target) {
+      emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
+    }
+
+    auto* const req_node = std::exchange(slot.node, nullptr);
+    release_node_worker_credit(req_node);
+    slot.op.finish_recorded_error();
+    _cuda_ctx_cache.mark_user_callback_ran();
+    release_slot(slot);
+    _may_expand = true;
+  }
+
+  /// Complete a dual-target slot rejected before H2D launch (e.g. unpinned caller host buffer).
+  void finish_device_copy_invalid_arg(IoSlot& slot, char const* msg) noexcept
+  {
+    suppress_slot_device(slot);
+    release_copy_event(slot);
+    auto const detach_rc = release_slot_context(slot, /*driver_dead=*/false);
+    release_staging_blocks(slot);
+    if (slot.gpu.has_host_target) {
+      emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
+    }
+    auto* const req_node = std::exchange(slot.node, nullptr);
+    release_node_worker_credit(req_node);
+    if (is_fatal_report_cuda_error(detach_rc)) {
+      slot.op.finish_error(make_cuda_error(detach_rc, "release slot CUDA context"),
+                           /*fatal_cuda_error=*/true);
+    } else {
+      slot.op.finish_error(make_invalid_arg_error(msg));
+    }
+    _cuda_ctx_cache.mark_user_callback_ran();
+    release_slot(slot);
+    _may_expand = true;
+  }
+
+  /// Transition a completed `READING` slot with `slot.gpu.needs_h2d == true` into async H2D copy.
+  void start_device_copy(IoSlot& slot) noexcept
+  {
+    if (_stop_token.stop_requested() || !slot.op.coordinator->should_continue()) {
+      suppress_slot_device(slot);
+      release_staging_blocks(slot);
+      if (slot.gpu.has_host_target) {
+        emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
+      }
+      auto* const req_node = std::exchange(slot.node, nullptr);
+      release_node_worker_credit(req_node);
+      slot.op.finish_error(canceled_error());
+      _cuda_ctx_cache.mark_user_callback_ran();
+      release_slot(slot);
+      _may_expand = true;
+      return;
+    }
+
+    int const device_id   = slot.gpu.copy_device_id >= 0 ? slot.gpu.copy_device_id : 0;
+    kvikio::cudaAPI* cuda = nullptr;
+    try {
+      cuda = &kvikio::cudaAPI::instance();
+    } catch (...) {
+      settle_device_copy(slot, CUDA_ERROR_NO_DEVICE, "cudaAPI");
+      return;
+    }
+
+    // Pre-launch: bind target device primary context and validate stream/capture/pinnedness.
+    auto const primary = _cuda_ctx_cache.acquire_primary(device_id);
+    if (primary.rc != CUDA_SUCCESS) {
+      settle_device_copy(slot, primary.rc, "cuDevicePrimaryCtxRetain");
+      return;
+    }
+
+    bool const named_stream   = !kvikio::is_default_cuda_stream(slot.gpu.copy_stream);
+    slot.gpu.copy_ctx         = primary.ctx;
+    slot.gpu.copy_device      = primary.device;
+    slot.gpu.owns_primary_ctx = primary.slot_owned;
+    slot.gpu.copy_event_owned = primary.slot_owned;
+    auto const bind_res =
+      _cuda_ctx_cache.bind_context(primary.ctx, device_id, /*verify_current=*/!named_stream);
+    if (bind_res.rc != CUDA_SUCCESS) {
+      settle_device_copy(slot, bind_res.rc, "bind worker CUDA context");
+      return;
+    }
+
+    if (named_stream) {
+      CUcontext stream_ctx{nullptr};
+      auto const ctx_rc = cuda->StreamGetCtx(slot.gpu.copy_stream, &stream_ctx);
+      if (ctx_rc != CUDA_SUCCESS) {
+        settle_device_copy(slot, ctx_rc, "cuStreamGetCtx");
+        return;
+      }
+      if (stream_ctx != primary.ctx) {
+        settle_device_copy(
+          slot,
+          CUDA_ERROR_INVALID_CONTEXT,
+          "cuStreamGetCtx: named stream must belong to target device primary context");
+        return;
+      }
+    }
+
+    if (auto const cap_rc = check_stream_not_capturing(*cuda, slot.gpu.copy_stream);
+        cap_rc != CUDA_SUCCESS) {
+      settle_device_copy(slot, cap_rc, "cuStreamIsCapturing");
+      return;
+    }
+
+    build_h2d_segments(slot.op, slot.gpu, _copy_dsts, _copy_srcs, _copy_sizes);
+    if (slot.gpu.has_host_target) {
+      if (auto const pin_rc = check_h2d_srcs_pinned(*cuda, _copy_srcs, _copy_sizes);
+          pin_rc != CUDA_SUCCESS) {
+        if (pin_rc == CUDA_ERROR_INVALID_VALUE) {
+          finish_device_copy_invalid_arg(
+            slot, "kvikio: dual-target slice requires CUDA page-locked (pinned) host memory");
+        } else {
+          settle_device_copy(slot, pin_rc, "cuMemHostGetFlags");
+        }
+        return;
+      }
+    }
+
+    CUevent ev{nullptr};
+    CUresult const ev_rc = slot.gpu.copy_event_owned
+                             ? cuda->EventCreate(&ev, CU_EVENT_DISABLE_TIMING)
+                             : _event_pool.acquire(device_id, ev);
+    if (ev_rc != CUDA_SUCCESS) {
+      settle_device_copy(slot, ev_rc, "cuEventCreate");
+      return;
+    }
+
+    // Alias translation may fail before the first driver copy. Only a copy attempt can leave
+    // this slot's buffers in use, including a partially submitted batch on the fallback path.
+    slot.gpu.copy_event = ev;
+    bool attempted{};
+    auto copy_rc = kvikio::detail::submit_memcpy_batch(_copy_dsts,
+                                                       _copy_srcs,
+                                                       _copy_sizes,
+                                                       slot.gpu.copy_stream,
+                                                       _copy_dst_scratch,
+                                                       _copy_src_scratch,
+                                                       attempted);
+    if (!attempted) {
+      settle_device_copy(slot, copy_rc, "prepare CUDA copy");
+      return;
+    }
+    char const* copy_op = "cuMemcpyBatchAsync";
+    if (copy_rc == CUDA_SUCCESS) {
+      copy_op = "cuEventRecord";
+      try {
+        copy_rc = cuda->EventRecord(ev, slot.gpu.copy_stream);
+      } catch (...) {
+        copy_rc = CUDA_ERROR_UNKNOWN;
+      }
+    }
+    slot.state = SlotState::COPYING;
+    if (copy_rc == CUDA_SUCCESS) {
+      slot.gpu.copy_poll_mode = CopyPollMode::EVENT_QUERY;
+    } else {
+      if (is_fatal_cuda_error(copy_rc)) {
+        settle_device_copy(slot, copy_rc, copy_op);
+        return;
+      }
+      if (copy_rc == CUDA_ERROR_INVALID_CONTEXT) { _cuda_ctx_cache.mark_user_callback_ran(); }
+      slot.gpu.copy_poll_mode = CopyPollMode::STREAM_QUERY;
+      report_pending_fault(slot, copy_rc, copy_op);
+    }
+    _pending_copies.push_back(slot.index);
+  }
+
+  /// Poll one `COPYING` slot; returns true iff the slot settled and was released.
+  [[nodiscard]] bool try_complete_copy_slot(IoSlot& slot) noexcept
+  {
+    // Another slot can consume the worker-wide dirty flag between polls of this event.
+    bool const verify_current = kvikio::is_default_cuda_stream(slot.gpu.copy_stream) ||
+                                slot.gpu.copy_poll_mode == CopyPollMode::RECHECK_EVENT;
+    auto const bind_res =
+      _cuda_ctx_cache.bind_context(slot.gpu.copy_ctx, slot.gpu.copy_device_id, verify_current);
+    if (bind_res.rc != CUDA_SUCCESS) {
+      // A failed switch can report an asynchronous error from the previous context.
+      // Only driver-wide death proves that this slot's DMA has stopped here.
+      if (bind_res.driver_dead) {
+        settle_device_copy(slot, bind_res.rc, "bind worker CUDA context");
+        return true;
+      }
+      report_pending_fault(slot, bind_res.rc, "bind worker CUDA context");
+      return false;
+    }
+
+    kvikio::cudaAPI* cuda = nullptr;
+    try {
+      cuda = &kvikio::cudaAPI::instance();
+    } catch (...) {
+      return false;
+    }
+
+    if (slot.gpu.copy_poll_mode != CopyPollMode::STREAM_QUERY) {
+      slot.gpu.copy_poll_mode = CopyPollMode::EVENT_QUERY;
+      auto const ev_rc        = cuda->EventQuery(slot.gpu.copy_event);
+      if (ev_rc == CUDA_ERROR_NOT_READY) { return false; }
+      if (ev_rc == CUDA_SUCCESS || is_fatal_cuda_error(ev_rc)) {
+        settle_device_copy(slot, ev_rc, "cuEventQuery");
+        return true;
+      }
+      if (ev_rc == CUDA_ERROR_INVALID_CONTEXT) {
+        _cuda_ctx_cache.mark_user_callback_ran();
+        if (!bind_res.freshly_bound) {
+          slot.gpu.copy_poll_mode = CopyPollMode::RECHECK_EVENT;
+          return false;
+        }
+      }
+      // Keep polling the recorded event. The stream may contain unrelated later work.
+      // If the event keeps failing, a successful query of the same stream also proves safety.
+      if (report_pending_fault(slot, ev_rc, "cuEventQuery")) { return false; }
+    }
+
+    auto const stream_rc = cuda->StreamQuery(slot.gpu.copy_stream);
+    if (stream_rc == CUDA_SUCCESS || is_fatal_cuda_error(stream_rc)) {
+      settle_device_copy(slot, stream_rc, "cuStreamQuery");
+      return true;
+    }
+    if (stream_rc != CUDA_ERROR_NOT_READY) {
+      report_pending_fault(slot, stream_rc, "cuStreamQuery");
+    }
+    if (stream_rc == CUDA_ERROR_INVALID_CONTEXT) { _cuda_ctx_cache.mark_user_callback_ran(); }
+    return false;
+  }
+
+  void poll_copy_completions() noexcept
+  {
+    if (_pending_copies.empty()) { return; }
+    std::size_t write_idx = 0;
+    for (std::size_t read_idx = 0; read_idx < _pending_copies.size(); ++read_idx) {
+      int const slot_idx = _pending_copies[read_idx];
+      auto& slot         = _slots[static_cast<std::size_t>(slot_idx)];
+      if (slot.state != SlotState::COPYING) { continue; }
+      if (!try_complete_copy_slot(slot)) { _pending_copies[write_idx++] = slot_idx; }
+    }
+    _pending_copies.resize(write_idx);
   }
 
   void cancel_node(RequestNode* node, ErrorType const& error) noexcept
@@ -410,9 +1003,31 @@ class IoUringReactor::Worker {
     auto const bytes  = node->remaining_bytes();
     auto* const owner = node->owner;
     _reactor._queued_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+
+    if (node->observer() != nullptr && !node->empty() &&
+        (node->chunk_cursor != 0 || node->byte_cursor != 0)) {
+      auto const& slice = node->slices()[node->slice_index];
+      if (slice.device_buffer != nullptr) {
+        std::size_t const rem_begin =
+          !slice.host_chunks.empty()
+            ? (slice.host_chunks[node->chunk_cursor].range.offset + node->byte_cursor)
+            : (slice.range.offset + node->byte_cursor);
+        std::size_t const rem_end = slice.range.end();
+        auto const dev_range      = slice.device_range.value_or(slice.range);
+        auto const isect_begin    = std::max(rem_begin, dev_range.offset);
+        auto const isect_end      = std::min(rem_end, dev_range.end());
+        if (isect_end > isect_begin) {
+          node->device_tracker.suppress_device_slice(
+            node->slice_index, dev_range.size, isect_end - isect_begin, &_slice_device_pool);
+        }
+      }
+    }
+
+    release_node_worker_credit(node);
     // Settling the node's single credit may destroy `Operation` immediately; touch nothing on
     // `node` afterwards.
     owner->report_error(error);
+    _cuda_ctx_cache.mark_user_callback_ran();
   }
 
   void clear_low_grant() noexcept
@@ -424,9 +1039,18 @@ class IoUringReactor::Worker {
   void clear_low_queue_state() noexcept
   {
     clear_low_grant();
-    _low_in_progress_node = nullptr;
-    _low_pass_blocker     = nullptr;
-    _high_turns_over_low  = 0;
+    _low_preempt_tracker.reset_empty();
+    _low_pass_blocker    = nullptr;
+    _high_turns_over_low = 0;
+  }
+
+  [[nodiscard]] bool node_is_runnable_now(RequestNode const& node) const noexcept
+  {
+    if (!_staging_free.empty() || _staging_blocks.empty() || node.empty()) { return true; }
+    auto const& cur_slice = node.slices()[node.slice_index];
+    bool const has_host_target =
+      (cur_slice.host_buffer != nullptr || !cur_slice.host_chunks.empty());
+    return has_host_target || cur_slice.device_buffer == nullptr;
   }
 
   void cancel_stopped_work() noexcept
@@ -437,16 +1061,36 @@ class IoUringReactor::Worker {
     // past `_scanned_stop_epoch` and triggers another pass.
     _scanned_stop_epoch = epoch;
 
-    bool const had_high      = !_local_high.empty();
-    bool removed_grant_owner = false;
-    bool removed_low_blocker = false;
+    bool removed_runnable_high  = false;
+    bool any_runnable_high_left = false;
+    bool any_runnable_low_left  = false;
+    bool removed_grant_owner    = false;
+    bool removed_low_blocker    = false;
 
     auto const stopped = [](RequestNode const& node) noexcept {
       return !node.owner->should_continue();
     };
-    auto const on_cancel =
-      [this, &removed_grant_owner, &removed_low_blocker](RequestNode* node) noexcept {
-        // Compare tracked pointers before `cancel_node` settles the credit and may destroy `node`.
+    _local_high.remove_if(
+      [&](RequestNode const& node) noexcept {
+        if (stopped(node)) { return true; }
+        if (!any_runnable_high_left && node_is_runnable_now(node)) {
+          any_runnable_high_left = true;
+        }
+        return false;
+      },
+      [&](RequestNode* node) noexcept {
+        if (!removed_runnable_high && node_is_runnable_now(*node)) { removed_runnable_high = true; }
+        cancel_node(node, canceled_error());
+      });
+    _local_low.remove_if(
+      [&](RequestNode const& node) noexcept {
+        if (stopped(node)) { return true; }
+        if (!any_runnable_low_left && node_is_runnable_now(node)) { any_runnable_low_left = true; }
+        return false;
+      },
+      [&](RequestNode* node) noexcept {
+        // Compare tracked pointers and clear preemption marks before `cancel_node` may destroy
+        // `node`.
         if (node == _low_grant_node) {
           removed_grant_owner = true;
           clear_low_grant();
@@ -455,20 +1099,21 @@ class IoUringReactor::Worker {
           removed_low_blocker = true;
           _low_pass_blocker   = nullptr;
         }
-        if (node == _low_in_progress_node) { _low_in_progress_node = nullptr; }
+        _low_preempt_tracker.clear_mark(*node);
         cancel_node(node, canceled_error());
-      };
-    _local_high.remove_if(stopped, on_cancel);
-    _local_low.remove_if(stopped, on_cancel);
+      });
     if (_local_low.empty()) { clear_low_queue_state(); }
 
+    bool const no_runnable_high_left = !any_runnable_high_left;
     bool const low_runnable_now =
-      !_local_low.empty() &&
-      (_local_high.empty() ||
+      any_runnable_low_left &&
+      (no_runnable_high_left ||
        (_low_service_interval != 0 && _high_turns_over_low >= _low_service_interval));
-    if ((had_high && _local_high.empty() && !_local_low.empty()) ||
-        ((removed_low_blocker || removed_grant_owner) && low_runnable_now)) {
-      _may_expand = true;
+    if (_low_pass_blocker == nullptr &&
+        ((removed_runnable_high && no_runnable_high_left && any_runnable_low_left) ||
+         ((removed_low_blocker || removed_grant_owner) && low_runnable_now))) {
+      _may_expand         = true;
+      _stalled_on_staging = false;
     }
   }
 
@@ -492,7 +1137,7 @@ class IoUringReactor::Worker {
       // Defensive guard for internal timeout CQEs; holds no inflight credit.
       if (user_data == LIBURING_UDATA_TIMEOUT) continue;
       // Internal eventfd poll wakeup; holds no inflight credit and must not trigger extra
-      // expansion on its own (`drain_incoming()` sets `_may_expand` if a request actually arrived).
+      // expansion on its own (`drain_incoming()` enables expansion when new work can progress).
       if (user_data == wake_user_data) {
         _wake_armed = false;
         drain_wake_fd();
@@ -517,9 +1162,15 @@ class IoUringReactor::Worker {
           // The file system refused this O_DIRECT read: read it again through the page cache.
           slot.fallback_to_buffered();
           ++_direct_fallbacks;
+          if (slot.gpu.used_fixed) { slot.gpu.allow_fixed = false; }
+          _incomplete.push_back(index);
+        } else if (slot.gpu.used_fixed && is_fixed_buffer_error(errc)) {
+          // Kernel rejected READ_FIXED on buffered fd; disable fixed buffers for this ring.
+          _fixed_buffers_registered = false;
+          slot.gpu.allow_fixed      = false;
           _incomplete.push_back(index);
         } else {
-          settle_slot_error(slot, std::error_code{errc, std::generic_category()});
+          settle_slot_reading_error(slot, std::error_code{errc, std::generic_category()});
         }
         continue;
       }
@@ -527,20 +1178,43 @@ class IoUringReactor::Worker {
       auto const completed = static_cast<std::size_t>(result);
       auto const remaining = slot.op.io_range.size - slot.bytes_read;
       if (completed > remaining) {
-        settle_slot_error(slot, std::make_error_code(std::errc::io_error));
+        settle_slot_reading_error(
+          slot, std::make_error_code(std::errc::io_error), /*publish_filled_host=*/false);
         continue;
       }
       slot.bytes_read += completed;
 
       if (slot.bytes_read >= slot.op.expected_bytes) {
-        slot.op.finish_success();
-        release_slot(slot);
+        bool const is_contiguous_dual = slot.gpu.has_host_target && slot.op.slice != nullptr &&
+                                        slot.op.slice->device_buffer != nullptr &&
+                                        slot.op.slice->host_chunks.empty();
+        if (slot.gpu.needs_h2d) {
+          start_device_copy(slot);
+        } else if (is_contiguous_dual) {
+          emit_device_or_dual_ready(slot, /*emit_host=*/true, /*notify_device=*/false);
+          auto* const req_node = std::exchange(slot.node, nullptr);
+          release_node_worker_credit(req_node);
+          slot.op.settle_success_no_notify();
+          _cuda_ctx_cache.mark_user_callback_ran();
+          release_slot(slot);
+        } else {
+          auto* const req_node = std::exchange(slot.node, nullptr);
+          release_node_worker_credit(req_node);
+          slot.op.finish_success();
+          _cuda_ctx_cache.mark_user_callback_ran();
+          release_slot(slot);
+        }
         continue;
       }
-      if (completed > 0) { slot.op.publish_filled_chunks(slot.bytes_read); }
+      // Never publish HOST chunks early for an op intersecting `device_range` (GPU will still read
+      // them during H2D).
+      if (completed > 0 && !slot.gpu.needs_h2d) {
+        slot.op.publish_filled_chunks(slot.bytes_read);
+        _cuda_ctx_cache.mark_user_callback_ran();
+      }
       if (completed == 0) {
         // EOF before the range is filled: the file was truncated after it was opened.
-        settle_slot_error(slot, std::make_error_code(std::errc::io_error));
+        settle_slot_reading_error(slot, std::make_error_code(std::errc::io_error));
         continue;
       }
 
@@ -559,7 +1233,7 @@ class IoUringReactor::Worker {
         continue;
       }
       if (!slot.op.coordinator->should_continue()) {
-        settle_slot_error(slot, canceled_error());
+        settle_slot_reading_error(slot, canceled_error());
         ++input;
         continue;
       }
@@ -569,10 +1243,10 @@ class IoUringReactor::Worker {
         if (slot.prepare_remaining_iovecs(_reactor._config.submission_cap)) { ++_direct_fallbacks; }
         auto* sqe = _ring.get_sqe();
         if (sqe == nullptr) break;
-        slot.prepare_sqe(sqe);
+        slot.prepare_sqe(sqe, _fixed_buffers_registered);
         ++submitted_count;
       } catch (...) {
-        settle_slot_error(slot, std::current_exception());
+        settle_slot_reading_error(slot, std::current_exception());
       }
       ++input;
     }
@@ -600,6 +1274,7 @@ class IoUringReactor::Worker {
   struct ExpandPassResult {
     bool kept{false};
     std::size_t ops_done{0};
+    bool stalled_on_staging{false};
   };
 
   // Expand up to `op_limit` physical operations of `node` directly into free slots. Counting
@@ -613,12 +1288,29 @@ class IoUringReactor::Worker {
     while (ops_done < op_limit && !_available_slots.empty() && !_stop_token.stop_requested()) {
       if (!node->owner->should_continue()) {
         cancel_node(node, canceled_error());
-        return {false, ops_done};
+        return {false, ops_done, false};
       }
       if (node->empty()) {
         auto* const owner = node->owner;
+        release_node_worker_credit(node);
         owner->on_complete();
-        return {false, ops_done};
+        _cuda_ctx_cache.mark_user_callback_ran();
+        return {false, ops_done, false};
+      }
+
+      auto const& cur_slice = node->slices()[node->slice_index];
+      bool const has_host_target =
+        (cur_slice.host_buffer != nullptr || !cur_slice.host_chunks.empty());
+      bool const has_device_target = (cur_slice.device_buffer != nullptr);
+      if (has_device_target && (_staging_blocks.empty() || _staging_block_bytes == 0)) {
+        cancel_node(node, std::make_error_code(std::errc::operation_not_supported));
+        return {false, ops_done, false};
+      }
+      bool const is_pure_device = (!has_host_target && has_device_target);
+      if (is_pure_device && _staging_free.empty()) {
+        // Backpressure: all staging blocks are held by in-flight reads/H2D copies; yield so
+        // host-only / dual-target requests can still make progress while copies drain.
+        return {true, ops_done, true};
       }
 
       int const slot_idx = _available_slots.try_acquire();
@@ -629,27 +1321,49 @@ class IoUringReactor::Worker {
       auto const backlog =
         std::max(_reactor._queued_bytes.load(std::memory_order_relaxed), node->remaining_bytes());
       PlanStep step{};
-      try {
-        step = plan_next_op_into(*node, slot.op, _reactor._config.use_direct_io, backlog);
-      } catch (...) {
-        slot.op.clear();
-        _available_slots.release(slot_idx);
-        // `node` still owns its 1 credit, so `cancel_node` safely settles it with the error.
-        cancel_node(node, std::current_exception());
-        return {false, ops_done};
+      if (is_pure_device) {
+        auto staging = staging_pool_view();
+        try {
+          step = plan_staged_device_op(*node, slot.op, slot.gpu, staging, backlog);
+        } catch (...) {
+          release_staging_blocks(slot);
+          slot.gpu.reset();
+          slot.op.clear();
+          _available_slots.release(slot_idx);
+          cancel_node(node, std::current_exception());
+          return {false, ops_done, false};
+        }
+      } else {
+        try {
+          step = plan_next_op_into(*node, slot.op, _reactor._config.use_direct_io, backlog);
+        } catch (...) {
+          slot.op.clear();
+          _available_slots.release(slot_idx);
+          // `node` still owns its 1 credit, so `cancel_node` safely settles it with the error.
+          cancel_node(node, std::current_exception());
+          return {false, ops_done, false};
+        }
+        slot.gpu.logical_range   = ByteRange{slot.op.io_range.offset, slot.op.expected_bytes};
+        slot.gpu.has_host_target = true;
+        slot.gpu.allow_fixed     = false;
+        slot.gpu.used_fixed      = false;
+        slot.gpu.device_settled  = false;
+        configure_slot_device_intersection(slot.gpu, *node, cur_slice);
       }
 
       _reactor._queued_bytes.fetch_sub(step.bytes, std::memory_order_relaxed);
       ++ops_done;
-      ++node->quantum_ops_used;
+      if (node->priority() != IoPriority::LOW) { ++node->quantum_ops_used; }
 
       bool const node_done = node->empty();
       if (!node_done) {
         // Node retains its 1 credit; mint 1 new credit for this slot before publishing the SQE.
+        ++node->worker_credits;
         node->owner->add_tasks(1);
       }
       // If `node_done`, this slot inherits `node`'s 1 credit directly; never touch `node` below.
 
+      slot.node       = node;
       slot.state      = SlotState::READING;
       slot.bytes_read = 0;
       try {
@@ -657,19 +1371,19 @@ class IoUringReactor::Worker {
         auto* sqe = _ring.get_sqe();
         if (sqe == nullptr) {
           _incomplete.push_back(slot_idx);
-          return {!node_done, ops_done};
+          return {!node_done, ops_done, false};
         }
-        slot.prepare_sqe(sqe);
+        slot.prepare_sqe(sqe, _fixed_buffers_registered);
         _prepared.push_back(slot_idx);
       } catch (...) {
-        settle_slot_error(slot, std::current_exception());
+        settle_slot_reading_error(slot, std::current_exception(), /*publish_filled_host=*/false);
         if (!node_done) { cancel_node(node, canceled_error()); }
-        return {false, ops_done};
+        return {false, ops_done, false};
       }
 
-      if (node_done) { return {false, ops_done}; }
+      if (node_done) { return {false, ops_done, false}; }
     }
-    return {true, ops_done};
+    return {true, ops_done, false};
   }
 
   void expand_work() noexcept
@@ -681,11 +1395,17 @@ class IoUringReactor::Worker {
 
     // Visit each distinct queued HIGH request at most once per pass so concurrent HIGH requests
     // fill free slots and rotate after `_rotation_quantum`. LOW requests drain strictly FIFO at
-    // `_local_low.front()` without interleaving or rotating behind younger LOW requests.
+    // `_local_low.front()` unless staging blocks progress. A due grant promotes the first
+    // runnable LOW to the front. While that owner is stalled, at most one other LOW may run
+    // per pass, and only if there is no runnable HIGH.
     IntrusiveNodeList deferred_high;
     IntrusiveNodeList rotated_high;
     IntrusiveNodeList deferred_low;
-    bool low_head_ran = false;
+    bool bypass_low_ran            = false;
+    bool any_low_stalled_this_pass = false;
+    bool any_expanded              = false;
+    bool any_stalled_on_staging    = false;
+    bool any_high_runnable_left    = false;
 
     while (!_available_slots.empty() && !_stop_token.stop_requested()) {
       bool const any_high = !_local_high.empty() || !deferred_high.empty() || !rotated_high.empty();
@@ -696,27 +1416,60 @@ class IoUringReactor::Worker {
       }
       if (!any_low) { clear_low_queue_state(); }
 
+      bool const low_head_ran     = _low_pass_blocker != nullptr;
       bool const continuing_grant = _low_grant_node != nullptr && any_low;
       bool const trigger_grant    = !continuing_grant && any_low && _low_service_interval != 0 &&
                                  _high_turns_over_low >= _low_service_interval;
       bool const want_low = continuing_grant || trigger_grant || !any_high;
 
-      bool serve_low = want_low;
+      bool serve_low           = want_low;
+      bool serving_grant_owner = false;
+      bool staging_bypass      = false;
       if (serve_low) {
-        bool const low_available = !low_head_ran && !_local_low.empty() &&
-                                   (!continuing_grant || _local_low.front() == _low_grant_node);
-        if (!low_available) {
-          // The front LOW request already ran this pass (or is deferred). Keep grant/turn state
-          // for the next pass instead of stranding queued HIGH requests while ring slots are free.
-          if (_local_high.empty()) break;
-          serve_low = false;
+        if (continuing_grant) {
+          if (!low_head_ran && !_local_low.empty() && _local_low.front() == _low_grant_node) {
+            serving_grant_owner = true;
+          } else if (!_local_high.empty()) {
+            // Grant owner already tried/stalled this pass; let runnable HIGH go first.
+            serve_low = false;
+          } else if (!any_high_runnable_left && any_low_stalled_this_pass && !low_head_ran &&
+                     !bypass_low_ran && !_local_low.empty()) {
+            // No runnable HIGH remains and grant owner stalled on staging: allow at most one
+            // subsequent host-only LOW to bypass without touching the owner's grant.
+            staging_bypass = true;
+          } else {
+            break;
+          }
+        } else if (trigger_grant) {
+          // No grant owner yet. Skip staging-blocked nodes until one actually makes progress.
+          if (!low_head_ran && !bypass_low_ran && !_local_low.empty()) {
+            serving_grant_owner = true;
+          } else if (!_local_high.empty()) {
+            serve_low = false;
+          } else {
+            break;
+          }
+        } else {
+          if (!low_head_ran && !bypass_low_ran && !_local_low.empty()) {
+            staging_bypass = any_low_stalled_this_pass;
+          } else {
+            break;
+          }
         }
       } else if (_local_high.empty()) {
-        break;
+        // Every remaining HIGH request is stalled on staging blocks (none remain runnable): do not
+        // let staging-stalled HIGH device requests starve LOW host-only requests while ring slots
+        // are free.
+        if (!any_high_runnable_left && !low_head_ran && !bypass_low_ran && !_local_low.empty()) {
+          serve_low      = true;
+          staging_bypass = true;
+        } else {
+          break;
+        }
       }
 
       auto& queue             = serve_low ? _local_low : _local_high;
-      bool const grant_active = serve_low && (continuing_grant || trigger_grant);
+      bool const grant_active = serve_low && serving_grant_owner;
       std::size_t limit       = _reactor._slices_per_pass;
       if (grant_active) {
         std::size_t const grant_budget =
@@ -725,54 +1478,92 @@ class IoUringReactor::Worker {
       }
 
       auto* const node = queue.pop_front();
-      // Cache tracked pointer identity before `expand_node_pass` because `!result.kept` may
-      // destroy `node` before returning; never read or compare `node` when `!result.kept`.
-      bool const was_grant_owner      = (node == _low_grant_node);
-      bool const was_in_progress_node = (node == _low_in_progress_node);
-      auto const result               = expand_node_pass(node, limit);
+      // Cache tracked identity and preemption mark before `expand_node_pass` because `!result.kept`
+      // may destroy `node` before returning; never read or compare `node` when `!result.kept`.
+      bool const was_grant_owner    = (node == _low_grant_node);
+      bool const was_preempt_marked = serve_low && _low_preempt_tracker.is_marked(*node);
+      bool const had_staging        = !_staging_free.empty();
+      auto const result             = expand_node_pass(node, limit);
+      if (result.ops_done > 0) { any_expanded = true; }
+      if (result.stalled_on_staging) { any_stalled_on_staging = true; }
+
+      // A later op can take the last block after an earlier node reached its pass limit.
+      // Recheck only on that transition. Every node deferred before it used at least one slot.
+      if (had_staging && _staging_free.empty() && !_local_low.empty()) {
+        if (_low_pass_blocker != nullptr && !node_is_runnable_now(*_low_pass_blocker)) {
+          _low_pass_blocker         = nullptr;
+          any_low_stalled_this_pass = true;
+        }
+        if (any_high_runnable_left) {
+          auto const has_runnable = [&](RequestNode const* it) {
+            for (; it != nullptr; it = it->next) {
+              if (node_is_runnable_now(*it)) { return true; }
+            }
+            return false;
+          };
+          any_high_runnable_left =
+            has_runnable(deferred_high.front()) || has_runnable(rotated_high.front());
+        }
+      }
 
       if (serve_low) {
         if (!result.kept) {
           if (was_grant_owner) { clear_low_grant(); }
-          if (was_in_progress_node) { _low_in_progress_node = nullptr; }
+          if (was_preempt_marked) { _low_preempt_tracker.on_consumed_marked(); }
         }
         if (result.ops_done > 0) {
-          _high_turns_over_low = 0;
-          if (trigger_grant) {
-            ++_low_service_grants;
-            auto const rem = _reactor._low_service_quantum -
-                             std::min(_reactor._low_service_quantum, result.ops_done);
-            if (result.kept && rem > 0) {
-              _low_grant_node     = node;
-              _low_grant_ops_left = rem;
+          if (!staging_bypass) { _high_turns_over_low = 0; }
+          if (grant_active) {
+            if (trigger_grant) {
+              ++_low_service_grants;
+              auto const rem = _reactor._low_service_quantum -
+                               std::min(_reactor._low_service_quantum, result.ops_done);
+              if (result.kept && rem > 0) {
+                _low_grant_node     = node;
+                _low_grant_ops_left = rem;
+              } else {
+                clear_low_grant();
+              }
             } else {
-              clear_low_grant();
+              _low_grant_ops_left -= std::min(_low_grant_ops_left, result.ops_done);
+              if (!result.kept || _low_grant_ops_left == 0) { clear_low_grant(); }
             }
-          } else if (continuing_grant) {
-            _low_grant_ops_left -= std::min(_low_grant_ops_left, result.ops_done);
-            if (!result.kept || _low_grant_ops_left == 0) { clear_low_grant(); }
           }
+          if (staging_bypass || any_low_stalled_this_pass) { bypass_low_ran = true; }
+          // Only positive progress updates preemption marks (zero-progress grant attempts preserve
+          // any prior non-grant mark).
           if (result.kept) {
-            if (!grant_active && _low_in_progress_node == nullptr) {
-              _low_in_progress_node = node;
-            } else if (grant_active) {
-              _low_in_progress_node = nullptr;
+            if (grant_active) {
+              _low_preempt_tracker.clear_mark(*node);
+            } else {
+              _low_preempt_tracker.mark(*node);
             }
           }
         }
         if (!result.kept) continue;
-        deferred_low.push_back(node);
-        low_head_ran      = true;
-        _low_pass_blocker = node;
+
+        if (node == _low_grant_node) {
+          deferred_low.push_front(node);
+        } else {
+          deferred_low.push_back(node);
+        }
+        // Reaching the op limit can hide a staging stall at the very next slice.
+        if (result.stalled_on_staging || (!_local_low.empty() && !node_is_runnable_now(*node))) {
+          any_low_stalled_this_pass = true;
+        } else {
+          _low_pass_blocker = node;
+        }
       } else {
         if (result.ops_done > 0) {
-          if (_low_in_progress_node != nullptr) {
+          if (_low_preempt_tracker.on_high_progress(_local_low.front(), deferred_low.front())) {
             ++_preemptions;
-            _low_in_progress_node = nullptr;
           }
           if (any_low) { ++_high_turns_over_low; }
         }
         if (!result.kept) continue;
+        if (!result.stalled_on_staging && !any_high_runnable_left && !_local_low.empty()) {
+          any_high_runnable_left = node_is_runnable_now(*node);
+        }
         if (node->quantum_ops_used >= _reactor._rotation_quantum) {
           node->quantum_ops_used = 0;
           rotated_high.push_back(node);
@@ -786,23 +1577,42 @@ class IoUringReactor::Worker {
     _local_high.append(rotated_high);
     _local_low.prepend(deferred_low);
     if (_local_low.empty()) { clear_low_queue_state(); }
+    _stalled_on_staging = any_stalled_on_staging && !any_expanded;
+  }
+
+  [[nodiscard]] bool can_expand_local_work() const noexcept
+  {
+    if (_local_high.empty() && _local_low.empty()) { return false; }
+    if (_available_slots.empty()) { return false; }
+    return !_stalled_on_staging || !_staging_free.empty();
   }
 
   bool wait_for_events()
   {
-    if (_inflight == 0 && (!_incomplete.empty() || !_local_high.empty() || !_local_low.empty())) {
-      // Nothing in flight, yet local work remains (e.g. a pass only cancelled stopped work):
-      // keep making progress without sleeping.
+    if (!_incomplete.empty()) {
+      if (_inflight != 0 && _ring.has_pending_taskwork()) {
+        if (auto const error = _ring.run_deferred_taskwork(); error != 0) {
+          throw std::system_error(
+            error, std::generic_category(), "io_uring reactor: io_uring_get_events");
+        }
+      }
+      _may_expand = true;
+      return true;
+    }
+    if (_inflight == 0 && can_expand_local_work()) {
+      // Nothing in flight on disk and local work can expand immediately (e.g. a pass only
+      // cancelled stopped work or copies just freed staging): keep making progress without sleep.
       _may_expand = true;
       return true;
     }
 
-    // Clear `_may_expand` while waiting on in-flight ops so spurious wakeups cannot expand
-    // additional passes; a real CQE (`reap_completions()`) or new arrival (`drain_incoming()`)
-    // re-enables expansion.
-    if (_inflight != 0) { _may_expand = false; }
+    // Clear `_may_expand` while waiting on in-flight disk/GPU ops so spurious wakeups cannot
+    // expand additional passes; a real CQE (`reap_completions()`), finished copy
+    // (`poll_copy_completions()`), or new arrival (`drain_incoming()`) re-enables expansion.
+    if (_inflight != 0 || !_pending_copies.empty()) { _may_expand = false; }
 
     for (;;) {
+      poll_copy_completions();
       drain_incoming();
       cancel_stopped_work();
       if (_stop_token.stop_requested() || !_reactor._incoming.is_open()) { return false; }
@@ -817,14 +1627,19 @@ class IoUringReactor::Worker {
         }
       }
 
-      if (!_incomplete.empty() || (_may_expand && !_available_slots.empty() &&
-                                   (!_local_high.empty() || !_local_low.empty()))) {
+      if (!_incomplete.empty() || (_may_expand && can_expand_local_work())) { return true; }
+      if (_inflight == 0 && _pending_copies.empty() &&
+          (!_local_high.empty() || !_local_low.empty())) {
+        _may_expand         = true;
+        _stalled_on_staging = false;
         return true;
       }
 
       if (_ring.cq_ready() != 0) {
         reap_completions();
-        if (!_incomplete.empty() || _may_expand || _inflight == 0) { return true; }
+        if (_may_expand || !_incomplete.empty() || (_inflight == 0 && _pending_copies.empty())) {
+          return true;
+        }
         continue;
       }
 
@@ -836,13 +1651,18 @@ class IoUringReactor::Worker {
         continue;
       }
 
-      // When all slots are in flight (`!has_free_slots`), new requests cannot be submitted until a
-      // CQE frees a slot; publish `wake_sleeping_full` so `enqueue()` avoids useless `eventfd`
-      // wakeups under saturation while `request_stop()` / `close()` still wakes immediately.
+      // When all slots are in use (`!has_free_slots`), new requests cannot be submitted until a
+      // CQE or H2D copy frees a slot; publish `wake_sleeping_full` so `enqueue()` avoids useless
+      // `eventfd` wakeups under saturation while `request_stop()` / `close()` still wakes right
+      // away.
       bool const has_free_slots = !_available_slots.empty();
-      assert(has_free_slots || _inflight != 0);
+      assert(has_free_slots || _inflight != 0 || !_pending_copies.empty());
       std::uint32_t const sleep_state =
         has_free_slots ? wake_sleeping_has_slots : wake_sleeping_full;
+
+      // Flush gauges updated by `poll_copy_completions()` / `reap_completions()` /
+      // `cancel_stopped_work()` inside this wait loop before blocking in `io_uring_enter`.
+      publish_gauges();
 
       // Pair the sleep publication and queue/epoch rechecks with producers publishing work or
       // bumping an epoch before loading `_wake` (seq_cst). Closing the queue signals
@@ -868,14 +1688,23 @@ class IoUringReactor::Worker {
         return false;
       }
 
-      auto const error = _ring.wait_cqe(_reactor._wake_fd.get(), wake_user_data, _wake_armed);
+      int error = 0;
+      if (_pending_copies.empty()) {
+        error = _ring.wait_cqe(_reactor._wake_fd.get(), wake_user_data, _wake_armed);
+      } else {
+        // Pending CUDA copies must make independent progress even when disk `_inflight == 0` and
+        // no new requests arrive; bound the ring wait with `copy_poll_interval` while keeping
+        // `wake_fd` armed for immediate wakeup on new requests or shutdown.
+        error = _ring.wait_cqe_timeout(
+          _reactor._wake_fd.get(), wake_user_data, _wake_armed, copy_poll_interval);
+      }
       _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
       if (error != 0) {
         throw std::system_error(
           error, std::generic_category(), "io_uring reactor: io_uring_submit_and_wait");
       }
       reap_completions();
-      return true;
+      if (_pending_copies.empty() || _may_expand || !_incomplete.empty()) { return true; }
     }
   }
 
@@ -902,7 +1731,15 @@ class IoUringReactor::Worker {
       _reactor.close_admission_locked(fatal_error);
       stranded = std::exchange(_reactor._closed_drain, nullptr);
     }
+    // A fully expanded request may have no queued node left. Stop its siblings now, but
+    // retain every read credit and buffer until all accepted SQEs have completed.
+    auto const record_read_failure = [&] {
+      for (auto const& slot : _slots) {
+        if (slot.state == SlotState::READING) { slot.op.coordinator->record_error(fatal_error); }
+      }
+    };
     if (fatal_error != nullptr) {
+      record_read_failure();
       log_best_effort([&] {
         KVIKIO_LOG_ERROR("io_uring reactor %s: worker failed: %s",
                          _reactor._name.c_str(),
@@ -920,19 +1757,44 @@ class IoUringReactor::Worker {
     }
     clear_low_queue_state();
     _reactor.cancel_node_chain(stranded, terminal_error);
+    _cuda_ctx_cache.mark_user_callback_ran();
 
+    // During shutdown no new work can be launched. A completion on either side resets
+    // the delay, including while both a kernel read and a CUDA copy are still pending.
+    auto const pending  = [&] { return _inflight + _pending_copies.size(); };
+    auto const back_off = [&](std::size_t before, auto& delay, auto initial) {
+      if (pending() < before || (_inflight != 0 && _ring.cq_ready() != 0)) {
+        delay = initial;
+        return;
+      }
+      std::this_thread::sleep_for(delay);
+      delay = std::min(delay * 2, std::chrono::duration_cast<decltype(initial)>(drain_backoff_max));
+    };
+    auto copy_backoff = copy_poll_interval;
     if (fatal_error == nullptr) {
       try {
         while (_inflight != 0) {
-          if (auto const error = _ring.wait_without_submit(); error != 0) {
-            throw std::system_error(
-              error, std::generic_category(), "io_uring reactor: drain failed");
+          if (_pending_copies.empty()) {
+            if (auto const error = _ring.wait_without_submit(); error != 0) {
+              throw std::system_error(
+                error, std::generic_category(), "io_uring reactor: drain failed");
+            }
+            reap_completions();
+          } else {
+            auto const before = pending();
+            if (auto const error = _ring.run_deferred_taskwork(); error != 0) {
+              throw std::system_error(
+                error, std::generic_category(), "io_uring reactor: drain failed");
+            }
+            reap_completions();
+            poll_copy_completions();
+            back_off(before, copy_backoff, copy_poll_interval);
           }
-          reap_completions();
         }
       } catch (...) {
         fatal_error    = std::current_exception();
         terminal_error = fatal_error;
+        record_read_failure();
         {
           std::lock_guard lock(_reactor._lifecycle_mutex);
           if (_reactor._rejection_error == nullptr) { _reactor._rejection_error = fatal_error; }
@@ -946,7 +1808,7 @@ class IoUringReactor::Worker {
     bool logged  = false;
     auto backoff = drain_backoff_initial;
     while (_inflight != 0) {
-      auto const before = _inflight;
+      auto const before = pending();
       if (auto const error = _ring.run_deferred_taskwork(); error != 0 && !logged) {
         log_best_effort([&] {
           KVIKIO_LOG_ERROR(
@@ -958,34 +1820,67 @@ class IoUringReactor::Worker {
         logged = true;
       }
       reap_completions(/*failed=*/true);
-      if (_inflight == before) {
-        std::this_thread::sleep_for(backoff);
-        backoff = std::min(backoff * 2, drain_backoff_max);
-      } else {
-        backoff = drain_backoff_initial;
-      }
+      poll_copy_completions();
+      back_off(before, backoff, drain_backoff_initial);
     }
 
-    // Settle any remaining slots (leftover unsubmitted SQEs or partial reads from a fatal exit).
+    // Settle any remaining `READING` slots (unsubmitted SQEs or partial reads from `_incomplete` /
+    // fatal exit); none of these have an active GPU copy.
+    _incomplete.clear();
     for (auto& slot : _slots) {
-      if (slot.state != SlotState::IDLE) settle_slot_error(slot, terminal_error);
+      if (slot.state == SlotState::READING) { settle_slot_reading_error(slot, terminal_error); }
     }
+
+    // Drain every already-launched GPU H2D copy before releasing staging blocks, destroying
+    // CUDA events, popping contexts, or unregistering fixed buffers (progressive backoff on
+    // stalled copies so safety-first T1 isolation does not burn CPU).
+    while (!_pending_copies.empty()) {
+      auto const before = pending();
+      poll_copy_completions();
+      back_off(before, copy_backoff, copy_poll_interval);
+    }
+
+    assert(_inflight == 0 && _pending_copies.empty());
+    assert(_staging_free.size() == _staging_blocks.size());
+    assert(_slice_device_pool.free_count() == _slice_device_pool.capacity());
+
+    _event_pool.destroy_all(_cuda_ctx_cache);
+    _cuda_ctx_cache.release_all();
+    _ring.unregister_buffers();
+    _fixed_buffers_registered = false;
     publish_gauges();
   }
 
   IoUringReactor& _reactor;
   std::stop_token const& _stop_token;
   IoUringRing _ring;
+  WorkerCudaContextCache _cuda_ctx_cache;
+  WorkerEventPool _event_pool;
+  SliceDeviceStatePool _slice_device_pool;
+  std::span<void* const> _staging_blocks;
+  std::size_t _staging_block_bytes{0};
+  std::size_t _slot_iov_capacity{inline_iovec_capacity};
+  std::vector<int> _staging_free;
+  bool _fixed_buffers_registered{false};
   LocalSlotPool _available_slots;
   std::vector<IoSlot> _slots;
   std::array<io_uring_cqe*, default_num_slots> _cqes{};
   std::vector<int> _incomplete;
   // Initial reads in SQ order; gauges advance only for the prefix accepted by `io_uring_submit`.
   std::vector<int> _prepared;
+  std::vector<int> _pending_copies;
+  // Pre-allocated H2D copy & ready-batch scratch buffers (zero hot-path allocations).
+  std::vector<void*> _copy_dsts;
+  std::vector<void const*> _copy_srcs;
+  std::vector<std::size_t> _copy_sizes;
+  std::vector<CUdeviceptr> _copy_dst_scratch;
+  std::vector<CUdeviceptr> _copy_src_scratch;
+  std::vector<ReadyChunk> _ready_scratch;
   IntrusiveNodeList _local_high;
   IntrusiveNodeList _local_low;
   std::size_t _inflight{0};
   bool _may_expand{true};
+  bool _stalled_on_staging{false};
   bool _wake_armed{false};
   std::uint64_t _seen_stop_epoch{0};
   std::uint64_t _seen_saturated_wake_epoch{0};
@@ -994,7 +1889,7 @@ class IoUringReactor::Worker {
   std::size_t _high_turns_over_low{0};
   std::size_t _low_grant_ops_left{0};
   RequestNode* _low_grant_node{nullptr};
-  RequestNode* _low_in_progress_node{nullptr};
+  LowPreemptTracker _low_preempt_tracker;
   RequestNode* _low_pass_blocker{nullptr};
   std::uint64_t _requests_started{0};
   std::uint64_t _bytes_submitted{0};
@@ -1010,10 +1905,10 @@ class IoUringReactor::Worker {
 IoUringReactor::IoUringReactor(ReactorConfig config,
                                std::string_view name,
                                WorkerExitListener* on_exit)
-  : _config{config},
+  : _config{std::move(config)},
     _name{name},
     _on_exit{on_exit},
-    _slices_per_pass{effective_slices_per_pass(config.slices_per_pass)},
+    _slices_per_pass{effective_slices_per_pass(_config.slices_per_pass)},
     _low_service_quantum{std::min(_slices_per_pass, max_slices_per_pass)},
     _rotation_quantum{std::max(_low_service_quantum, min_rotation_quantum)}
 {
@@ -1033,13 +1928,14 @@ IoUringReactor::Gauges IoUringReactor::take_gauges() noexcept
     std::max(_gauge_max_inflight.exchange(0, std::memory_order_relaxed), inflight);
   out.queued_requests =
     _incoming.size_approx() + _gauge_local_queued.load(std::memory_order_relaxed);
-  out.requests_started     = _gauge_requests_started.load(std::memory_order_relaxed);
-  out.bytes_submitted      = _gauge_bytes_submitted.load(std::memory_order_relaxed);
-  out.direct_ops_submitted = _gauge_direct_ops_submitted.load(std::memory_order_relaxed);
-  out.direct_fallbacks     = _gauge_direct_fallbacks.load(std::memory_order_relaxed);
-  out.preemptions          = _gauge_preemptions.load(std::memory_order_relaxed);
-  out.low_service_grants   = _gauge_low_service_grants.load(std::memory_order_relaxed);
-  out.sleeping             = _wake.load(std::memory_order_acquire) != wake_awake;
+  out.requests_started         = _gauge_requests_started.load(std::memory_order_relaxed);
+  out.bytes_submitted          = _gauge_bytes_submitted.load(std::memory_order_relaxed);
+  out.direct_ops_submitted     = _gauge_direct_ops_submitted.load(std::memory_order_relaxed);
+  out.direct_fallbacks         = _gauge_direct_fallbacks.load(std::memory_order_relaxed);
+  out.preemptions              = _gauge_preemptions.load(std::memory_order_relaxed);
+  out.low_service_grants       = _gauge_low_service_grants.load(std::memory_order_relaxed);
+  out.slice_device_pool_in_use = _gauge_slice_device_pool_in_use.load(std::memory_order_relaxed);
+  out.sleeping                 = _wake.load(std::memory_order_acquire) != wake_awake;
   return out;
 }
 
@@ -1260,6 +2156,20 @@ void IoUringReactor::worker_loop(std::stop_token const& stop_token, std::promise
 
   bool ring_ready = false;
   try {
+    if (!_config.cpus.empty()) {
+      cpu_set_t mask{};
+      CPU_ZERO(&mask);
+      for (int const cpu : _config.cpus) {
+        if (cpu < 0 || cpu >= CPU_SETSIZE) {
+          throw_invalid("io_uring reactor: cpu id is out of valid range [0, CPU_SETSIZE)");
+        }
+        CPU_SET(static_cast<std::size_t>(cpu), &mask);
+      }
+      if (int const rc = ::pthread_setaffinity_np(::pthread_self(), sizeof(mask), &mask); rc != 0) {
+        throw std::system_error(
+          rc, std::generic_category(), "io_uring reactor: pthread_setaffinity_np");
+      }
+    }
     Worker worker{*this, stop_token};
     {
       std::lock_guard lock(_lifecycle_mutex);

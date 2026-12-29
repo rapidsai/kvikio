@@ -312,6 +312,11 @@ if(_kvikio_build_experimental_io)
     add_dependencies(kvikio_experimental_tests IO_CONTEXT_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_TEST)
 
+    kvikio_add_test(NAME IO_CONTEXT_GPU_TEST SOURCES test_io_context_gpu.cpp)
+    set_tests_properties(IO_CONTEXT_GPU_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 120)
+    add_dependencies(kvikio_experimental_tests IO_CONTEXT_GPU_TEST)
+    add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_GPU_TEST)
+
     kvikio_add_io_whitebox_test(
       NAME IO_URING_REACTOR_TEST NO_GPU SOURCES test_io_uring_reactor.cpp utils/child_process.cpp
     )

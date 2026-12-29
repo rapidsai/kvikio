@@ -842,3 +842,165 @@ TEST(IoUringPlannerTest, align_to_physical_handles_bounds_and_overflow)
             (kx::ByteRange{max_end - 4095, 4095}));
   EXPECT_EQ(kd::align_to_physical(kx::ByteRange{max_end, 1}, max_end), (kx::ByteRange{0, 0}));
 }
+
+// -------------------------------------------------------------------------------------------------
+// planned_host_staging_bytes (GPU-free)
+
+TEST(IoContextAccountingTest, planned_host_staging_bytes)
+{
+  // Host-only default.
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(kx::IoContextOptions{}), 0U);
+
+  // Self-allocated flat pool with budget floor rounding.
+  {
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors     = 4;
+    opts.host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.host_staging.budget_bytes = (std::size_t{3} << 20) + 8192;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), std::size_t{12} << 20);
+  }
+
+  // External blocks on flat pool.
+  {
+    constexpr std::size_t blk = std::size_t{64} << 10;
+    AlignedBuffer slab{5 * blk};
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors    = 3;
+    opts.host_staging.block_bytes = blk;
+    for (std::size_t i = 0; i < 5; ++i) {
+      opts.host_staging.blocks.push_back(slab.data() + i * blk);
+    }
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 5 * blk);
+  }
+
+  // Per-GPU reactor groups: inherited budget + per-group external blocks + explicit host-only.
+  {
+    constexpr std::size_t blk = std::size_t{512} << 10;
+    AlignedBuffer slab{5 * blk};
+    kx::IoContextOptions opts;
+    opts.host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.host_staging.budget_bytes = std::size_t{2} << 20;
+
+    kx::ReactorGroup group0;
+    group0.device_id          = 0;
+    group0.num_read_reactors  = 2;
+    group0.num_write_reactors = 1;
+
+    kx::ReactorGroup group1;
+    group1.device_id                 = 1;
+    group1.num_read_reactors         = 2;
+    group1.num_write_reactors        = 0;
+    group1.host_staging              = kx::HostStagingOptions{};
+    group1.host_staging->block_bytes = blk;
+    for (std::size_t i = 0; i < 5; ++i) {
+      group1.host_staging->blocks.push_back(slab.data() + i * blk);
+    }
+
+    kx::ReactorGroup group2;
+    group2.device_id         = 2;
+    group2.num_read_reactors = 1;
+    group2.host_staging      = kx::HostStagingOptions{};
+
+    opts.reactor_groups = {group0, group1, group2};
+    // group0: 3 * 2 MiB = 6 MiB; group1: 5 * 512 KiB = 2.5 MiB; group2: 0.
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), (std::size_t{6} << 20) + 5 * blk);
+  }
+
+  // Invalid option combinations throw std::invalid_argument; unimplemented transports throw
+  // NotImplementedError after validating staging and reactor-group options.
+  {
+    kx::IoContextOptions bad_transport;
+    bad_transport.transport = static_cast<kx::TransportPolicy>(99);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_transport),
+                 std::invalid_argument);
+
+    kx::IoContextOptions posix_opts;
+    posix_opts.transport             = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_opts.io_uring.num_reactors = 0;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_opts),
+                 kx::NotImplementedError);
+
+    kx::IoContextOptions posix_bad_staging;
+    posix_bad_staging.transport                 = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_bad_staging.host_staging.budget_bytes = 4096;
+    posix_bad_staging.host_staging.block_bytes  = 1000;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_bad_staging),
+                 std::invalid_argument);
+
+    kx::IoContextOptions posix_bad_group;
+    posix_bad_group.transport = kx::TransportPolicy::POSIX_LIBCURL;
+    posix_bad_group.reactor_groups.push_back(kx::ReactorGroup{});  // device_id == -1
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_bad_group),
+                 std::invalid_argument);
+
+    kx::IoContextOptions neg_device;
+    neg_device.reactor_groups.push_back(kx::ReactorGroup{});  // default device_id == -1
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(neg_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions explicit_neg_device;
+    explicit_neg_device.reactor_groups.push_back(kx::ReactorGroup{-2});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(explicit_neg_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions dup_device;
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{0});
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{1});
+    dup_device.reactor_groups.push_back(kx::ReactorGroup{0});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(dup_device),
+                 std::invalid_argument);
+
+    kx::IoContextOptions zero_reactors;
+    zero_reactors.io_uring.num_reactors = 0;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(zero_reactors),
+                 std::invalid_argument);
+
+    constexpr std::size_t small_blk = 4096;
+    AlignedBuffer slab{4 * small_blk};
+    kx::IoContextOptions too_few_blocks;
+    too_few_blocks.io_uring.num_reactors    = 4;
+    too_few_blocks.host_staging.block_bytes = small_blk;
+    too_few_blocks.host_staging.blocks      = {
+      slab.data(), slab.data() + small_blk, slab.data() + 2 * small_blk};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(too_few_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions owner_no_blocks;
+    owner_no_blocks.host_staging.blocks_owner = std::make_shared<int>(1);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(owner_no_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions top_blocks_with_groups;
+    top_blocks_with_groups.host_staging.block_bytes = small_blk;
+    top_blocks_with_groups.host_staging.blocks.push_back(slab.data());
+    top_blocks_with_groups.reactor_groups.push_back(kx::ReactorGroup{0});
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(top_blocks_with_groups),
+                 std::invalid_argument);
+
+    kx::IoContextOptions empty_group;
+    kx::ReactorGroup zero_group;
+    zero_group.device_id         = 0;
+    zero_group.num_read_reactors = 0;
+    empty_group.reactor_groups.push_back(zero_group);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(empty_group),
+                 std::invalid_argument);
+
+    kx::IoContextOptions group_too_few_blocks;
+    kx::ReactorGroup group;
+    group.device_id                 = 0;
+    group.num_read_reactors         = 2;
+    group.num_write_reactors        = 1;
+    group.host_staging              = kx::HostStagingOptions{};
+    group.host_staging->block_bytes = small_blk;
+    group.host_staging->blocks      = {slab.data(), slab.data() + small_blk};
+    group_too_few_blocks.reactor_groups.push_back(group);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(group_too_few_blocks),
+                 std::invalid_argument);
+
+    kx::IoContextOptions overflow;
+    overflow.io_uring.num_reactors     = 4;
+    overflow.host_staging.block_bytes  = 4096;
+    overflow.host_staging.budget_bytes = std::numeric_limits<std::size_t>::max();
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(overflow), std::invalid_argument);
+  }
+}

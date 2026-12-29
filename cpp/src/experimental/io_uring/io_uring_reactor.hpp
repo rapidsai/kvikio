@@ -5,15 +5,18 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <future>
 #include <mutex>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "experimental/intrusive_mpsc_queue.hpp"
 #include "experimental/io_uring/io_uring_planner.hpp"
@@ -26,12 +29,93 @@ namespace kvikio::experimental::detail {
 /// Matches the reactor's default in-flight slot cap (64).
 inline constexpr std::size_t max_slices_per_pass = 64;
 
+/// O(1), zero-allocation tracker for uncounted LOW-priority preemption marks.
+/// Reuses `RequestNode::quantum_ops_used` (unused by FIFO LOW nodes) as a per-node epoch tag so
+/// any number of concurrent non-grant LOW bypass nodes are tracked accurately with `uint32_t`
+/// wrap-around protection.
+class LowPreemptTracker {
+ public:
+  explicit LowPreemptTracker(std::uint32_t initial_epoch = 1) noexcept
+    : _epoch{initial_epoch == 0 ? 1U : initial_epoch}
+  {
+  }
+
+  [[nodiscard]] std::uint32_t epoch() const noexcept { return _epoch; }
+  [[nodiscard]] std::size_t count() const noexcept { return _count; }
+
+  [[nodiscard]] bool is_marked(RequestNode const& node) const noexcept
+  {
+    return node.quantum_ops_used == _epoch;
+  }
+
+  void mark(RequestNode& node) noexcept
+  {
+    if (node.quantum_ops_used != _epoch) {
+      node.quantum_ops_used = _epoch;
+      ++_count;
+    }
+  }
+
+  void clear_mark(RequestNode& node) noexcept
+  {
+    if (node.quantum_ops_used == _epoch) {
+      node.quantum_ops_used = 0;
+      assert(_count > 0);
+      --_count;
+    }
+  }
+
+  void on_consumed_marked() noexcept
+  {
+    assert(_count > 0);
+    --_count;
+  }
+
+  /// Consume all live preemption marks when a HIGH node makes progress. Returns true iff at least
+  /// one LOW node had uncounted non-grant progress since the previous preemption.
+  [[nodiscard]] bool on_high_progress(RequestNode* local_low_head,
+                                      RequestNode* deferred_low_head) noexcept
+  {
+    if (_count == 0) { return false; }
+    _count = 0;
+    ++_epoch;
+    if (_epoch == 0) {
+      _epoch                = 1;
+      auto const clear_list = [](RequestNode* curr) noexcept {
+        for (; curr != nullptr; curr = curr->next) {
+          curr->quantum_ops_used = 0;
+        }
+      };
+      clear_list(local_low_head);
+      clear_list(deferred_low_head);
+    }
+    return true;
+  }
+
+  void reset_empty() noexcept { _count = 0; }
+
+ private:
+  std::uint32_t _epoch{1};
+  std::size_t _count{0};
+};
+
 struct ReactorConfig {
   bool use_direct_io{true};
   std::size_t slices_per_pass{4};
   std::size_t low_service_interval{4};
   /// Test-only byte cap per read syscall (0 = uncapped).
   std::size_t submission_cap{0};
+  /// Test-only initial LOW preemption epoch (0 uses default 1).
+  std::uint32_t initial_low_preempt_epoch{1};
+  /// Target GPU ordinal (-1 for ungrouped or host-only reactors).
+  int device_id{-1};
+  /// Validated CPU IDs to pin the worker thread to on startup (empty = inherit).
+  std::vector<int> cpus{};
+  /// Disjoint pinned host staging blocks assigned to this reactor (empty = host-only).
+  std::span<void* const> staging_blocks{};
+  /// Size of each staging block in bytes (0 when `staging_blocks` is empty).
+  std::size_t staging_block_bytes{0};
+  CudaFaultCallback on_cuda_fault{};
 };
 
 /**
@@ -39,8 +123,8 @@ struct ReactorConfig {
  *
  * Owns one ring, one worker thread, and a lock-free intrusive MPSC intake queue drained into
  * worker-local priority lists. High-priority work preempts active low-priority requests at slice
- * boundaries, with bounded starvation via `low_service_interval` (0 = strict priority). Uses
- * `O_DIRECT` when alignment is satisfied.
+ * boundaries. `low_service_interval` controls grants to the low-priority queue, with no bound
+ * on an individual request waiting for staging. Uses `O_DIRECT` when alignment is satisfied.
  */
 class IoUringReactor {
  public:
@@ -53,6 +137,7 @@ class IoUringReactor {
   IoUringReactor& operator=(IoUringReactor const&) = delete;
 
   [[nodiscard]] ReactorConfig const& config() const noexcept { return _config; }
+  [[nodiscard]] std::string_view name() const noexcept { return _name; }
 
   /// Actionable message for an io_uring_queue_init failure with errno @p errc.
   [[nodiscard]] static std::string init_error_hint(int errc);
@@ -102,7 +187,8 @@ class IoUringReactor {
     std::uint64_t direct_fallbacks{0};      ///< direct ops that fell back to buffered I/O
     std::uint64_t preemptions{0};           ///< low-priority requests parked for high work
     std::uint64_t low_service_grants{0};    ///< low-tier turns granted ahead of high work
-    bool sleeping{false};                   ///< worker has published its intent to wait
+    std::size_t slice_device_pool_in_use{0};
+    bool sleeping{false};  ///< worker has published its intent to wait
   };
 
   /// Snapshot gauges and reset the `max_inflight_ops` peak.
@@ -154,6 +240,7 @@ class IoUringReactor {
   std::atomic<std::uint64_t> _gauge_direct_fallbacks{0};
   std::atomic<std::uint64_t> _gauge_preemptions{0};
   std::atomic<std::uint64_t> _gauge_low_service_grants{0};
+  std::atomic<std::size_t> _gauge_slice_device_pool_in_use{0};
 
   FileDescriptor _wake_fd;
   std::stop_source _stop_source{std::nostopstate};

@@ -122,24 +122,22 @@ run_gpu_variant() {
   fi
 
   local variant_ld_path="${variant_dir}:${CONDA_PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-  if [[ -x "${variant_dir}/gtests/IO_CONTEXT_GPU_TEST" ]]; then
-    local expected_lib
-    local resolved_lib
-    expected_lib=$(realpath "${variant_dir}/libkvikio.so")
-    resolved_lib=$(
-      LD_LIBRARY_PATH="${variant_ld_path}" ldd "${variant_dir}/gtests/IO_CONTEXT_GPU_TEST" \
-        | awk '$1 == "libkvikio.so" && $2 == "=>" { print $3; exit }'
-    )
-    if [[ -z "${resolved_lib}" || "$(realpath "${resolved_lib}")" != "${expected_lib}" ]]; then
-      echo "ERROR: IO_CONTEXT_GPU_TEST (${build_label}) resolved libkvikio.so to '${resolved_lib}', expected '${expected_lib}'." >&2
-      exit 1
-    fi
+  local expected_lib
+  local resolved_lib
+  expected_lib=$(realpath "${variant_dir}/libkvikio.so")
+  resolved_lib=$(
+    LD_LIBRARY_PATH="${variant_ld_path}" ldd "${variant_dir}/gtests/IO_CONTEXT_GPU_TEST" \
+      | awk '$1 == "libkvikio.so" && $2 == "=>" { print $3; exit }'
+  )
+  if [[ -z "${resolved_lib}" || "$(realpath "${resolved_lib}")" != "${expected_lib}" ]]; then
+    echo "ERROR: IO_CONTEXT_GPU_TEST (${build_label}) resolved libkvikio.so to '${resolved_lib}', expected '${expected_lib}'." >&2
+    exit 1
   fi
 
   rapids-logger "Run prebuilt io_uring GPU C++ tests (${build_label})"
   : > "${gpu_log}"
 
-  local -a required_tests=(IO_HOST_STAGING_TEST)
+  local -a required_tests=(IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST)
   local test_name filter
   for test_name in "${required_tests[@]}"; do
     if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then

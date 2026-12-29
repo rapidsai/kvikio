@@ -6,9 +6,11 @@
 // Tests for kvikio::experimental::IoContext on the local io_uring transport (host reads).
 // Tests requiring io_uring skip when unavailable; seccomp refusal tests run in a child process.
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -26,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,6 +68,34 @@ using kvikio::test::pattern_byte;
 using kvikio::test::PatternFile;
 
 namespace {
+
+[[nodiscard]] bool is_shared_object_loaded(char const* soname) noexcept
+{
+  void* const handle = ::dlopen(soname, RTLD_NOLOAD | RTLD_LAZY);
+  if (handle != nullptr) {
+    ::dlclose(handle);
+    return true;
+  }
+  return false;
+}
+
+bool const g_libcuda_loaded_before_main = is_shared_object_loaded("libcuda.so.1");
+
+class NoLibCudaLoadedEnvironment final : public ::testing::Environment {
+ public:
+  void TearDown() override
+  {
+    EXPECT_TRUE(is_shared_object_loaded("libc.so.6"))
+      << "dlopen(RTLD_NOLOAD | RTLD_LAZY) positive self-check failed for libc.so.6";
+    if (!g_libcuda_loaded_before_main) {
+      EXPECT_FALSE(is_shared_object_loaded("libcuda.so.1"))
+        << "NO_GPU CPU suite IO_CONTEXT_TEST unexpectedly loaded libcuda.so.1";
+    }
+  }
+};
+
+[[maybe_unused]] ::testing::Environment* const g_no_libcuda_env =
+  ::testing::AddGlobalTestEnvironment(new NoLibCudaLoadedEnvironment());
 
 class IoContextTest : public ::testing::Test {
  protected:
@@ -989,16 +1020,28 @@ TEST_F(IoContextTest, options_are_checked_before_the_transport_starts)
   tiny_budget.host_staging.block_bytes  = 8192;
   EXPECT_THROW(kx::IoContext{tiny_budget}, std::invalid_argument);
   kx::IoContextOptions valid_budget;
-  valid_budget.host_staging.budget_bytes = std::size_t{64} << 20;
+  valid_budget.io_uring.num_reactors     = 2;
+  valid_budget.host_staging.budget_bytes = std::size_t{2} << 20;
   valid_budget.host_staging.block_bytes  = std::size_t{1} << 20;
-  EXPECT_THROW(kx::IoContext{valid_budget}, kx::NotImplementedError);
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(valid_budget), std::size_t{4} << 20);
   kx::IoContextOptions groups;
   groups.reactor_groups.push_back(kx::ReactorGroup{0});
-  EXPECT_THROW(kx::IoContext{groups}, kx::NotImplementedError);
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(groups), 0U);
+  {
+    kx::IoContext grouped_host_only{groups};
+    EXPECT_EQ(grouped_host_only.host_staging_bytes(), 0U);
+  }
   kx::IoContextOptions blocks;
   std::vector<std::uint8_t> block(4096);
   blocks.host_staging.blocks.push_back(block.data());
-  EXPECT_THROW(kx::IoContext{blocks}, kx::NotImplementedError);
+  // Fewer blocks than reactors (1 < 4) is rejected before touching CUDA.
+  EXPECT_THROW(kx::IoContext{blocks}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(blocks), std::invalid_argument);
+  kx::IoContextOptions top_level_blocks_with_groups = blocks;
+  top_level_blocks_with_groups.reactor_groups.push_back(kx::ReactorGroup{0});
+  EXPECT_THROW(kx::IoContext{top_level_blocks_with_groups}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(top_level_blocks_with_groups),
+               std::invalid_argument);
   kx::IoContextOptions blocks_bad_align     = blocks;
   blocks_bad_align.host_staging.block_bytes = 1000;
   EXPECT_THROW(kx::IoContext{blocks_bad_align}, std::invalid_argument);
@@ -1018,14 +1061,77 @@ TEST_F(IoContextTest, options_are_checked_before_the_transport_starts)
   EXPECT_THROW(kx::IoContext{group_conflict}, std::invalid_argument);
   kx::IoContextOptions blocks_owner_only;
   blocks_owner_only.host_staging.blocks_owner = std::make_shared<int>(1);
-  EXPECT_THROW(kx::IoContext{blocks_owner_only}, kx::NotImplementedError);
+  EXPECT_THROW(kx::IoContext{blocks_owner_only}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(blocks_owner_only),
+               std::invalid_argument);
   kx::IoContextOptions posix_zero_reactors;
   posix_zero_reactors.transport             = kx::TransportPolicy::POSIX_LIBCURL;
   posix_zero_reactors.io_uring.num_reactors = 0;
   EXPECT_THROW(kx::IoContext{posix_zero_reactors}, kx::NotImplementedError);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(posix_zero_reactors),
+               kx::NotImplementedError);
   kx::IoContextOptions bad_transport;
   bad_transport.transport = static_cast<kx::TransportPolicy>(99);
   EXPECT_THROW(kx::IoContext{bad_transport}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_transport),
+               std::invalid_argument);
+  kx::IoContextOptions neg_group_dev;
+  neg_group_dev.reactor_groups.push_back(kx::ReactorGroup{});
+  EXPECT_THROW(kx::IoContext{neg_group_dev}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(neg_group_dev),
+               std::invalid_argument);
+  kx::IoContextOptions dup_group_dev;
+  dup_group_dev.reactor_groups.push_back(kx::ReactorGroup{0});
+  dup_group_dev.reactor_groups.push_back(kx::ReactorGroup{0});
+  EXPECT_THROW(kx::IoContext{dup_group_dev}, std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(dup_group_dev),
+               std::invalid_argument);
+
+  kx::IoContextOptions overflow;
+  overflow.reactor_groups                           = {kx::ReactorGroup{0}, kx::ReactorGroup{1}};
+  overflow.reactor_groups.front().num_read_reactors = std::numeric_limits<std::size_t>::max();
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(overflow), std::invalid_argument);
+  EXPECT_THROW(kx::IoContext{overflow}, std::invalid_argument);
+
+  // Cross-group duplicate or partially overlapping external staging blocks (including different
+  // `block_bytes`) are rejected without calling CUDA, whereas adjacent disjoint blocks succeed.
+  {
+    constexpr std::size_t blk_64k  = 64UL << 10;
+    constexpr std::size_t blk_128k = 128UL << 10;
+    AlignedBuffer slab{blk_128k + blk_64k};
+
+    auto make_two_groups = [](std::size_t b0, void* p0, std::size_t b1, void* p1) {
+      kx::IoContextOptions opts;
+      kx::ReactorGroup g0{0};
+      g0.host_staging              = kx::HostStagingOptions{};
+      g0.host_staging->block_bytes = b0;
+      g0.host_staging->blocks      = {p0};
+      kx::ReactorGroup g1{1};
+      g1.host_staging              = kx::HostStagingOptions{};
+      g1.host_staging->block_bytes = b1;
+      g1.host_staging->blocks      = {p1};
+      opts.reactor_groups          = {std::move(g0), std::move(g1)};
+      return opts;
+    };
+
+    // Duplicate pointer across two groups.
+    auto const dup_opts = make_two_groups(blk_64k, slab.data(), blk_64k, slab.data());
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(dup_opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{dup_opts}, std::invalid_argument);
+
+    // Partial overlap with different block sizes: [0, 128 KiB) vs [64 KiB, 128 KiB) and reverse.
+    auto const overlap_a = make_two_groups(blk_128k, slab.data(), blk_64k, slab.data() + blk_64k);
+    auto const overlap_b = make_two_groups(blk_64k, slab.data() + blk_64k, blk_128k, slab.data());
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(overlap_a), std::invalid_argument);
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(overlap_b), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{overlap_a}, std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{overlap_b}, std::invalid_argument);
+
+    // Adjacent non-overlapping intervals with different block sizes: [0, 128 KiB) and [128 KiB,
+    // 192 KiB).
+    auto const disjoint = make_two_groups(blk_128k, slab.data(), blk_64k, slab.data() + blk_128k);
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(disjoint), blk_128k + blk_64k);
+  }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1035,6 +1141,8 @@ TEST_F(IoContextTest, default_context_prefers_and_uses_io_uring)
 {
   kx::IoContext context;
   EXPECT_EQ(context.transport(), kx::TransportKind::IO_URING);
+  EXPECT_EQ(context.host_staging_bytes(), 0U);
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(kx::IoContextOptions{}), 0U);
   kx::IoContextOptions only;
   only.transport = kx::TransportPolicy::IO_URING;
   kx::IoContext io_uring{only};
@@ -1478,7 +1586,7 @@ TEST_F(IoContextTest,
   std::array<kx::ReadSlice, 1> const conflict_slices{both_host_and_dev};
   EXPECT_THROW((void)context.batch_read(object, conflict_slices), std::invalid_argument);
 
-  // Valid subrange with device_buffer reaches the host-only device-read check.
+  // Valid subrange with device_buffer on a host-only context synchronously fails with ENOTSUP.
   kx::ReadSlice valid_subrange{
     {0, 8192}, nullptr, scatter, buf.data(), 99, kx::ByteRange{4100, 500}};
   std::array<kx::ReadSlice, 1> const dev_slices{valid_subrange};
@@ -2149,4 +2257,111 @@ TEST_F(IoContextTest, request_stop_during_producer_write_denial)
 TEST_F(IoContextTest, repeated_close_after_close_write_denial)
 {
   check_wake_recovery(WakeRecovery::REPEAT_CLOSE);
+}
+
+TEST_F(IoContextTest, reactor_group_cpu_affinity_respects_inherited_mask_and_rejects_disjoint_sets)
+{
+  if (!kvikio::test::in_child_process()) {
+    auto const status = kvikio::test::run_current_test_in_child();
+    if (status == kvikio::test::child_skipped) {
+      GTEST_SKIP() << "need at least two allowed CPUs to test CPU affinity clamping";
+    }
+    EXPECT_EQ(status, 0);
+    return;
+  }
+
+  cpu_set_t original{};
+  CPU_ZERO(&original);
+  ASSERT_EQ(::sched_getaffinity(0, sizeof(original), &original), 0);
+  std::vector<int> allowed;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (CPU_ISSET(static_cast<std::size_t>(cpu), &original)) { allowed.push_back(cpu); }
+  }
+  if (allowed.size() < 2) { std::_Exit(kvikio::test::child_skipped); }
+
+  int const kept_cpu    = allowed[0];
+  int const blocked_cpu = allowed[1];
+  cpu_set_t restricted{};
+  CPU_ZERO(&restricted);
+  CPU_SET(static_cast<std::size_t>(kept_cpu), &restricted);
+  ASSERT_EQ(::sched_setaffinity(0, sizeof(restricted), &restricted), 0);
+
+  // 1. Disjoint ReactorGroup cpus are rejected synchronously at construction.
+  {
+    kx::IoContextOptions disjoint;
+    kx::ReactorGroup group;
+    group.device_id         = 0;
+    group.cpus              = {blocked_cpu};
+    group.num_read_reactors = 2;
+    disjoint.reactor_groups.push_back(std::move(group));
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(disjoint), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{disjoint}, std::invalid_argument);
+  }
+
+  // 2. Overlapping cpus succeed and clamp every reactor worker to the intersection ({kept_cpu}).
+  {
+    kx::IoContextOptions clamped;
+    kx::ReactorGroup group;
+    group.device_id         = 0;
+    group.cpus              = {blocked_cpu, kept_cpu, kept_cpu};
+    group.num_read_reactors = 2;
+    clamped.reactor_groups.push_back(std::move(group));
+
+    kx::IoContext context{clamped};
+    PatternFile const file{16384};
+    auto const object = context.open(file.path());
+    AlignedBuffer buf{16384};
+    std::array<kx::ReadSlice, 4> const slices{
+      kx::ReadSlice{{0, 4096}, buf.data()},
+      kx::ReadSlice{{4096, 4096}, buf.data() + 4096},
+      kx::ReadSlice{{8192, 4096}, buf.data() + 8192},
+      kx::ReadSlice{{12288, 4096}, buf.data() + 12288},
+    };
+    struct AffinityProbe {
+      int expected_cpu{0};
+      std::atomic<int> callbacks{0};
+      std::atomic<bool> out_of_mask{false};
+    } probe{kept_cpu};
+    kx::ReadyChunkCallback const cb{
+      [](std::span<kx::ReadyChunk const>, void* user) noexcept {
+        auto& p = *static_cast<AffinityProbe*>(user);
+        p.callbacks.fetch_add(1, std::memory_order_relaxed);
+        cpu_set_t worker_mask{};
+        CPU_ZERO(&worker_mask);
+        if (::sched_getaffinity(0, sizeof(worker_mask), &worker_mask) != 0 ||
+            !CPU_ISSET(static_cast<std::size_t>(p.expected_cpu), &worker_mask) ||
+            CPU_COUNT(&worker_mask) != 1) {
+          p.out_of_mask.store(true, std::memory_order_relaxed);
+        }
+      },
+      &probe};
+    auto const res = kvikio::test::wait_for(context.batch_read(object, slices, {}, cb));
+    ASSERT_TRUE(res.succeeded()) << res.what();
+    EXPECT_EQ(*res.value, 16384U);
+    EXPECT_EQ(probe.callbacks.load(), 4);
+    EXPECT_FALSE(probe.out_of_mask.load());
+  }
+}
+
+TEST_F(IoContextTest, host_only_suite_does_not_load_libcuda)
+{
+  ASSERT_TRUE(is_shared_object_loaded("libc.so.6"))
+    << "dlopen(RTLD_NOLOAD | RTLD_LAZY) positive self-check failed for libc.so.6";
+  if (g_libcuda_loaded_before_main) {
+    GTEST_SKIP() << "libcuda.so.1 was already loaded before main (e.g. via LD_PRELOAD)";
+  }
+
+  kx::IoContext context;
+  PatternFile const file{16384};
+  auto const object = context.open(file.path());
+  AlignedBuffer buf{16384};
+  auto const res = kvikio::test::wait_for(context.read(object, {{0, 16384}, buf.data()}));
+  ASSERT_TRUE(res.succeeded()) << res.what();
+  EXPECT_EQ(*res.value, 16384U);
+  EXPECT_TRUE(holds_pattern(buf.data(), 0, 16384));
+  auto const closed = kvikio::test::wait_for(context.close());
+  ASSERT_TRUE(closed.succeeded()) << closed.what();
+
+  EXPECT_FALSE(is_shared_object_loaded("libcuda.so.1"))
+    << "NO_GPU CPU suite IO_CONTEXT_TEST unexpectedly loaded libcuda.so.1";
 }

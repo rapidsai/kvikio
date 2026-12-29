@@ -23,10 +23,14 @@ class CloseState;
 
 class IoContextImpl {
  public:
-  explicit IoContextImpl(IoContextOptions options);
+  IoContextImpl(IoContextOptions options, CudaFaultCallback on_cuda_fault);
   ~IoContextImpl();
 
   [[nodiscard]] TransportKind transport_kind() const noexcept { return _transport_kind; }
+  [[nodiscard]] std::size_t host_staging_bytes() const noexcept
+  {
+    return _transport != nullptr ? _transport->host_staging_bytes() : 0;
+  }
   [[nodiscard]] IoObject open(std::string_view path, OpenOptions const& options);
   [[nodiscard]] BytesRequestDesc read(IoObject const& object,
                                       std::span<ReadSlice const> slices,
