@@ -10,6 +10,8 @@
 #include <span>
 #include <string_view>
 
+#include <cuda.h>
+
 #include <kvikio/experimental/io_types.hpp>
 
 #include "experimental/request.hpp"
@@ -94,6 +96,20 @@ class Transport {
 
   [[nodiscard]] virtual bool accepts(ObjectImpl const& object) const noexcept = 0;
 
+  /// Total pinned host staging bytes currently held by this transport (0 for host-only).
+  [[nodiscard]] virtual std::size_t host_staging_bytes() const noexcept { return 0; }
+
+  /// Whether this transport has any read reactors configured to serve read requests.
+  [[nodiscard]] virtual bool supports_reads() const noexcept { return true; }
+
+  /// Whether this transport can serve device reads (overall when `device_id < 0`, or for
+  /// `device_id` when known at call time).
+  [[nodiscard]] virtual bool supports_device_reads(int device_id = -1) const noexcept
+  {
+    (void)device_id;
+    return host_staging_bytes() != 0;
+  }
+
   /// Maximum contiguous bytes a single physical read op may cover before splitting across multiple
   /// `SliceObserver::on_slice_progress()` calls.
   [[nodiscard]] virtual std::size_t max_contiguous_read_op_bytes() const noexcept
@@ -104,7 +120,7 @@ class Transport {
   [[nodiscard]] virtual std::shared_ptr<ObjectImpl const> open(std::string_view path,
                                                                OpenOptions const& options) = 0;
 
-  /// Enqueue validated host slices (`non_empty_slices >= 1`) using @p inline_nodes. Must set
+  /// Enqueue validated slices (`non_empty_slices >= 1`) using @p inline_nodes. Must set
   /// `owner.set_initial_tasks(n)` before enqueueing `n` nodes and never allocate on io_uring.
   virtual void submit(RequestCore& owner,
                       ObjectImpl const& object,
@@ -113,7 +129,10 @@ class Transport {
                       std::size_t total_bytes,
                       std::size_t non_empty_slices,
                       IoPriority priority,
-                      std::span<RequestNode> inline_nodes) = 0;
+                      std::span<RequestNode> inline_nodes,
+                      int device_id          = -1,
+                      CUstream stream        = nullptr,
+                      bool has_device_target = false) = 0;
 
   /// Wake sleeping worker threads (e.g. so a cancelled queued request is swept promptly).
   virtual void wake() noexcept {}

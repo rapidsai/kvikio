@@ -8,12 +8,16 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+
+#include <kvikio/logger.hpp>
 
 #include "experimental/io_uring/io_uring_ring.hpp"
 
@@ -86,7 +90,71 @@ IoUringRing::IoUringRing(unsigned depth)
   (void)io_uring_register_ring_fd(&_ring);
 }
 
-IoUringRing::~IoUringRing() noexcept { io_uring_queue_exit(&_ring); }
+IoUringRing::~IoUringRing() noexcept
+{
+  unregister_buffers();
+  io_uring_queue_exit(&_ring);
+}
+
+bool IoUringRing::register_buffers(std::span<::iovec const> iovs) noexcept
+{
+  if (iovs.empty() || iovs.size() > std::numeric_limits<unsigned>::max()) { return false; }
+  if (_has_registered_buffers) { unregister_buffers(); }
+  auto const rc =
+    io_uring_register_buffers(&_ring, iovs.data(), static_cast<unsigned>(iovs.size()));
+  if (rc < 0) {
+    try {
+      KVIKIO_LOG_DEBUG("kvikio: io_uring_register_buffers failed (errno=%d); falling back", -rc);
+    } catch (...) {
+    }
+    return false;
+  }
+  _has_registered_buffers = true;
+  return true;
+}
+
+void IoUringRing::unregister_buffers() noexcept
+{
+  if (!_has_registered_buffers) { return; }
+  (void)io_uring_unregister_buffers(&_ring);
+  _has_registered_buffers = false;
+}
+
+int IoUringRing::wait_cqe_timeout(int wake_fd,
+                                  std::uint64_t wake_udata,
+                                  bool& wake_armed,
+                                  std::chrono::nanoseconds timeout) noexcept
+{
+  if (!wake_armed) {
+    auto* sqe = io_uring_get_sqe(&_ring);
+    if (sqe == nullptr) {
+      assert(false && "io_uring SQ unexpectedly full when arming wake poll");
+      return EBUSY;
+    }
+    io_uring_prep_poll_add(sqe, wake_fd, POLLIN);
+    io_uring_sqe_set_data64(sqe, wake_udata);
+    wake_armed = true;
+  }
+  auto const clamped_ns = timeout.count() > 0 ? timeout.count() : 0LL;
+  __kernel_timespec ts{};
+  ts.tv_sec             = static_cast<decltype(ts.tv_sec)>(clamped_ns / 1'000'000'000LL);
+  ts.tv_nsec            = static_cast<decltype(ts.tv_nsec)>(clamped_ns % 1'000'000'000LL);
+  auto flush_pending_sq = [this]() noexcept -> int {
+    while (io_uring_sq_ready(&_ring) != 0) {
+      // Ensure a newly armed wake SQE is submitted before returning so it cannot leak into a
+      // subsequent read submission and skew `_inflight`.
+      auto const flush_rc = io_uring_submit(&_ring);
+      if (flush_rc == -EINTR) continue;
+      if (flush_rc < 0) return -flush_rc;
+      if (io_uring_sq_ready(&_ring) != 0) return EIO;
+    }
+    return 0;
+  };
+  io_uring_cqe* cqe = nullptr;
+  auto const rc     = io_uring_submit_and_wait_timeout(&_ring, &cqe, 1, &ts, nullptr);
+  if (rc >= 0 || rc == -ETIME || rc == -EINTR) { return flush_pending_sq(); }
+  return -rc;
+}
 
 int IoUringRing::submit(std::size_t expected,
                         std::size_t& inflight,

@@ -109,7 +109,9 @@ struct IoUringOptions {
   std::size_t num_reactors{4};
   /// Max physical operations submitted per request per reactor pass (0 = unlimited).
   std::size_t slices_per_pass{4};
-  /// High-priority passes before serving one waiting low-priority request (0 = strict priority).
+  /// Productive high-priority turns before granting service to the first runnable low-priority
+  /// request (0 = strict priority). A grant stays with its owner across staging stalls. Other
+  /// low-priority requests may bypass a stalled owner only when no high-priority work can run.
   std::size_t low_service_interval{4};
   /// Use `O_DIRECT` when a transfer satisfies the file's alignment; fall back to page cache.
   bool use_direct_io{true};
@@ -122,13 +124,22 @@ struct IoUringOptions {
  *
  * Defaults to a host-only context (`budget_bytes == 0` and no `blocks`), avoiding CUDA driver
  * calls or pinned memory allocation on host-only or GPU-less machines. To enable device transfers,
- * either supply `blocks` (page-locked, portable, 4 KiB aligned, `block_bytes` each, valid while
- * `blocks_owner` lives), or set a non-zero `budget_bytes` per reactor (allocated in `block_bytes`
- * blocks). Setting both a non-zero `budget_bytes` and non-empty `blocks` (or `blocks_owner`) in
- * the same `HostStagingOptions` throws `std::invalid_argument`. When `blocks` is supplied for a
- * pool or `ReactorGroup` with `N` total reactors (`num_read_reactors + num_write_reactors`),
- * `blocks.size()` must be at least `N` and is partitioned into disjoint per-reactor slices (one
- * fixed-buffer table per reactor).
+ * either supply non-overlapping `blocks` (each `block_bytes` long, fully page-locked, portable
+ * and 4 KiB aligned) or set a non-zero `budget_bytes` per reactor (allocated in `block_bytes`
+ * blocks). Construction checks the endpoints of each supplied block with `cuMemHostGetFlags`.
+ * Setting both a non-zero `budget_bytes` and non-empty `blocks` (or `blocks_owner`) in the same
+ * `HostStagingOptions` throws `std::invalid_argument`.
+ *
+ * For a pool or `ReactorGroup` with `N` total reactors (`num_read_reactors + num_write_reactors`),
+ * a non-empty `blocks` must contain at least `N` entries. The pool partitions them into disjoint
+ * per-reactor slices (one fixed-buffer table per reactor).
+ *
+ * Keep caller-supplied blocks pinned at stable addresses until the context is destroyed, even
+ * when `blocks_owner` is empty. Reserve them for this pool. They must not overlap another active
+ * pool's blocks or any read destination.
+ *
+ * If teardown cannot confirm that CUDA has unregistered a KvikIO-allocated pool, the entire
+ * host mapping is retained until process exit to prevent reuse of a possibly registered address.
  */
 struct HostStagingOptions {
   std::size_t budget_bytes{0};                    ///< bytes allocated per reactor (0 = host-only)
@@ -283,7 +294,14 @@ struct ReadyChunkCallback {
  *
  * A slice has a host target, a device target, or both. The host target is either one contiguous
  * buffer of `range.size` bytes (`host_buffer`), or scatter chunks (`host_chunks`, accepted by
- * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. When both
+ * `batch_read()` only) that, in ascending order and without gaps, cover `range` exactly. Pure
+ * host reads accept any host memory; pure device reads stage through the context's pinned host
+ * staging pool. Dual-target slices (host target plus `device_buffer`) require that the caller's
+ * H2D-source host memory (covering `device_range.value_or(range)`) be CUDA page-locked (pinned;
+ * `PORTABLE` across devices) so H2D runs asynchronously without stalling reactor workers. The
+ * transport performs an O(1) endpoint sanity check (`cuMemHostGetFlags` on start/end bytes of each
+ * H2D source segment, without per-page interior walks) and rejects unpinned targets with
+ * `std::invalid_argument` via `set_error`. When both
  * a host target and `device_buffer` are set, `device_range` may name a non-empty subrange of
  * `range` to copy into `device_buffer` (for example, filling a page-aligned host cache chunk while
  * copying only the requested unaligned window to GPU memory); when unset, all of `range` is copied

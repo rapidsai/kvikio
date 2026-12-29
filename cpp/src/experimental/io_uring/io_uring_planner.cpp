@@ -15,6 +15,7 @@
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 #include "experimental/local_file.hpp"
 
@@ -47,19 +48,32 @@ namespace {
 
 }  // namespace
 
+ByteRange align_to_physical(ByteRange logical,
+                            std::size_t file_size,
+                            std::size_t alignment) noexcept
+{
+  if (logical.size == 0 || logical.offset >= max_file_range_end) { return {0, 0}; }
+  auto const clamped_end =
+    std::min(saturating_add(logical.offset, logical.size), max_file_range_end);
+  auto const begin   = align_down(logical.offset, alignment);
+  auto const end_cap = std::min(align_up(file_size, alignment), max_file_range_end);
+  auto const end     = std::min(align_up(clamped_end, alignment), end_cap);
+  return end > begin ? ByteRange{begin, end - begin} : ByteRange{begin, 0};
+}
+
 PlanStep plan_next_op_into(RequestNode& node,
                            IoUringOp& out,
                            bool use_direct_io,
                            std::size_t backlog_bytes)
 {
   assert(!node.empty());
-  auto const* const file = dynamic_cast<LocalFile const*>(node.object);
+  auto const* const file = dynamic_cast<LocalFile const*>(node.object());
   if (file == nullptr) {
     throw std::invalid_argument("io_uring reactor: request holds a foreign object");
   }
 
   auto const idx    = node.slice_index;
-  auto const& slice = node.slices[idx];
+  auto const& slice = node.slices()[idx];
   if (slice.range.empty()) { throw std::invalid_argument("io_uring reactor: zero-sized slice"); }
 
   out.clear();
@@ -80,7 +94,7 @@ PlanStep plan_next_op_into(RequestNode& node,
 
     out.coordinator    = node.owner;
     out.file           = file;
-    out.observer       = node.observer;
+    out.observer       = node.observer();
     out.slice          = &slice;
     out.slice_index    = idx;
     out.io_range       = physical;
@@ -98,15 +112,17 @@ PlanStep plan_next_op_into(RequestNode& node,
 
   auto const target     = std::clamp(backlog_bytes, min_dynamic_io_size, max_dynamic_io_size);
   auto const max_iovecs = static_cast<std::size_t>(IOV_MAX);
+  auto const chunk_end  = slice.host_chunks.size();
 
   std::size_t const first_chunk = node.chunk_cursor;
-  std::size_t cursor            = first_chunk;
-  std::size_t current_end       = 0;
-  std::size_t logical_bytes     = 0;
-  bool current_direct           = false;
-  bool op_padded                = false;
+  assert(chunk_end > first_chunk);
+  std::size_t cursor        = first_chunk;
+  std::size_t current_end   = 0;
+  std::size_t logical_bytes = 0;
+  bool current_direct       = false;
+  bool op_padded            = false;
 
-  while (cursor < slice.host_chunks.size()) {
+  while (cursor < chunk_end) {
     auto const& chunk = slice.host_chunks[cursor];
     if (chunk.data == nullptr) {
       throw std::invalid_argument("io_uring reactor: host chunk is null");
@@ -159,7 +175,7 @@ PlanStep plan_next_op_into(RequestNode& node,
   }
   out.coordinator    = node.owner;
   out.file           = file;
-  out.observer       = node.observer;
+  out.observer       = node.observer();
   out.slice          = &slice;
   out.slice_index    = idx;
   out.expected_bytes = logical_bytes;

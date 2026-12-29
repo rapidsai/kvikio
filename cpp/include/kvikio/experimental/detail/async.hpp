@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -101,7 +102,7 @@ class KVIKIO_EXPORT AsyncOp {
  */
 class KVIKIO_EXPORT InlineOp : public AsyncOp {
  public:
-  /// Invoke the concrete destructor in place without releasing storage.
+  /// Invoke the concrete destructor (and release heap storage when fallback allocation was used).
   virtual void destroy() noexcept = 0;
 
  protected:
@@ -220,10 +221,10 @@ struct BytesRequestDesc {
   explicit operator bool() const noexcept { return static_cast<bool>(emplace); }
 };
 
-/// Inline SBO capacity for `BytesSender::Operation` (current `ReadOp` is ~384 B with two inline
-/// `RequestNode`s; extra headroom accommodates upcoming GPU-staged read/write state, while ops
-/// with custom schedulers or large remote state use the `SourceRef` fallback; experimental ABI is
-/// not yet frozen).
+/// Inline SBO capacity for `BytesSender::Operation` (accommodates `ReadOp` with two inline
+/// `RequestNode`s sharing immutable request state on `RequestCore`, while ops with custom
+/// schedulers or large remote state use the `SourceRef` fallback; experimental ABI is not yet
+/// frozen).
 inline constexpr std::size_t bytes_inline_op_size = 480;
 
 template <class T>
@@ -282,8 +283,9 @@ class BasicSender {
         if (auto* src = std::get_if<SourceRef>(&state)) {
           _source = std::move(*src);
         } else if (auto* desc = std::get_if<Desc>(&state); desc != nullptr && *desc) {
-          auto* const fn = desc->emplace.value;
-          _inline.op     = fn(std::move(*desc), _inline.bytes, sizeof(_inline.bytes));
+          auto* const fn         = desc->emplace.value;
+          _inline.op             = fn(std::move(*desc), _inline.bytes, sizeof(_inline.bytes));
+          _inline.emplace_failed = (_inline.op == nullptr);
         }
       } else {
         _source = std::move(state);
@@ -309,6 +311,18 @@ class BasicSender {
     {
       auto* const op = active_op();
       if (op == nullptr) {
+        if constexpr (has_inline_op) {
+          if (_inline.emplace_failed) {
+            std::exception_ptr error;
+            try {
+              error = std::make_exception_ptr(std::bad_alloc{});
+            } catch (...) {
+              error = std::current_exception();
+            }
+            stdexec::set_error(std::move(_receiver), std::move(error));
+            return;
+          }
+        }
         std::exception_ptr error;
         try {
           error =
@@ -338,6 +352,7 @@ class BasicSender {
     struct InlineBuffer {
       alignas(std::max_align_t) std::byte bytes[InlineBytes];
       InlineOp* op{nullptr};
+      bool emplace_failed{false};
     };
 
     using InlineStorage = std::conditional_t<has_inline_op, InlineBuffer, EmptyInline>;

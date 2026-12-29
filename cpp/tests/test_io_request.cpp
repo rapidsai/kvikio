@@ -18,6 +18,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -29,7 +30,10 @@
 #include <utility>
 #include <vector>
 
+#include <cuda.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <stdexec/execution.hpp>
 
@@ -65,6 +69,12 @@ class DummyObject final : public kd::ObjectImpl {
 class CaptureTransport final : public kd::Transport {
  public:
   [[nodiscard]] bool accepts(kd::ObjectImpl const&) const noexcept override { return true; }
+  [[nodiscard]] bool supports_device_reads(int device_id) const noexcept override
+  {
+    if (!device_reads_supported) { return false; }
+    if (rejected_device_id >= 0 && device_id == rejected_device_id) { return false; }
+    return true;
+  }
   [[nodiscard]] std::size_t max_contiguous_read_op_bytes() const noexcept override
   {
     return max_op_bytes;
@@ -78,15 +88,25 @@ class CaptureTransport final : public kd::Transport {
               kd::ObjectImpl const&,
               kd::SliceObserver* observer,
               std::span<kx::ReadSlice const> slices,
-              std::size_t,
+              std::size_t total_bytes,
               std::size_t non_empty_slices,
               kx::IoPriority,
-              std::span<kd::RequestNode>) override
+              std::span<kd::RequestNode>,
+              int device_id,
+              CUstream stream,
+              bool has_device_target) override
   {
+    if (throw_on_submit) {
+      throw std::system_error(EIO, std::generic_category(), "injected submit failure");
+    }
     ++submit_count;
-    last_owner    = &owner;
-    last_observer = observer;
-    last_slices   = slices;
+    last_owner             = &owner;
+    last_observer          = observer;
+    last_slices            = slices;
+    last_total_bytes       = total_bytes;
+    last_device_id         = device_id;
+    last_stream            = stream;
+    last_has_device_target = has_device_target;
     owner.set_initial_tasks(non_empty_slices);
   }
   void wake() noexcept override { ++wake_count; }
@@ -95,11 +115,18 @@ class CaptureTransport final : public kd::Transport {
   [[nodiscard]] bool on_worker_thread() const noexcept override { return false; }
 
   std::size_t max_op_bytes{kd::max_contiguous_read_op_bytes};
+  bool device_reads_supported{false};
+  int rejected_device_id{-1};
+  bool throw_on_submit{false};
   std::size_t submit_count{0};
   std::atomic<std::size_t> wake_count{0};
   kd::RequestCore* last_owner{nullptr};
   kd::SliceObserver* last_observer{nullptr};
   std::span<kx::ReadSlice const> last_slices{};
+  std::size_t last_total_bytes{0};
+  int last_device_id{-1};
+  CUstream last_stream{nullptr};
+  bool last_has_device_target{false};
 };
 
 /// Minimal mutex-free waiter so weak-memory ordering relies purely on `ReadOp`'s atomics.
@@ -1281,5 +1308,716 @@ TEST(IoRequestTest, basic_sender_enforces_receiver_of_and_handles_moved_from_sta
     EXPECT_FALSE(got_stopped);
     ASSERT_NE(err, nullptr);
     EXPECT_THROW(std::rethrow_exception(err), std::logic_error);
+  }
+}
+
+TEST(IoRequestTest, slice_device_tracker_interleaved_slices_suppression_and_disjoint_failure)
+{
+  kd::SliceDeviceStatePool pool{4};
+  kd::SliceDeviceTracker tracker;
+
+  // 1. Single-op full copy notifies immediately and leaves zero active entries.
+  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 4096, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.free_count(), 4U);
+
+  // 2. Zero expected or copied bytes never notify and consume no state.
+  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 0, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 4096, 0, &pool));
+  EXPECT_EQ(tracker.active_count(), 0U);
+
+  // 3. Interleaved multi-segment completion across 4 concurrent slices (1 inline + 3 overflow).
+  EXPECT_FALSE(tracker.record_device_bytes_copied(10, 8192, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(11, 12288, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(12, 8192, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(13, 8192, 2048, &pool));
+  EXPECT_EQ(tracker.active_count(), 4U);
+  EXPECT_EQ(pool.free_count(), 1U);
+
+  // Slice 12 finishes first, independently of slice 10 and 11.
+  EXPECT_TRUE(tracker.record_device_bytes_copied(12, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 3U);
+  EXPECT_EQ(pool.free_count(), 2U);
+
+  // Slice 11 has a middle segment fail -> suppress it; its remaining 4 KiB still settles cleanly
+  // without ever emitting DEVICE.
+  tracker.suppress_device_slice(11, 12288, 4096, &pool);
+  EXPECT_EQ(tracker.active_count(), 3U);
+  EXPECT_FALSE(tracker.record_device_bytes_copied(11, 12288, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 2U);
+  EXPECT_EQ(pool.free_count(), 3U);
+
+  // Slice 10 completes (promoting slice 13 from overflow into `_inline`, returning the last pool
+  // node); slice 13 is suppressed on a failure before remaining bytes arrive and then torn down
+  // via release_all().
+  EXPECT_TRUE(tracker.record_device_bytes_copied(10, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.free_count(), 4U);
+  tracker.suppress_device_slice(13, 8192, 2048, &pool);
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.free_count(), 4U);
+  tracker.release_all(&pool);
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.free_count(), 4U);
+
+  // 4. Full-range immediate failure consumes no entry; already-delivered DEVICE for slice 20 is
+  //    unaffected by a subsequent disjoint trailing failure on slice 21.
+  tracker.suppress_device_slice(15, 4096, 4096, &pool);
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_TRUE(tracker.record_device_bytes_copied(20, 4096, 4096, &pool));
+  tracker.suppress_device_slice(21, 8192, 8192, &pool);
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.free_count(), 4U);
+
+  // 5. make_device_ready_chunk uses device_range.value_or(slice.range) and slice.id.
+  std::array<std::byte, 4096> host_buf{};
+  std::array<std::byte, 1024> dev_buf{};
+  kx::ReadSlice const full_dev{{100, 4096}, nullptr, {}, dev_buf.data(), 42};
+  auto const rc_full = kd::make_device_ready_chunk(3, full_dev);
+  EXPECT_EQ(rc_full.slice_index, 3U);
+  EXPECT_EQ(rc_full.id, 42U);
+  EXPECT_EQ(rc_full.range, (kx::ByteRange{100, 4096}));
+  EXPECT_EQ(rc_full.memory_kind, kx::MemoryKind::DEVICE);
+  EXPECT_EQ(rc_full.data, dev_buf.data());
+
+  kx::ReadSlice const dual_sub{
+    {100, 4096}, host_buf.data(), {}, dev_buf.data(), 99, kx::ByteRange{512, 1024}};
+  auto const rc_sub = kd::make_device_ready_chunk(7, dual_sub);
+  EXPECT_EQ(rc_sub.slice_index, 7U);
+  EXPECT_EQ(rc_sub.id, 99U);
+  EXPECT_EQ(rc_sub.range, (kx::ByteRange{512, 1024}));
+  EXPECT_EQ(rc_sub.memory_kind, kx::MemoryKind::DEVICE);
+  EXPECT_EQ(rc_sub.data, dev_buf.data());
+}
+
+TEST(IoRequestTest, device_range_and_device_options_validation_enforces_api_contract)
+{
+  auto object = std::make_shared<DummyObject const>(65536);
+  std::array<std::byte, 8192> host_buf{};
+  std::array<std::byte, 8192> dev_buf{};
+  std::array<kx::HostChunk, 2> const chunks{
+    kx::HostChunk{{0, 4096}, host_buf.data(), 1},
+    kx::HostChunk{{4096, 4096}, host_buf.data() + 4096, 2},
+  };
+
+  CaptureTransport transport;
+  transport.device_reads_supported = true;
+
+  auto prep = [&](std::span<kx::ReadSlice const> slices, int device_id = 0) {
+    return kd::prepare_read_desc(transport,
+                                 nullptr,
+                                 object,
+                                 slices,
+                                 false,
+                                 kx::IoPriority::HIGH,
+                                 {},
+                                 kx::DirectIoPolicy::AUTO,
+                                 kx::GdsPolicy::AUTO,
+                                 nullptr,
+                                 device_id);
+  };
+
+  // Pure device slice with device_range -> invalid_argument.
+  {
+    std::array<kx::ReadSlice, 1> const s{
+      kx::ReadSlice{{0, 4096}, nullptr, {}, dev_buf.data(), 1, kx::ByteRange{0, 2048}}};
+    EXPECT_THROW((void)prep(s), std::invalid_argument);
+  }
+  // Host-only slice with device_range -> invalid_argument.
+  {
+    std::array<kx::ReadSlice, 1> const s{
+      kx::ReadSlice{{0, 4096}, host_buf.data(), {}, nullptr, 1, kx::ByteRange{0, 2048}}};
+    EXPECT_THROW((void)prep(s), std::invalid_argument);
+  }
+  // device_range outside slice.range (before start, past end, overflow) -> invalid_argument.
+  {
+    std::array<kx::ReadSlice, 1> const before{kx::ReadSlice{
+      {4096, 4096}, host_buf.data(), {}, dev_buf.data(), 1, kx::ByteRange{2048, 2048}}};
+    std::array<kx::ReadSlice, 1> const past{kx::ReadSlice{
+      {4096, 4096}, host_buf.data(), {}, dev_buf.data(), 1, kx::ByteRange{6144, 4096}}};
+    std::array<kx::ReadSlice, 1> const overflow{kx::ReadSlice{
+      {4096, 4096}, host_buf.data(), {}, dev_buf.data(), 1, kx::ByteRange{4096, SIZE_MAX}}};
+    std::array<kx::ReadSlice, 1> const empty_sub{
+      kx::ReadSlice{{4096, 4096}, host_buf.data(), {}, dev_buf.data(), 1, kx::ByteRange{4096, 0}}};
+    std::array<kx::ReadSlice, 1> const empty_slice_with_sub{
+      kx::ReadSlice{{4096, 0}, host_buf.data(), {}, dev_buf.data(), 1, kx::ByteRange{4096, 0}}};
+    EXPECT_THROW((void)prep(before), std::invalid_argument);
+    EXPECT_THROW((void)prep(past), std::invalid_argument);
+    EXPECT_THROW((void)prep(overflow), std::invalid_argument);
+    EXPECT_THROW((void)prep(empty_sub), std::invalid_argument);
+    EXPECT_THROW((void)prep(empty_slice_with_sub), std::invalid_argument);
+  }
+  // device_id < -1 rejected for device slices, ignored for pure host slices.
+  {
+    std::array<kx::ReadSlice, 1> const dev{kx::ReadSlice{{0, 4096}, nullptr, {}, dev_buf.data()}};
+    std::array<kx::ReadSlice, 1> const host{kx::ReadSlice{{0, 4096}, host_buf.data()}};
+    EXPECT_THROW((void)prep(dev, -2), std::invalid_argument);
+    auto host_desc = prep(host, -2);
+    EXPECT_EQ(host_desc.total_bytes, 4096U);
+    EXPECT_EQ(host_desc.device_id, -1);
+    InlineReadHolder holder{std::move(host_desc)};
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    EXPECT_FALSE(transport.last_has_device_target);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+  }
+  // Host-only transport rejects device reads (including 0-byte device slice) synchronously ENOTSUP.
+  {
+    transport.device_reads_supported = false;
+    std::array<kx::ReadSlice, 1> const dev{kx::ReadSlice{{0, 4096}, nullptr, {}, dev_buf.data()}};
+    std::array<kx::ReadSlice, 1> const empty_dev{
+      kx::ReadSlice{{0, 0}, nullptr, {}, dev_buf.data()}};
+    EXPECT_TRUE(
+      kvikio::test::throws_system_error([&] { (void)prep(dev); }, std::errc::not_supported));
+    EXPECT_TRUE(
+      kvikio::test::throws_system_error([&] { (void)prep(empty_dev); }, std::errc::not_supported));
+    transport.device_reads_supported = true;
+  }
+  // Valid dual-target slice (contiguous and scatter) with strict subrange device_range counts
+  // slice.range.size once in total_bytes.
+  {
+    std::array<kx::ReadSlice, 2> const dual{
+      kx::ReadSlice{{0, 8192}, nullptr, chunks, dev_buf.data(), 10, kx::ByteRange{1024, 3072}},
+      kx::ReadSlice{
+        {8192, 4096}, host_buf.data(), {}, dev_buf.data(), 11, kx::ByteRange{8192, 4096}},
+    };
+    auto desc = prep(dual, 0);
+    EXPECT_EQ(desc.total_bytes, 12288U);
+    EXPECT_EQ(desc.non_empty_slices, 2U);
+    InlineReadHolder holder{std::move(desc)};
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    EXPECT_TRUE(transport.last_has_device_target);
+    transport.last_owner->on_complete();
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+  }
+}
+
+TEST(IoRequestTest, unstarted_device_sender_performs_zero_cuda_calls_and_start_resolves_streams)
+{
+  auto object = std::make_shared<DummyObject const>(65536);
+  std::array<std::byte, 4096> dev_buf{};
+  std::array<kx::ReadSlice, 1> const dev_slice{
+    kx::ReadSlice{{0, 4096}, nullptr, {}, dev_buf.data(), 7}};
+
+  CaptureTransport transport;
+  transport.device_reads_supported = true;
+
+  // 1. Unstarted sender / connected-but-unstarted ReadOp with device_id = -1 performs zero CUDA
+  //    calls; CU_STREAM_PER_THREAD is rejected synchronously with ENOTSUP for device slices.
+  {
+    auto desc = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      dev_slice,
+                                      false,
+                                      kx::IoPriority::HIGH,
+                                      {},
+                                      kx::DirectIoPolicy::AUTO,
+                                      kx::GdsPolicy::AUTO,
+                                      nullptr,
+                                      -1);
+    InlineReadHolder holder{std::move(desc)};
+    EXPECT_EQ(transport.submit_count, 0U);
+  }
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] {
+      (void)kd::prepare_read_desc(transport,
+                                  nullptr,
+                                  object,
+                                  dev_slice,
+                                  false,
+                                  kx::IoPriority::HIGH,
+                                  {},
+                                  kx::DirectIoPolicy::AUTO,
+                                  kx::GdsPolicy::AUTO,
+                                  CU_STREAM_PER_THREAD,
+                                  0);
+    },
+    std::errc::not_supported));
+
+  // 2. stream == nullptr resolves to CU_STREAM_LEGACY at start(); explicit device_id >= 0 skips
+  //    pointer-attribute lookup.
+  {
+    auto desc = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      dev_slice,
+                                      false,
+                                      kx::IoPriority::HIGH,
+                                      {},
+                                      kx::DirectIoPolicy::AUTO,
+                                      kx::GdsPolicy::AUTO,
+                                      nullptr,
+                                      0);
+    InlineReadHolder holder{std::move(desc)};
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    ASSERT_EQ(transport.submit_count, 1U);
+    EXPECT_EQ(transport.last_device_id, 0);
+    EXPECT_EQ(transport.last_stream, CU_STREAM_LEGACY);
+    EXPECT_TRUE(transport.last_has_device_target);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, 4096U);
+  }
+
+  // 3. Explicit named stream passes through verbatim.
+  {
+    auto const named = reinterpret_cast<CUstream>(std::uintptr_t{0xBEEF0010});
+    auto desc        = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      dev_slice,
+                                      false,
+                                      kx::IoPriority::HIGH,
+                                             {},
+                                      kx::DirectIoPolicy::AUTO,
+                                      kx::GdsPolicy::AUTO,
+                                      named,
+                                      1);
+    InlineReadHolder holder{std::move(desc)};
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    EXPECT_EQ(transport.last_device_id, 1);
+    EXPECT_EQ(transport.last_stream, named);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+  }
+
+  // 4. ReadOp::on_ready_batch forwards pre-assembled HOST+DEVICE batches intact.
+  {
+    std::vector<kx::ReadyChunk> received;
+    kx::ReadyChunkCallback cb{[](std::span<kx::ReadyChunk const> batch, void* user) noexcept {
+                                auto* out = static_cast<std::vector<kx::ReadyChunk>*>(user);
+                                out->insert(out->end(), batch.begin(), batch.end());
+                              },
+                              &received};
+    auto desc = kd::prepare_read_desc(transport,
+                                      nullptr,
+                                      object,
+                                      dev_slice,
+                                      false,
+                                      kx::IoPriority::HIGH,
+                                      cb,
+                                      kx::DirectIoPolicy::AUTO,
+                                      kx::GdsPolicy::AUTO,
+                                      nullptr,
+                                      0);
+    InlineReadHolder holder{std::move(desc)};
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    ASSERT_NE(transport.last_observer, nullptr);
+    std::array<kx::ReadyChunk, 2> const ready{
+      kx::ReadyChunk{0, 1, {0, 4096}, kx::MemoryKind::HOST, dev_buf.data()},
+      kd::make_device_ready_chunk(0, dev_slice[0]),
+    };
+    transport.last_observer->on_ready_batch({});
+    transport.last_observer->on_ready_batch(ready);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+    ASSERT_EQ(received.size(), 2U);
+    EXPECT_EQ(received[0].memory_kind, kx::MemoryKind::HOST);
+    EXPECT_EQ(received[1].memory_kind, kx::MemoryKind::DEVICE);
+    EXPECT_EQ(received[1].id, 7U);
+  }
+}
+
+TEST(IoRequestTest, slice_device_tracker_promotes_overflow_into_inline_on_release)
+{
+  kd::SliceDeviceStatePool pool{2};
+  kd::SliceDeviceTracker tracker;
+
+  // 1. Slice 0 takes `_inline`; slice 1 spills into overflow (consuming 1 pool node). Completing
+  //    slice 0 must promote slice 1 into `_inline` so a parked single-slice node holds 0 pool
+  //    nodes, and slice 1 must still emit its DEVICE completion exactly once.
+  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+  EXPECT_FALSE(tracker.record_device_bytes_copied(1, 12288, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 2U);
+  EXPECT_EQ(pool.free_count(), pool.capacity() - 1U);
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+
+  EXPECT_FALSE(tracker.record_device_bytes_copied(1, 12288, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(1, 12288, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+
+  // 2. Multi-overflow promotion: slice 0 in `_inline`, slices 1 & 2 in overflow (2 pool nodes);
+  //    slice 2 is suppressed. Completing slice 0 promotes the overflow head, freeing 1 node;
+  //    settling both remaining slices returns the pool to full capacity without notifying slice 2.
+  EXPECT_FALSE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  EXPECT_FALSE(tracker.record_device_bytes_copied(1, 8192, 4096, &pool));
+  tracker.suppress_device_slice(2, 8192, 4096, &pool);
+  EXPECT_EQ(tracker.active_count(), 3U);
+  EXPECT_EQ(pool.free_count(), 0U);
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(0, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 2U);
+  EXPECT_EQ(pool.free_count(), 1U);
+
+  EXPECT_FALSE(tracker.record_device_bytes_copied(2, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(1, 8192, 4096, &pool));
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.free_count(), pool.capacity());
+}
+
+TEST(IoRequestTest, read_op_emplace_into_inline_and_heap_fallback_preserves_canary_bytes)
+{
+  static_assert(kvikio::experimental::detail::bytes_inline_op_size == 480);
+  static_assert(sizeof(kvikio::experimental::detail::ReadOp) <=
+                kvikio::experimental::detail::bytes_inline_op_size);
+  static_assert(alignof(kvikio::experimental::detail::ReadOp) <= alignof(std::max_align_t));
+  static_assert(sizeof(kvikio::experimental::detail::SliceDevicePoolNode) == 32,
+                "update memory budget if SliceDevicePoolNode layout changes");
+  constexpr std::size_t staged_pool_nodes = 64U * 4U;
+  constexpr std::size_t staged_pool_bytes =
+    staged_pool_nodes * sizeof(kvikio::experimental::detail::SliceDevicePoolNode);
+  static_assert(staged_pool_bytes == 8192);
+  RecordProperty("sizeof_ReadOp", static_cast<int>(sizeof(kvikio::experimental::detail::ReadOp)));
+  RecordProperty("alignof_ReadOp", static_cast<int>(alignof(kvikio::experimental::detail::ReadOp)));
+  RecordProperty("sizeof_SliceDevicePoolNode",
+                 static_cast<int>(sizeof(kvikio::experimental::detail::SliceDevicePoolNode)));
+  RecordProperty("staged_worker_pool_bytes", static_cast<int>(staged_pool_bytes));
+
+  constexpr std::byte canary{0xA5};
+  constexpr std::size_t guard_bytes = 64;
+  auto const object                 = std::make_shared<DummyObject const>(4096);
+  std::array<std::byte, 64> host_buf{};
+  std::array<kx::ReadSlice, 1> const slices{kx::ReadSlice{{0, host_buf.size()}, host_buf.data()}};
+  CaptureTransport transport;
+
+  auto const make_desc = [&] {
+    return kd::prepare_read_desc(transport, nullptr, object, slices, true, kx::IoPriority::HIGH);
+  };
+  auto const all_canary = [canary](std::span<std::byte const> region) {
+    return std::all_of(
+      region.begin(), region.end(), [canary](std::byte value) { return value == canary; });
+  };
+
+  // (a) Full 480-byte aligned buffer surrounded by leading & trailing guard canary bytes:
+  //     inline placement-new succeeds at `buf`, canaries remain untouched, and destroy() succeeds.
+  {
+    struct GuardedStorage {
+      alignas(std::max_align_t) std::array<std::byte, guard_bytes> lead;
+      alignas(std::max_align_t) std::array<std::byte, kd::bytes_inline_op_size> buf;
+      alignas(std::max_align_t) std::array<std::byte, guard_bytes> trail;
+    } storage;
+    storage.lead.fill(canary);
+    storage.buf.fill(canary);
+    storage.trail.fill(canary);
+
+    auto* const op = kd::ReadOp::emplace_into(make_desc(), storage.buf.data(), storage.buf.size());
+    ASSERT_NE(op, nullptr);
+    EXPECT_EQ(static_cast<void const*>(op), static_cast<void const*>(storage.buf.data()));
+    EXPECT_TRUE(all_canary(storage.lead));
+    EXPECT_TRUE(all_canary(storage.trail));
+
+    SpinWaiter<std::size_t> waiter;
+    op->start_bytes(waiter);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, host_buf.size());
+
+    op->destroy();
+    EXPECT_TRUE(all_canary(storage.lead));
+    EXPECT_TRUE(all_canary(storage.trail));
+  }
+
+  // (b) Undersized buffer (128 < sizeof(ReadOp)) surrounded by trailing guard canary bytes:
+  //     falls back to heap (`op != buf`), leaving ALL 128 bytes + trailing canaries untouched.
+  {
+    constexpr std::size_t small_bytes = 128;
+    static_assert(small_bytes < sizeof(kd::ReadOp));
+    alignas(std::max_align_t) std::array<std::byte, small_bytes + guard_bytes> raw;
+    raw.fill(canary);
+
+    auto* const op = kd::ReadOp::emplace_into(make_desc(), raw.data(), small_bytes);
+    ASSERT_NE(op, nullptr);
+    EXPECT_NE(static_cast<void const*>(op), static_cast<void const*>(raw.data()));
+    EXPECT_TRUE(all_canary(raw));
+
+    SpinWaiter<std::size_t> waiter;
+    op->start_bytes(waiter);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, host_buf.size());
+
+    op->destroy();
+    EXPECT_TRUE(all_canary(raw));
+  }
+
+  // (c) Misaligned buffer (`buf + 1`, `storage_size = 480`):
+  //     falls back to heap cleanly, leaving all canary bytes untouched, and destroy() frees
+  //     cleanly.
+  {
+    alignas(std::max_align_t) std::array<std::byte, 1 + kd::bytes_inline_op_size + guard_bytes> raw;
+    raw.fill(canary);
+    auto* const misaligned = raw.data() + 1;
+
+    auto* const op = kd::ReadOp::emplace_into(make_desc(), misaligned, kd::bytes_inline_op_size);
+    ASSERT_NE(op, nullptr);
+    EXPECT_NE(static_cast<void const*>(op), static_cast<void const*>(misaligned));
+    EXPECT_TRUE(all_canary(raw));
+
+    SpinWaiter<std::size_t> waiter;
+    op->start_bytes(waiter);
+    transport.last_owner->on_complete();
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+    EXPECT_EQ(*waiter.value, host_buf.size());
+
+    op->destroy();
+    EXPECT_TRUE(all_canary(raw));
+  }
+}
+
+TEST(IoRequestTest, basic_sender_distinguishes_moved_from_logic_error_from_emplace_bad_alloc)
+{
+  // 1. Live descriptor whose `emplace_into()` returns `nullptr` settles with `std::bad_alloc`.
+  {
+    kd::BytesRequestDesc failing_desc;
+    failing_desc.emplace =
+      +[](kd::BytesRequestDesc&&, void*, std::size_t) noexcept -> kd::InlineOp* { return nullptr; };
+    auto const outcome = kvikio::test::wait_for(kx::BytesSender{std::move(failing_desc)});
+    ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_THROW(std::rethrow_exception(outcome.error), std::bad_alloc);
+  }
+
+  // 2. Moved-from sender still settles with `std::logic_error`.
+  {
+    auto const object = std::make_shared<DummyObject const>(64);
+    std::array<std::byte, 64> host_buf{};
+    std::array<kx::ReadSlice, 1> const slices{kx::ReadSlice{{0, host_buf.size()}, host_buf.data()}};
+    CaptureTransport transport;
+    kx::BytesSender original{
+      kd::prepare_read_desc(transport, nullptr, object, slices, true, kx::IoPriority::HIGH)};
+    kx::BytesSender moved{std::move(original)};
+    (void)moved;
+
+    auto const outcome = kvikio::test::wait_for(std::move(original));
+    ASSERT_EQ(outcome.how, kvikio::test::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_THROW(std::rethrow_exception(outcome.error), std::logic_error);
+  }
+}
+
+TEST(IoRequestTest, slice_device_tracker_preserves_64bit_slice_indices_without_low32_collision)
+{
+  static_assert(sizeof(std::size_t) >= 8);
+  constexpr std::size_t low_slice      = 0;
+  constexpr std::size_t high_slice     = std::size_t{1} << 32;
+  constexpr std::size_t expected_bytes = 8192;
+  constexpr std::size_t half_bytes     = 4096;
+
+  kd::SliceDeviceStatePool pool{2};
+  kd::SliceDeviceTracker tracker;
+
+  EXPECT_FALSE(tracker.record_device_bytes_copied(low_slice, expected_bytes, half_bytes, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.capacity() - pool.free_count(), 0U);
+
+  // Must NOT collide with slice 0 on the low 32 bits.
+  EXPECT_FALSE(tracker.record_device_bytes_copied(high_slice, expected_bytes, half_bytes, &pool));
+  EXPECT_EQ(tracker.active_count(), 2U);
+  EXPECT_EQ(pool.capacity() - pool.free_count(), 1U);
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(low_slice, expected_bytes, half_bytes, &pool));
+  EXPECT_EQ(tracker.active_count(), 1U);
+  EXPECT_EQ(pool.capacity() - pool.free_count(), 0U);
+
+  EXPECT_TRUE(tracker.record_device_bytes_copied(high_slice, expected_bytes, half_bytes, &pool));
+  EXPECT_EQ(tracker.active_count(), 0U);
+  EXPECT_EQ(pool.capacity() - pool.free_count(), 0U);
+}
+
+TEST(IoRequestTest, read_op_derives_device_target_ignoring_descriptor_tail_padding)
+{
+  auto const object = std::make_shared<DummyObject const>(65536);
+  std::array<std::byte, 4096> host_buf{};
+  std::array<std::byte, 4096> dev_buf{};
+  CaptureTransport transport;
+  transport.device_reads_supported = true;
+
+  auto const run_moved_with_poison =
+    [&](
+      std::span<kx::ReadSlice const> slices, bool copy_single, std::byte poison, bool expect_dev) {
+      auto src = kd::prepare_read_desc(transport,
+                                       nullptr,
+                                       object,
+                                       slices,
+                                       copy_single,
+                                       kx::IoPriority::HIGH,
+                                       {},
+                                       kx::DirectIoPolicy::AUTO,
+                                       kx::GdsPolicy::AUTO,
+                                       nullptr,
+                                       0);
+      alignas(kd::BytesRequestDesc) std::array<std::byte, sizeof(kd::BytesRequestDesc)> raw{};
+      raw.fill(poison);
+      auto* const moved = ::new (raw.data()) kd::BytesRequestDesc{std::move(src)};
+      InlineReadHolder holder{std::move(*moved)};
+      moved->~BytesRequestDesc();
+
+      transport.last_has_device_target = !expect_dev;
+      SpinWaiter<std::size_t> waiter;
+      holder.op->start_bytes(waiter);
+      if (transport.last_owner != nullptr && transport.submit_count > 0) {
+        EXPECT_EQ(transport.last_has_device_target, expect_dev);
+        auto const tasks = transport.last_owner->tasks_remaining();
+        for (std::size_t k = 0; k < tasks; ++k) {
+          transport.last_owner->on_complete();
+        }
+      }
+      ASSERT_TRUE(waiter.wait_once());
+      EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
+    };
+
+  // Single-slice & multi-slice host reads with 0xFF-poisoned tail padding must submit as host-only.
+  std::array<kx::ReadSlice, 1> const single_host{
+    kx::ReadSlice{{0, host_buf.size()}, host_buf.data()}};
+  std::array<kx::ReadSlice, 2> const multi_host{
+    kx::ReadSlice{{0, 2048}, host_buf.data()},
+    kx::ReadSlice{{2048, 2048}, host_buf.data() + 2048},
+  };
+  run_moved_with_poison(single_host, true, std::byte{0xFF}, false);
+  run_moved_with_poison(multi_host, false, std::byte{0xFF}, false);
+
+  // Single-slice & multi-slice device reads with 0x00-poisoned tail padding must submit as device.
+  std::array<kx::ReadSlice, 1> const single_dev{
+    kx::ReadSlice{{0, dev_buf.size()}, nullptr, {}, dev_buf.data()}};
+  std::array<kx::ReadSlice, 2> const mixed_dev{
+    kx::ReadSlice{{0, 2048}, host_buf.data()},
+    kx::ReadSlice{{2048, 2048}, nullptr, {}, dev_buf.data()},
+  };
+  run_moved_with_poison(single_dev, true, std::byte{0x00}, true);
+  run_moved_with_poison(mixed_dev, false, std::byte{0x00}, true);
+
+  // 0-byte device slice alongside non-empty host slice must submit as host-only despite 0xFF
+  // poison.
+  std::array<kx::ReadSlice, 2> const empty_dev_with_host{
+    kx::ReadSlice{{0, 0}, nullptr, {}, dev_buf.data()},
+    kx::ReadSlice{{0, 2048}, host_buf.data()},
+  };
+  run_moved_with_poison(empty_dev_with_host, false, std::byte{0xFF}, false);
+}
+
+TEST(IoRequestTest, connected_unstarted_batch_read_never_dereferences_borrowed_slices)
+{
+  auto const object = std::make_shared<DummyObject const>(65536);
+  std::array<std::byte, 4096> host_buf{};
+  std::array<std::byte, 4096> dev_buf{};
+  CaptureTransport transport;
+  transport.device_reads_supported = true;
+
+  long const raw_page_sz = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(raw_page_sz, 0);
+  auto const page_sz = static_cast<std::size_t>(raw_page_sz);
+
+  void* page = ::mmap(nullptr, page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  struct PageGuard {
+    void* ptr{nullptr};
+    std::size_t bytes{0};
+    ~PageGuard()
+    {
+      if (ptr != nullptr && ptr != MAP_FAILED) { ::munmap(ptr, bytes); }
+    }
+  } page_guard{page, page_sz};
+
+  auto* const slices_mem = static_cast<kx::ReadSlice*>(page);
+  ::new (&slices_mem[0]) kx::ReadSlice{{0, 2048}, host_buf.data()};
+  ::new (&slices_mem[1]) kx::ReadSlice{{2048, 2048}, nullptr, {}, dev_buf.data()};
+  std::span<kx::ReadSlice const> const borrowed_slices{slices_mem, 2};
+
+  // Create two borrowed batch_read descriptors while `borrowed_slices` is valid.
+  auto desc_inline = kd::prepare_read_desc(transport,
+                                           nullptr,
+                                           object,
+                                           borrowed_slices,
+                                           /*copy_single_slice=*/false,
+                                           kx::IoPriority::HIGH,
+                                           {},
+                                           kx::DirectIoPolicy::AUTO,
+                                           kx::GdsPolicy::AUTO,
+                                           nullptr,
+                                           0);
+  auto desc_heap   = kd::prepare_read_desc(transport,
+                                         nullptr,
+                                         object,
+                                         borrowed_slices,
+                                         /*copy_single_slice=*/false,
+                                         kx::IoPriority::HIGH,
+                                           {},
+                                         kx::DirectIoPolicy::AUTO,
+                                         kx::GdsPolicy::AUTO,
+                                         nullptr,
+                                         0);
+  auto desc_start  = kd::prepare_read_desc(transport,
+                                          nullptr,
+                                          object,
+                                          borrowed_slices,
+                                          /*copy_single_slice=*/false,
+                                          kx::IoPriority::HIGH,
+                                           {},
+                                          kx::DirectIoPolicy::AUTO,
+                                          kx::GdsPolicy::AUTO,
+                                          nullptr,
+                                          0);
+
+  // Immediately revoke access to the borrowed ReadSlice array (simulating caller destroying its
+  // slice storage before connecting/destroying an unstarted lazy sender). Any dereference inside
+  // `ReadOp::ReadOp()` or `~ReadOp()` triggers an immediate SIGSEGV.
+  ASSERT_EQ(::mprotect(page, page_sz, PROT_NONE), 0);
+
+  {
+    struct NoopReceiver {
+      using receiver_concept = stdexec::receiver_t;
+      void set_value(std::size_t) && noexcept {}
+      void set_error(std::exception_ptr) && noexcept {}
+      void set_stopped() && noexcept {}
+    };
+    kx::BytesSender sender{std::move(desc_inline)};
+    auto op = stdexec::connect(std::move(sender), NoopReceiver{});
+    (void)op;
+    // Destroy `op` without calling `stdexec::start(op)`.
+  }
+
+  {
+    // Also exercise the heap-allocated `ReadOp::emplace_into()` fallback while PROT_NONE.
+    auto* heap_op = kd::ReadOp::emplace_into(std::move(desc_heap), nullptr, 0);
+    ASSERT_NE(heap_op, nullptr);
+    heap_op->destroy();
+  }
+
+  // Restore readability and verify a started operation still computes `has_device_target` in
+  // `start_bytes()` and submits cleanly.
+  ASSERT_EQ(::mprotect(page, page_sz, PROT_READ | PROT_WRITE), 0);
+  {
+    InlineReadHolder holder{std::move(desc_start)};
+    transport.last_has_device_target = false;
+    SpinWaiter<std::size_t> waiter;
+    holder.op->start_bytes(waiter);
+    ASSERT_EQ(transport.submit_count, 1U);
+    EXPECT_TRUE(transport.last_has_device_target);
+    auto const tasks = transport.last_owner->tasks_remaining();
+    for (std::size_t k = 0; k < tasks; ++k) {
+      transport.last_owner->on_complete();
+    }
+    ASSERT_TRUE(waiter.wait_once());
+    EXPECT_EQ(waiter.result, kd::Outcome::VALUE);
   }
 }

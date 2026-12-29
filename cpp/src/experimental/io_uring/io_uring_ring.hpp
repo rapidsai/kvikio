@@ -5,8 +5,10 @@
 #pragma once
 
 #include <liburing.h>
+#include <sys/uio.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -78,6 +80,22 @@ class IoUringRing {
   /// least one CQE is available. Returns 0 on completion/EINTR or errno.
   [[nodiscard]] int wait_cqe(int wake_fd, std::uint64_t wake_udata, bool& wake_armed) noexcept;
 
+  /// Register fixed buffers with this ring; returns false cleanly without throwing on failure.
+  [[nodiscard]] bool register_buffers(std::span<::iovec const> iovs) noexcept;
+
+  /// Unregister previously registered fixed buffers (no-op if none registered).
+  void unregister_buffers() noexcept;
+
+  [[nodiscard]] bool has_registered_buffers() const noexcept { return _has_registered_buffers; }
+
+  /// Ensure a `POLLIN` poll SQE on @p wake_fd is armed (with @p wake_udata) and wait up to
+  /// @p timeout until at least one CQE is available. Returns 0 on completion/timeout/EINTR or
+  /// positive errno on failure.
+  [[nodiscard]] int wait_cqe_timeout(int wake_fd,
+                                     std::uint64_t wake_udata,
+                                     bool& wake_armed,
+                                     std::chrono::nanoseconds timeout) noexcept;
+
   /// Wait for an accepted operation without submitting pending SQEs. Returns 0 or errno.
   [[nodiscard]] int wait_without_submit() noexcept;
 
@@ -90,6 +108,7 @@ class IoUringRing {
 
  private:
   io_uring _ring{};
+  bool _has_registered_buffers{false};
 };
 
 }  // namespace kvikio::experimental::detail

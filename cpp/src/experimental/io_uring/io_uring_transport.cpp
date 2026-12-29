@@ -131,8 +131,14 @@ void IoUringTransport::submit(RequestCore& owner,
                               std::size_t total_bytes,
                               std::size_t non_empty_slices,
                               IoPriority requested_priority,
-                              std::span<RequestNode> inline_nodes) noexcept
+                              std::span<RequestNode> inline_nodes,
+                              int device_id,
+                              CUstream stream,
+                              bool has_device_target) noexcept
 {
+  (void)device_id;
+  (void)stream;
+  (void)has_device_target;
   assert(non_empty_slices != 0 && total_bytes != 0);
   assert(inline_nodes.size() >= max_dispatch_fanout);
 

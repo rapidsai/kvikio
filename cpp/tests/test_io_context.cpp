@@ -967,8 +967,10 @@ TEST_F(IoContextTest, unimplemented_operations_and_empty_object_fail_synchronous
   std::array<kx::ReadSlice, 1> const dev_span{dev_slice};
   kx::ReadOptions dev_opts;
   dev_opts.device_id = 0;
-  EXPECT_THROW((void)context.read(object, dev_slice, dev_opts), kx::NotImplementedError);
-  EXPECT_THROW((void)context.batch_read(object, dev_span, dev_opts), kx::NotImplementedError);
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.read(object, dev_slice, dev_opts); }, std::errc::not_supported));
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.batch_read(object, dev_span, dev_opts); }, std::errc::not_supported));
   EXPECT_TRUE(buf.all(0xEE));
 }
 
@@ -1476,11 +1478,12 @@ TEST_F(IoContextTest,
   std::array<kx::ReadSlice, 1> const conflict_slices{both_host_and_dev};
   EXPECT_THROW((void)context.batch_read(object, conflict_slices), std::invalid_argument);
 
-  // Valid subrange with device_buffer reaches the unimplemented device-read check.
+  // Valid subrange with device_buffer reaches the host-only device-read check.
   kx::ReadSlice valid_subrange{
     {0, 8192}, nullptr, scatter, buf.data(), 99, kx::ByteRange{4100, 500}};
   std::array<kx::ReadSlice, 1> const dev_slices{valid_subrange};
-  EXPECT_THROW((void)context.batch_read(object, dev_slices), kx::NotImplementedError);
+  EXPECT_TRUE(kvikio::test::throws_system_error(
+    [&] { (void)context.batch_read(object, dev_slices); }, std::errc::not_supported));
 }
 
 TEST_F(IoContextTest, concurrent_stop_token_and_start_never_hangs)

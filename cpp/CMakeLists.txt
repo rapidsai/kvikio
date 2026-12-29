@@ -274,6 +274,7 @@ if(_kvikio_build_experimental_io)
     list(
       APPEND
       _experimental_sources
+      "src/experimental/io_uring/gpu_staging_planner.cpp"
       "src/experimental/io_uring/host_staging.cpp"
       "src/experimental/io_uring/io_uring_planner.cpp"
       "src/experimental/io_uring/io_uring_reactor.cpp"

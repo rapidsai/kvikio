@@ -365,7 +365,7 @@ class IoUringReactor::Worker {
 
   void enqueue_local(RequestNode* node) noexcept
   {
-    if (node->priority == IoPriority::LOW) {
+    if (node->priority() == IoPriority::LOW) {
       _local_low.push_back(node);
     } else {
       _local_high.push_back(node);

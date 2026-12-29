@@ -427,7 +427,9 @@ BytesRequestDesc IoContextImpl::read(IoObject const& object,
                            options.priority,
                            on_chunk_ready,
                            options.direct_io,
-                           options.gds);
+                           options.gds,
+                           options.stream,
+                           options.device_id);
 }
 
 SourceRef IoContextImpl::close()

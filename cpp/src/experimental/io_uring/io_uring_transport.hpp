@@ -46,7 +46,10 @@ class IoUringTransport final : public Transport {
               std::size_t total_bytes,
               std::size_t non_empty_slices,
               IoPriority priority,
-              std::span<RequestNode> inline_nodes) noexcept override;
+              std::span<RequestNode> inline_nodes,
+              int device_id          = -1,
+              CUstream stream        = nullptr,
+              bool has_device_target = false) noexcept override;
   void wake() noexcept override;
   void request_stop() noexcept override;
   void join() noexcept override;

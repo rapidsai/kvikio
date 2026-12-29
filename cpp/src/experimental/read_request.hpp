@@ -37,21 +37,32 @@ namespace kvikio::experimental::detail {
                                                  IoPriority priority,
                                                  ReadyChunkCallback on_chunk_ready = {},
                                                  DirectIoPolicy direct_io = DirectIoPolicy::AUTO,
-                                                 GdsPolicy gds            = GdsPolicy::AUTO);
+                                                 GdsPolicy gds            = GdsPolicy::AUTO,
+                                                 CUstream stream          = nullptr,
+                                                 int device_id            = -1);
 
 /// In-place lazy operation state for `read` and `batch_read`, constructed directly inside
 /// `BasicSender::Operation::_inline_state` at `connect()` time. Strictly nested inside the
 /// `Operation` lifetime (destroyed by `~Operation()` after `_stop_callback.reset()`).
 class ReadOp final : public InlineOp, public RequestCore, public SliceObserver {
  public:
-  explicit ReadOp(BytesRequestDesc&& desc) noexcept;
+  explicit ReadOp(BytesRequestDesc&& desc, bool heap_allocated = false) noexcept;
 
-  /// Emplace a `ReadOp` into caller-provided aligned SBO storage.
+  /// Emplace a `ReadOp` into caller-provided aligned SBO storage, falling back to a non-throwing
+  /// heap allocation when @p storage is null, under-sized, or under-aligned (returns `nullptr` on
+  /// allocation failure so `Operation::start()` completes with an error instead of overflowing).
   [[nodiscard]] static InlineOp* emplace_into(BytesRequestDesc&& desc,
                                               void* storage,
                                               std::size_t storage_size) noexcept;
 
-  void destroy() noexcept override { this->~ReadOp(); }
+  void destroy() noexcept override
+  {
+    if (_heap_allocated) {
+      delete this;
+    } else {
+      this->~ReadOp();
+    }
+  }
   void start_bytes(Waiter<std::size_t>& waiter) noexcept override;
   void request_stop() noexcept override { RequestCore::request_stop(); }
 
@@ -60,30 +71,34 @@ class ReadOp final : public InlineOp, public RequestCore, public SliceObserver {
                          ByteRange done,
                          ChunkRange chunks,
                          bool success) noexcept override;
+  void on_ready_batch(std::span<ReadyChunk const> batch) noexcept override;
 
  protected:
   void on_stop() noexcept override;
   void resolved(std::exception_ptr error, bool stopped) noexcept override;
 
  private:
-  ~ReadOp();
+  ~ReadOp() = default;
+
+  [[nodiscard]] std::span<ReadSlice const> slices() const noexcept
+  {
+    return {request_slices(), _slice_count};
+  }
 
   Transport* _transport{nullptr};
   SubmitGate* _gate{nullptr};
   std::shared_ptr<ObjectImpl const> _object;
   ReadSlice _inline_slice{};
-  std::span<ReadSlice const> _slices{};
   std::array<RequestNode, max_dispatch_fanout> _nodes{};
   ReadyChunkCallback _on_chunk_ready{};
   std::unique_ptr<std::atomic<std::size_t>[]> _slice_delivered{};
-  std::size_t _bytes{0};
-  std::size_t _non_empty_slices{0};
+  std::size_t _slice_count{0};
   Waiter<std::size_t>* _waiter{nullptr};
-  IoPriority _priority{IoPriority::AUTO};
+  bool _heap_allocated{false};
   std::atomic<bool> _active_in_transport{false};
 #ifndef NDEBUG
-  std::uint64_t _debug_hash{0};
   bool _verify_borrowed{false};
+  std::uint64_t _debug_hash{0};
 #endif
 };
 

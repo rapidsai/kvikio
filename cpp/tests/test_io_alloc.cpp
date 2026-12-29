@@ -599,7 +599,10 @@ TEST_F(IoAllocTest, short_read_and_wide_scatter_allocation_budgets)
                   std::size_t,
                   std::size_t,
                   kx::IoPriority,
-                  std::span<kd::RequestNode>) override
+                  std::span<kd::RequestNode>,
+                  int,
+                  CUstream,
+                  bool) override
       {
       }
       void request_stop() noexcept override {}
