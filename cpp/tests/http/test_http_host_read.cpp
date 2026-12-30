@@ -2035,6 +2035,7 @@ TEST_F(HttpHostReadTest, control_plane_head_401_and_403_fail_in_one_head_without
       }
       EXPECT_EQ(server.head_count(), 1U);
       EXPECT_EQ(auth->_authorize_calls.load(), 1U);
+      ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
       auto const st = get_http_stats(ctx);
       EXPECT_EQ(st.auth_retries, 0U);
       EXPECT_EQ(st.retries, 0U);
@@ -2065,6 +2066,7 @@ TEST_F(HttpHostReadTest, control_plane_head_401_and_403_fail_in_one_head_without
         EXPECT_EQ(e.code(), http::make_http_error(static_cast<unsigned>(status))) << e.what();
       }
       EXPECT_EQ(server.head_count(), 1U);
+      ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
       auto const st = get_http_stats(ctx);
       EXPECT_EQ(st.auth_retries, 0U);
       EXPECT_EQ(st.retries, 0U);
@@ -2138,47 +2140,138 @@ TEST_F(HttpHostReadTest,
   }
 }
 
-TEST_F(HttpHostReadTest, http_host_staging_rejected_with_not_implemented_in_ctor_and_planner)
+TEST_F(HttpHostReadTest, http_host_staging_planner_and_cross_pool_overlap_validation)
 {
-  // P1-4: Non-empty `HttpOptions::host_staging` (budget or external blocks) throws
-  // `NotImplementedError` in both `IoContext{opts}` and `planned_host_staging_bytes(opts)`.
-  alignas(4096) std::array<std::uint8_t, 4096> external_block{};
+  alignas(4096) std::array<std::uint8_t, 16384> ext_mem{};
 
+  // 1. Budget-backed HTTP-only planner floors per-reactor budget to whole blocks (`0` CUDA calls).
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local                    = false;
+    opts.http                            = make_loopback_http_options(/*num_reactors=*/2);
+    opts.http->host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.http->host_staging.budget_bytes = (std::size_t{2} << 20) + 8192U;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), std::size_t{4} << 20);
+  }
+
+  // 2. Hybrid local + HTTP planner sums both independent pools cleanly.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local                    = true;
+    opts.io_uring.num_reactors           = 2;
+    opts.host_staging.block_bytes        = std::size_t{1} << 20;
+    opts.host_staging.budget_bytes       = std::size_t{1} << 20;
+    opts.http                            = make_loopback_http_options(/*num_reactors=*/3);
+    opts.http->host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.http->host_staging.budget_bytes = std::size_t{2} << 20;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), std::size_t{8} << 20);
+  }
+
+  // 3. `0 < budget_bytes < block_bytes` on `http->host_staging` throws `std::invalid_argument`.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local                    = false;
+    opts.http                            = make_loopback_http_options(/*num_reactors=*/1);
+    opts.http->host_staging.block_bytes  = std::size_t{1} << 20;
+    opts.http->host_staging.budget_bytes = 4096U;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+  }
+
+  // 4. Disjoint external blocks across local and HTTP pools validate cleanly in planner;
+  //    overlapping intervals across local and HTTP pools throw `std::invalid_argument`.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local                   = true;
+    opts.io_uring.num_reactors          = 1;
+    opts.host_staging.block_bytes       = 4096U;
+    opts.host_staging.blocks            = {ext_mem.data()};
+    opts.http                           = make_loopback_http_options(/*num_reactors=*/2);
+    opts.http->host_staging.block_bytes = 4096U;
+    opts.http->host_staging.blocks      = {ext_mem.data() + 4096U, ext_mem.data() + 8192U};
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 12288U);
+
+    // Same block aliased across local and HTTP pools must be rejected.
+    opts.http->host_staging.blocks = {ext_mem.data(), ext_mem.data() + 8192U};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+
+    // Partial byte-range overlap across different block sizes must also be rejected.
+    opts.host_staging.block_bytes       = 8192U;
+    opts.host_staging.blocks            = {ext_mem.data()};
+    opts.http->host_staging.block_bytes = 4096U;
+    opts.http->host_staging.blocks      = {ext_mem.data() + 4096U, ext_mem.data() + 8192U};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+  }
+
+  // 5. Hybrid `reactor_groups[i].host_staging` + `http->host_staging` planner sum and external
+  //    block overlap rejection.
+  {
+    alignas(4096) std::array<std::uint8_t, 32768> grp_mem{};
+
+    // (a) Disjoint external blocks across 2 local ReactorGroups and HTTP pool sum cleanly.
+    kx::IoContextOptions opts;
+    opts.enable_local = true;
+    kx::ReactorGroup g0{0};
+    g0.num_read_reactors         = 1;
+    g0.host_staging              = kx::HostStagingOptions{};
+    g0.host_staging->block_bytes = 4096U;
+    g0.host_staging->blocks      = {grp_mem.data()};
+
+    kx::ReactorGroup g1{1};
+    g1.num_read_reactors         = 1;
+    g1.host_staging              = kx::HostStagingOptions{};
+    g1.host_staging->block_bytes = 8192U;
+    g1.host_staging->blocks      = {grp_mem.data() + 4096U};
+
+    opts.reactor_groups                 = {g0, g1};
+    opts.http                           = make_loopback_http_options(/*num_reactors=*/2);
+    opts.http->host_staging.block_bytes = 4096U;
+    opts.http->host_staging.blocks      = {grp_mem.data() + 12288U, grp_mem.data() + 16384U};
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 20480U);
+
+    // (b) Exact block aliasing between `reactor_groups[0].host_staging` and `http->host_staging`.
+    opts.http->host_staging.blocks = {grp_mem.data(), grp_mem.data() + 16384U};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+
+    // (c) Partial byte-range overlap between `reactor_groups[1].host_staging` ([4096, 12288))
+    //     and `http->host_staging` ([8192, 12288)).
+    opts.http->host_staging.blocks = {grp_mem.data() + 8192U, grp_mem.data() + 16384U};
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+    EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+
+    // (d) Budget-backed hybrid `reactor_groups` + `http->host_staging` planner sum.
+    kx::IoContextOptions budget_opts;
+    budget_opts.enable_local = true;
+    kx::ReactorGroup bg0{0};
+    bg0.num_read_reactors          = 2;
+    bg0.host_staging               = kx::HostStagingOptions{};
+    bg0.host_staging->block_bytes  = std::size_t{1} << 20;
+    bg0.host_staging->budget_bytes = std::size_t{1} << 20;  // 2 * 1 MiB = 2 MiB
+    kx::ReactorGroup bg1{1};
+    bg1.num_read_reactors                       = 1;
+    bg1.num_write_reactors                      = 1;
+    bg1.host_staging                            = kx::HostStagingOptions{};
+    bg1.host_staging->block_bytes               = std::size_t{1} << 20;
+    bg1.host_staging->budget_bytes              = std::size_t{2} << 20;  // 2 * 2 MiB = 4 MiB
+    budget_opts.reactor_groups                  = {bg0, bg1};
+    budget_opts.http                            = make_loopback_http_options(/*num_reactors=*/3);
+    budget_opts.http->host_staging.block_bytes  = std::size_t{1} << 20;
+    budget_opts.http->host_staging.budget_bytes = (std::size_t{1} << 20) + 4096U;  // 3 * 1 MiB
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(budget_opts), std::size_t{9} << 20);
+  }
+
+  // 6. Empty HTTP host_staging succeeds for both `enable_local = false/true` with 0 CUDA calls.
   for (bool const enable_local : {false, true}) {
-    // Budget-backed HTTP host_staging.
-    {
-      kx::IoContextOptions opts;
-      opts.enable_local                    = enable_local;
-      opts.io_uring.num_reactors           = 1;
-      opts.http                            = make_loopback_http_options();
-      opts.http->host_staging.block_bytes  = std::size_t{1} << 20;
-      opts.http->host_staging.budget_bytes = std::size_t{2} << 20;
-      EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), kx::NotImplementedError);
-      EXPECT_THROW(kx::IoContext{opts}, kx::NotImplementedError);
-    }
-
-    // External-block HTTP host_staging.
-    {
-      kx::IoContextOptions opts;
-      opts.enable_local                   = enable_local;
-      opts.io_uring.num_reactors          = 1;
-      opts.http                           = make_loopback_http_options();
-      opts.http->host_staging.block_bytes = 4096;
-      opts.http->host_staging.blocks      = {external_block.data()};
-      EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), kx::NotImplementedError);
-      EXPECT_THROW(kx::IoContext{opts}, kx::NotImplementedError);
-    }
-
-    // Empty HTTP host_staging succeeds and planned == actual == 0.
-    {
-      kx::IoContextOptions opts;
-      opts.enable_local          = enable_local;
-      opts.io_uring.num_reactors = 1;
-      opts.http                  = make_loopback_http_options();
-      EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 0U);
-      kx::IoContext ctx{opts};
-      EXPECT_EQ(ctx.host_staging_bytes(), 0U);
-    }
+    kx::IoContextOptions opts;
+    opts.enable_local          = enable_local;
+    opts.io_uring.num_reactors = 1;
+    opts.http                  = make_loopback_http_options();
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 0U);
+    kx::IoContext ctx{opts};
+    EXPECT_EQ(ctx.host_staging_bytes(), 0U);
   }
 }
 

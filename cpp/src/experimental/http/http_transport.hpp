@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,6 +32,7 @@
 #include "experimental/http/http_reactor.hpp"
 #include "experimental/http/net/shared_services.hpp"
 #include "experimental/http/placement/reactor_placement.hpp"
+#include "experimental/io_uring/host_staging.hpp"
 #include "experimental/request.hpp"
 #include "experimental/transport.hpp"
 
@@ -45,6 +47,7 @@ class HttpTransport final : public Transport {
  public:
   HttpTransport(HttpOptions options,
                 http::http_pool_placement placement,
+                CudaFaultCallback on_cuda_fault,
                 WorkerExitListener* on_exit,
                 std::stop_token close_stop);
   ~HttpTransport() override;
@@ -53,12 +56,19 @@ class HttpTransport final : public Transport {
   HttpTransport& operator=(HttpTransport const&) = delete;
 
   [[nodiscard]] bool accepts(ObjectImpl const& object) const noexcept override;
-  [[nodiscard]] std::size_t host_staging_bytes() const noexcept override { return 0; }
+  [[nodiscard]] std::size_t host_staging_bytes() const noexcept override
+  {
+    return _staging.total_bytes();
+  }
   [[nodiscard]] bool supports_reads() const noexcept override { return !_reactors.empty(); }
   [[nodiscard]] bool supports_device_reads(int device_id = -1) const noexcept override
   {
     (void)device_id;
-    return false;
+    return !_reactors.empty() && !_staging.empty();
+  }
+  [[nodiscard]] std::size_t max_contiguous_read_op_bytes() const noexcept override
+  {
+    return std::numeric_limits<std::size_t>::max();
   }
   void validate_read_direct_io(DirectIoPolicy policy) const override;
 
@@ -143,9 +153,12 @@ class HttpTransport final : public Transport {
 
   HttpOptions _options;
   http::http_pool_placement _placement;
+  CudaFaultCallback _on_cuda_fault{};
   std::stop_token _close_stop;
   // Destruction order invariant: `_reactors` are stopped, joined, and destroyed BEFORE `_services`
-  // (DNS resolver thread + OpenSSL TLS provider).
+  // (DNS resolver thread + OpenSSL TLS provider) and BEFORE `_staging` (pinned host blocks that
+  // reactors may DMA from).
+  HostStagingPool _staging;
   std::unique_ptr<net::shared_services> _services;
   std::vector<std::unique_ptr<http::HttpReactor>> _reactors;
   std::shared_ptr<http::FooterBudget> _footer_budget;
@@ -172,6 +185,7 @@ class HttpTransport final : public Transport {
 [[nodiscard]] std::unique_ptr<Transport> make_http_transport(
   HttpOptions const& options,
   http::http_pool_placement const& placement,
+  CudaFaultCallback on_cuda_fault,
   WorkerExitListener* on_exit,
   std::stop_token close_stop);
 

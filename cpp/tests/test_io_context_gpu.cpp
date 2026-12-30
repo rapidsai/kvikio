@@ -10,6 +10,12 @@
 // graceful close() H2D drain, stop_token cancellation, truncation, and multi-GPU routing.
 
 #include <unistd.h>
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,6 +23,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <string_view>
+#endif
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -29,6 +41,9 @@
 #include <gtest/gtest.h>
 #include <stdexec/execution.hpp>
 
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include <kvikio/experimental/http_options.hpp>
+#endif
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/shim/cuda.hpp>
 
@@ -808,3 +823,276 @@ TEST_F(IoContextGpuTest, multi_gpu_grouping_auto_routing_and_cross_device_checks
       std::all_of(dev1_bytes.begin(), dev1_bytes.end(), [](std::uint8_t b) { return b == 0xBB; }));
   }
 }
+
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+namespace {
+
+class MiniHttpRangeServer {
+ public:
+  explicit MiniHttpRangeServer(std::vector<std::uint8_t> payload) : _payload(std::move(payload))
+  {
+    _listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (_listen_fd < 0) { throw std::runtime_error("socket() failed"); }
+    int const one = 1;
+    (void)::setsockopt(_listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port        = 0;
+    if (::bind(_listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(_listen_fd);
+      throw std::runtime_error("bind() failed");
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(_listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+        ::listen(_listen_fd, 16) != 0) {
+      ::close(_listen_fd);
+      throw std::runtime_error("listen() failed");
+    }
+    _port   = ntohs(addr.sin_port);
+    _accept = std::thread([this] { accept_loop(); });
+  }
+
+  ~MiniHttpRangeServer()
+  {
+    _stop.store(true, std::memory_order_release);
+    if (_accept.joinable()) { _accept.join(); }
+    if (_listen_fd >= 0) {
+      ::close(_listen_fd);
+      _listen_fd = -1;
+    }
+    std::vector<std::thread> workers;
+    {
+      std::lock_guard lock{_mu};
+      workers.swap(_workers);
+    }
+    for (auto& t : workers) {
+      if (t.joinable()) { t.join(); }
+    }
+  }
+
+  [[nodiscard]] std::uint16_t port() const noexcept { return _port; }
+  [[nodiscard]] std::size_t get_count() const noexcept
+  {
+    return _get_count.load(std::memory_order_acquire);
+  }
+
+ private:
+  static bool send_all(int fd, void const* data, std::size_t n) noexcept
+  {
+    auto const* p = static_cast<std::uint8_t const*>(data);
+    while (n > 0U) {
+      ssize_t const w = ::send(fd, p, n, MSG_NOSIGNAL);
+      if (w <= 0) { return false; }
+      p += static_cast<std::size_t>(w);
+      n -= static_cast<std::size_t>(w);
+    }
+    return true;
+  }
+
+  void accept_loop()
+  {
+    while (!_stop.load(std::memory_order_acquire)) {
+      pollfd pfd{_listen_fd, POLLIN, 0};
+      int const pr = ::poll(&pfd, 1, 10);
+      if (pr <= 0) { continue; }
+      int const cfd = ::accept4(_listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+      if (cfd < 0) { continue; }
+      std::lock_guard lock{_mu};
+      _workers.emplace_back([this, cfd] { handle_client(cfd); });
+    }
+  }
+
+  void handle_client(int fd)
+  {
+    std::string buf;
+    std::array<char, 4096> tmp{};
+    while (!_stop.load(std::memory_order_acquire)) {
+      std::size_t hdr_end = buf.find("\r\n\r\n");
+      while (hdr_end == std::string::npos) {
+        pollfd pfd{fd, POLLIN, 0};
+        int const pr = ::poll(&pfd, 1, 10);
+        if (pr == 0) {
+          if (_stop.load(std::memory_order_acquire)) {
+            ::close(fd);
+            return;
+          }
+          continue;
+        }
+        if (pr < 0) {
+          ::close(fd);
+          return;
+        }
+        ssize_t const r = ::recv(fd, tmp.data(), tmp.size(), 0);
+        if (r <= 0) {
+          ::close(fd);
+          return;
+        }
+        buf.append(tmp.data(), static_cast<std::size_t>(r));
+        hdr_end = buf.find("\r\n\r\n");
+      }
+
+      std::string const req = buf.substr(0U, hdr_end + 4U);
+      buf.erase(0U, hdr_end + 4U);
+
+      bool const is_head = (req.rfind("HEAD ", 0U) == 0U);
+      bool const is_get  = (req.rfind("GET ", 0U) == 0U);
+      if (!is_head && !is_get) {
+        ::close(fd);
+        return;
+      }
+
+      std::size_t start = 0U;
+      std::size_t end   = _payload.empty() ? 0U : (_payload.size() - 1U);
+      bool has_range    = false;
+      auto const rpos   = req.find("Range: bytes=");
+      if (rpos != std::string::npos) {
+        unsigned long long s = 0;
+        unsigned long long e = 0;
+        if (std::sscanf(req.c_str() + rpos + 13U, "%llu-%llu", &s, &e) == 2 && s <= e &&
+            e < _payload.size()) {
+          start     = static_cast<std::size_t>(s);
+          end       = static_cast<std::size_t>(e);
+          has_range = true;
+        }
+      }
+
+      std::size_t const body_len = has_range ? (end - start + 1U) : _payload.size();
+      std::string resp;
+      if (is_get) { _get_count.fetch_add(1U, std::memory_order_release); }
+      if (is_get && has_range) {
+        resp =
+          "HTTP/1.1 206 Partial Content\r\n"
+          "ETag: \"dso-etag-v1\"\r\n"
+          "Accept-Ranges: bytes\r\n"
+          "Content-Range: bytes " +
+          std::to_string(start) + "-" + std::to_string(end) + "/" +
+          std::to_string(_payload.size()) +
+          "\r\n"
+          "Content-Length: " +
+          std::to_string(body_len) +
+          "\r\n"
+          "Connection: keep-alive\r\n\r\n";
+      } else {
+        resp =
+          "HTTP/1.1 200 OK\r\n"
+          "ETag: \"dso-etag-v1\"\r\n"
+          "Accept-Ranges: bytes\r\n"
+          "Content-Length: " +
+          std::to_string(_payload.size()) +
+          "\r\n"
+          "Connection: keep-alive\r\n\r\n";
+      }
+
+      if (!send_all(fd, resp.data(), resp.size())) { break; }
+      if (is_get && body_len > 0U) {
+        if (!send_all(fd, _payload.data() + start, body_len)) { break; }
+      }
+    }
+    ::close(fd);
+  }
+
+  std::vector<std::uint8_t> _payload;
+  int _listen_fd{-1};
+  std::uint16_t _port{0};
+  std::atomic<bool> _stop{false};
+  std::atomic<std::size_t> _get_count{0};
+  std::thread _accept;
+  std::mutex _mu;
+  std::vector<std::thread> _workers;
+};
+
+}  // namespace
+
+TEST_F(IoContextGpuTest, dso_public_api_http_gpu_pure_device_and_dual_target_reads)
+{
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t k_64k  = std::size_t{64} << 10;
+  constexpr std::size_t k_192k = std::size_t{192} << 10;
+  std::vector<std::uint8_t> payload(k_192k);
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<std::uint8_t>(((i * 37U) ^ (i >> 8) ^ 0x5AU) & 0xFFU);
+  }
+  MiniHttpRangeServer server{payload};
+
+  kx::IoContextOptions opts;
+  opts.enable_local = false;
+  opts.http.emplace();
+  opts.http->num_reactors              = 1;
+  opts.http->max_connections           = 2;
+  opts.http->min_segment_bytes         = k_64k;
+  opts.http->max_segment_bytes         = k_64k;
+  opts.http->host_staging.block_bytes  = k_64k;
+  opts.http->host_staging.budget_bytes = 2U * k_64k;
+  opts.http->copy_poll_interval        = std::chrono::microseconds{250};
+
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 2U * k_64k);
+  kx::IoContext ctx{opts};
+  EXPECT_EQ(ctx.host_staging_bytes(), 2U * k_64k);
+
+  auto const url = "http://127.0.0.1:" + std::to_string(server.port()) + "/dso-gpu.bin";
+  auto const obj = ctx.open(url);
+  EXPECT_EQ(obj.size(), k_192k);
+  EXPECT_EQ(obj.etag(), "\"dso-etag-v1\"");
+
+  ScopedStream stream;
+
+  // 1. Pure-device multi-segment read across libkvikio.so (192 KiB -> 3 x 64 KiB segments).
+  {
+    ScopedDeviceBuffer dev{k_192k};
+    fill_device_sync(dev.data(), k_192k, 0xA5U);
+
+    kx::ReadSlice slice{};
+    slice.range         = {0U, k_192k};
+    slice.device_buffer = dev.data();
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    auto const out = wait_for(ctx.read(obj, slice, ropts));
+    ASSERT_TRUE(out.succeeded()) << out.what();
+    EXPECT_EQ(*out.value, k_192k);
+    EXPECT_EQ(copy_device_elsewhere(dev.data(), k_192k), payload);
+  }
+
+  // 2. Dual-target pinned read with sub-range `device_range` and `on_chunk_ready` across DSO.
+  {
+    ScopedPinnedBuffer pinned{k_192k, 0xEEU};
+    constexpr std::size_t dev_off = 12288U;
+    constexpr std::size_t dev_len = 131072U;
+    ScopedDeviceBuffer dev{dev_len};
+    fill_device_sync(dev.data(), dev_len, 0x3CU);
+
+    ReadyCollector ready;
+    std::array<kx::ReadSlice, 1> slices{};
+    slices[0].range         = {0U, k_192k};
+    slices[0].host_buffer   = pinned.data();
+    slices[0].device_buffer = dev.data();
+    slices[0].device_range  = kx::ByteRange{dev_off, dev_len};
+    slices[0].id            = 77U;
+
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    auto const out = wait_for(ctx.batch_read(obj, slices, ropts, ready.callback()));
+    ASSERT_TRUE(out.succeeded()) << out.what();
+    EXPECT_EQ(*out.value, k_192k);
+    EXPECT_EQ(ready.count(kx::MemoryKind::HOST), 1U);
+    EXPECT_EQ(ready.count(kx::MemoryKind::DEVICE), 1U);
+    EXPECT_TRUE(std::equal(payload.begin(), payload.end(), pinned.data()));
+    EXPECT_EQ(
+      copy_device_elsewhere(dev.data(), dev_len),
+      std::vector<std::uint8_t>(payload.begin() + dev_off, payload.begin() + dev_off + dev_len));
+  }
+
+  auto const total_gets = server.get_count();
+  EXPECT_GE(total_gets, 6U);
+  ASSERT_TRUE(wait_until([&] { return ctx.http_stats().h2d_copies >= total_gets; }));
+  EXPECT_EQ(ctx.http_stats().h2d_copies, total_gets);
+
+  auto const closed = wait_for(ctx.close());
+  ASSERT_TRUE(closed.succeeded()) << closed.what();
+}
+#endif

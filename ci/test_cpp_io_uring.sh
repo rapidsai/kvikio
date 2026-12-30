@@ -58,7 +58,7 @@ stage_gpu_test_variant() {
     | sed '/^generate_resource_spec$/d' > "${tests_list}"
 
   local test_name
-  for test_name in IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST IO_URING_GPU_REACTOR_TEST IO_GPU_ALLOC_TEST; do
+  for test_name in IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST IO_URING_GPU_REACTOR_TEST IO_GPU_ALLOC_TEST HTTP_GPU_READ_TEST; do
     if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then
       echo "ERROR: expected exactly one ${test_name} in ${tests_list}." >&2
       exit 1

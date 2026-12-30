@@ -475,6 +475,14 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_CONTROL_OOM_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
     add_dependencies(kvikio_experimental_tests HTTP_CONTROL_OOM_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_CONTROL_OOM_TEST)
+
+    kvikio_add_io_whitebox_test(NAME HTTP_GPU_READ_TEST SOURCES http/test_http_gpu_read.cpp)
+    target_link_options(
+      HTTP_GPU_READ_TEST PRIVATE "LINKER:--wrap=io_uring_submit_and_wait_timeout"
+    )
+    set_tests_properties(HTTP_GPU_READ_TEST PROPERTIES LABELS "experimental_io_gpu" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_GPU_READ_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_GPU_READ_TEST)
   endif()
 endif()
 

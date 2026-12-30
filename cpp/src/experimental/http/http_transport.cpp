@@ -441,19 +441,31 @@ void partition_slices(std::span<ReadSlice const> slices,
 
 HttpTransport::HttpTransport(HttpOptions options,
                              http::http_pool_placement placement,
+                             CudaFaultCallback on_cuda_fault,
                              WorkerExitListener* on_exit,
                              std::stop_token close_stop)
   : _options{std::move(options)},
     _placement{std::move(placement)},
+    _on_cuda_fault{on_cuda_fault},
     _close_stop{std::move(close_stop)}
 {
+  auto const num_reactors = _placement.plan.num_reactors;
+  assert(num_reactors > 0);
+
+  // Create per-context pinned host staging pool (empty = 0 CUDA calls) before starting DNS/TLS or
+  // reactor threads so any staging failure rolls back cleanly. Intervals were already validated
+  // across local + remote pools by `validate_external_staging_blocks()`.
+  _staging = HostStagingPool::create(_options.host_staging,
+                                     num_reactors,
+                                     /*device_id=*/-1,
+                                     _placement.plan.pin_cpus,
+                                     /*validate_intervals=*/false);
+
   // Eagerly construct context-wide OpenSSL TLS provider and DNS resolver thread so any trust-store,
   // TLS config, or thread-start failure propagates immediately and rolls back cleanly.
   _services = std::make_unique<net::shared_services>(http::make_tls_config(_options.tls),
                                                      http::make_dns_options(_options));
 
-  auto const num_reactors = _placement.plan.num_reactors;
-  assert(num_reactors > 0);
   _reactors.reserve(num_reactors);
   for (std::size_t i = 0; i < num_reactors; ++i) {
     http::HttpReactorConfig rcfg{};
@@ -462,7 +474,12 @@ HttpTransport::HttpTransport(HttpOptions options,
     rcfg.plan          = &_placement.plan;
     rcfg.reactor_index = i;
     rcfg.thread_name   = "kvikio-http-" + std::to_string(i);
+    rcfg.on_cuda_fault = _on_cuda_fault;
     rcfg.on_exit       = on_exit;
+    if (!_staging.empty()) {
+      rcfg.staging_blocks      = _staging.blocks_for_reactor(i);
+      rcfg.staging_block_bytes = _staging.block_bytes();
+    }
     _reactors.push_back(std::make_unique<http::HttpReactor>(std::move(rcfg)));
   }
 
@@ -808,7 +825,7 @@ void HttpTransport::submit(RequestCore& owner,
                            bool has_device_target)
 {
   assert(non_empty_slices != 0 && total_bytes != 0);
-  if (has_device_target) {
+  if (has_device_target && _staging.empty()) {
     throw std::system_error(
       ENOTSUP,
       std::generic_category(),
@@ -1722,10 +1739,12 @@ void HttpTransport::resolve_footer_objects(
 
 std::unique_ptr<Transport> make_http_transport(HttpOptions const& options,
                                                http::http_pool_placement const& placement,
+                                               CudaFaultCallback on_cuda_fault,
                                                WorkerExitListener* on_exit,
                                                std::stop_token close_stop)
 {
-  return std::make_unique<HttpTransport>(options, placement, on_exit, std::move(close_stop));
+  return std::make_unique<HttpTransport>(
+    options, placement, on_cuda_fault, on_exit, std::move(close_stop));
 }
 
 }  // namespace kvikio::experimental::detail

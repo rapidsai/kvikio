@@ -173,6 +173,7 @@ void validate_transport_and_groups(IoContextOptions const& options)
 
   if (options.http.has_value()) {
     options.http->validate();
+    validate_host_staging(options.http->host_staging);
     all_external_stagings.push_back(&options.http->host_staging);
   }
   if (!all_external_stagings.empty()) { validate_external_staging_blocks(all_external_stagings); }
@@ -210,8 +211,17 @@ void validate_transport_and_groups(IoContextOptions const& options)
   if (options.http.has_value()) {
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
     if (has_non_empty_host_staging(options.http->host_staging)) {
-      throw NotImplementedError(
-        "kvikio: HttpOptions::host_staging (HTTP device staging) is not implemented yet");
+      http::http_placement_config place_cfg{};
+      place_cfg.num_reactors           = options.http->num_reactors;
+      place_cfg.interface              = options.http->interface;
+      place_cfg.pin_to_irq_cpus        = options.http->pin_to_irq_cpus;
+      place_cfg.raise_reactor_priority = options.http->raise_reactor_priority;
+      auto const http_reactors = http::discover_and_plan_http_reactors(place_cfg).plan.num_reactors;
+      auto const http_bytes = planned_pool_staging_bytes(options.http->host_staging, http_reactors);
+      if (http_bytes > std::numeric_limits<std::size_t>::max() - total) {
+        throw_invalid("planned host staging size overflows");
+      }
+      total += http_bytes;
     }
 #else
     throw std::system_error(
@@ -520,12 +530,8 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
         }
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
         if (_options.http.has_value()) {
-          if (has_non_empty_host_staging(_options.http->host_staging)) {
-            throw NotImplementedError(
-              "kvikio: HttpOptions::host_staging (HTTP device staging) is not implemented yet");
-          }
           _remote_transport = make_http_transport(
-            *_options.http, *http_placement, _close, _close->close_stop_token());
+            *_options.http, *http_placement, on_cuda_fault, _close, _close->close_stop_token());
           _close->attach_remote_transport(*_remote_transport);
         }
 #endif

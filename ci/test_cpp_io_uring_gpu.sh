@@ -67,24 +67,31 @@ assert_no_gpu_skips() {
     echo "ERROR: experimental_io_gpu tests (${build_label}) ran 0 tests or had forbidden skips." >&2
     exit 1
   fi
-  if [[ "${gpu_count}" -ge 2 ]]; then
-    if grep -Fq '[  SKIPPED ]' "${log_file}"; then
-      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips on ${gpu_count} GPUs." >&2
-      exit 1
-    fi
+  local -a allowed_skips=()
+  if [[ -z "${KVIKIO_TEST_S3_URI:-}" ]]; then
+    allowed_skips+=('HttpGpuReadTest\.real_s3_gpu_read_if_configured')
+  fi
+  if [[ "${gpu_count}" -lt 2 ]]; then
+    allowed_skips+=('IoContextGpuTest\.multi_gpu_grouping_auto_routing_and_cross_device_checks')
+  fi
+
+  local unexpected_skips
+  if [[ "${#allowed_skips[@]}" -eq 0 ]]; then
+    unexpected_skips=$(grep -F '[  SKIPPED ]' "${log_file}" || true)
   else
-    local unexpected_skips
+    local allow_regex
+    allow_regex=$(IFS='|'; printf '%s' "${allowed_skips[*]}")
     unexpected_skips=$(
       grep -F '[  SKIPPED ]' "${log_file}" \
         | grep -Ev '\[  SKIPPED \] [0-9]+ tests?, listed below:' \
-        | grep -Ev '\[  SKIPPED \] IoContextGpuTest\.multi_gpu_grouping_auto_routing_and_cross_device_checks([[:space:]]|$)' \
+        | grep -Ev "\\[  SKIPPED \\] (${allow_regex})([[:space:]]|\$)" \
         || true
     )
-    if [[ -n "${unexpected_skips}" ]]; then
-      echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips (only multi-GPU test may skip on <2 GPUs):" >&2
-      printf '%s\n' "${unexpected_skips}" >&2
-      exit 1
-    fi
+  fi
+  if [[ -n "${unexpected_skips}" ]]; then
+    echo "ERROR: experimental_io_gpu tests (${build_label}) had unexpected skips:" >&2
+    printf '%s\n' "${unexpected_skips}" >&2
+    exit 1
   fi
 }
 
@@ -138,12 +145,17 @@ run_gpu_variant() {
   : > "${gpu_log}"
 
   local test_name filter
-  for test_name in IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST IO_URING_GPU_REACTOR_TEST IO_GPU_ALLOC_TEST; do
+  for test_name in IO_HOST_STAGING_TEST IO_CONTEXT_GPU_TEST IO_URING_GPU_REACTOR_TEST IO_GPU_ALLOC_TEST HTTP_GPU_READ_TEST; do
     if [[ $(grep -Fxc "${test_name}" "${tests_list}") != 1 ]]; then
       echo "ERROR: expected exactly one ${test_name} in ${tests_list}." >&2
       exit 1
     fi
   done
+  if LD_LIBRARY_PATH="${variant_ld_path}" ldd "${variant_dir}/gtests/HTTP_GPU_READ_TEST" | grep -Fq 'not found'; then
+    echo "ERROR: HTTP_GPU_READ_TEST (${build_label}) has unresolved shared library dependencies:" >&2
+    LD_LIBRARY_PATH="${variant_ld_path}" ldd "${variant_dir}/gtests/HTTP_GPU_READ_TEST" >&2 || true
+    exit 1
+  fi
   while IFS= read -r test_name || [[ -n "${test_name}" ]]; do
     local binary="${variant_dir}/gtests/${test_name}"
     if [[ ! -x "${binary}" ]]; then

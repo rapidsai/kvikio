@@ -35,9 +35,15 @@
 #include <utility>
 #include <vector>
 
-#include <kvikio/experimental/http_options.hpp>
-#include <kvikio/logger.hpp>
+#include <cuda.h>
 
+#include <kvikio/detail/utils.hpp>
+#include <kvikio/experimental/http_options.hpp>
+#include <kvikio/experimental/io_context.hpp>
+#include <kvikio/logger.hpp>
+#include <kvikio/shim/cuda.hpp>
+
+#include "experimental/async_utils.hpp"
 #include "experimental/http/errc.hpp"
 #include "experimental/http/header_validation.hpp"
 #include "experimental/http/http_object.hpp"
@@ -46,6 +52,8 @@
 #include "experimental/http/net/uring_transport.hpp"
 #include "experimental/http/placement/reactor_placement.hpp"
 #include "experimental/http/uri_parser.hpp"
+#include "experimental/io_uring/gpu_staging_planner.hpp"
+#include "experimental/io_uring/worker_cuda_context.hpp"
 #include "experimental/transport.hpp"
 
 namespace kvikio::experimental::detail::http {
@@ -107,6 +115,9 @@ inline constexpr long k_sys_epoll_pwait2 = 441L;
 inline constexpr long k_sys_epoll_pwait2 = -1L;
 #endif
 
+std::atomic<EpollPwait2Observer> g_epoll_pwait2_observer{nullptr};
+std::atomic<UringWaitObserver> g_uring_wait_observer{nullptr};
+std::atomic<bool> g_disable_staging_hard_cap_for_testing{false};
 std::atomic<TransportTestHook> g_transport_test_hook{nullptr};
 std::atomic<IntakeObserver> g_intake_observer{nullptr};
 
@@ -156,6 +167,10 @@ inline void mark_http_node_started(RequestNode* node) noexcept
                                std::size_t{0});
       int const saved_errno = (n < 0) ? errno : 0;
       if (n >= 0 || saved_errno != ENOSYS) {
+        if (auto const obs = g_epoll_pwait2_observer.load(std::memory_order_acquire);
+            obs != nullptr) {
+          obs(timeout, static_cast<int>(n), saved_errno);
+        }
         if (n < 0) { errno = saved_errno; }
         return static_cast<int>(n);
       }
@@ -179,6 +194,30 @@ inline void mark_http_node_started(RequestNode* node) noexcept
   return ::epoll_pwait(epfd, events.data(), static_cast<int>(events.size()), ms, nullptr);
 }
 
+[[nodiscard]] std::size_t blocks_needed(std::size_t bytes, std::size_t block_bytes) noexcept
+{
+  if (bytes == 0U || block_bytes == 0U) { return 0U; }
+  return 1U + (bytes - 1U) / block_bytes;
+}
+
+[[nodiscard]] std::exception_ptr make_cuda_error(CUresult code, std::string_view context) noexcept
+{
+  try {
+    return std::make_exception_ptr(CudaError(code, context));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
+[[nodiscard]] std::exception_ptr make_invalid_arg_error(char const* what) noexcept
+{
+  try {
+    return std::make_exception_ptr(std::invalid_argument(what));
+  } catch (...) {
+    return std::current_exception();
+  }
+}
+
 [[nodiscard]] bool is_cancelable_local_ec(std::error_code ec) noexcept
 {
   // A socket CQE carrying ETIMEDOUT is an independent OS error, unlike our watchdogs.
@@ -198,6 +237,15 @@ inline void mark_http_node_started(RequestNode* node) noexcept
   }
   return {};
 }
+
+[[nodiscard]] bool next_slice_needs_staging(RequestNode const* node) noexcept
+{
+  if (node == nullptr || node->empty()) { return false; }
+  auto const& slice = node->slices()[node->slice_index];
+  return slice.device_buffer != nullptr && slice.host_buffer == nullptr &&
+         slice.host_chunks.empty();
+}
+
 [[nodiscard]] std::chrono::seconds presign_ttl(HttpOptions const& cfg) noexcept
 {
   if (cfg.request_timeout_s <= 0) { return std::chrono::seconds{300}; }
@@ -367,10 +415,15 @@ void reserve_one_more(std::vector<T>& vec)
 }
 
 /// Worker-confined per-slice cross-segment `on_chunk_ready` byte tracker.
-/// Allocated only when `observer != nullptr` and at least one host target spans multiple GETs.
+/// Allocated only when `observer != nullptr` and at least one host or device target spans multiple
+/// physical GETs.
 struct HttpSliceProgress {
   std::size_t contiguous_remaining{0};
   std::vector<std::size_t> chunk_remaining{};
+  std::size_t device_remaining{0};
+  bool track_contiguous{false};
+  bool track_device{false};
+  bool device_suppressed{false};
 };
 
 /// One physical HTTP GET scheduled on an `HttpReactor`.
@@ -380,59 +433,99 @@ struct HttpDataOp {
   SliceObserver* observer{nullptr};
   std::size_t slice_index{0};
   ByteRange io_rng{};
+  ByteRange device_copy_range{};
   std::size_t first_chunk{0};
   std::size_t last_chunk{0};
   std::vector<iovec> iovecs{};
+  std::vector<int> staging_block_indices{};
   std::shared_ptr<HttpSliceProgress> progress{};
   std::size_t logical_bytes{0};
   std::size_t total_attempts{0};
   std::size_t auth_attempts{0};
+  int device_id{-1};
+  CUstream stream{nullptr};
+  bool has_host_target{true};
+  bool needs_staging{false};
+  bool staging_wait_counted{false};
+  bool needs_h2d{false};
   bool stale_retried{false};
   bool fresh{false};
 
-  void publish_ready_chunks() const noexcept
+  void publish_ready_chunks(bool emit_host,
+                            bool notify_device,
+                            std::vector<ReadyChunk>& scratch) const noexcept
   {
     if (observer == nullptr) { return; }
     auto const& slice = owner->request_slices()[slice_index];
-    if (slice.host_chunks.empty()) {
-      if (progress != nullptr) {
-        assert(io_rng.size <= progress->contiguous_remaining);
-        progress->contiguous_remaining -= io_rng.size;
-        if (progress->contiguous_remaining != 0) { return; }
-      }
-      ReadyChunk const ready{
-        slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer};
-      observer->on_ready_batch(std::span<ReadyChunk const>{&ready, 1});
-      return;
-    }
+    scratch.clear();
 
-    constexpr std::size_t max_batch = 32;
-    std::array<ReadyChunk, max_batch> batch{};
-    std::size_t count = 0;
-    for (std::size_t c = first_chunk; c < last_chunk; ++c) {
-      auto const& chunk  = slice.host_chunks[c];
-      auto const ov_lo   = std::max(io_rng.offset, chunk.range.offset);
-      auto const ov_hi   = std::min(io_rng.end(), chunk.range.end());
-      auto const ov_size = ov_hi > ov_lo ? (ov_hi - ov_lo) : 0U;
-      if (ov_size == 0) { continue; }
-      bool chunk_done = true;
-      if (progress != nullptr) {
-        assert(c < progress->chunk_remaining.size());
-        assert(ov_size <= progress->chunk_remaining[c]);
-        progress->chunk_remaining[c] -= ov_size;
-        chunk_done = (progress->chunk_remaining[c] == 0);
+    auto flush_scratch = [&]() noexcept {
+      if (!scratch.empty()) {
+        observer->on_ready_batch(std::span<ReadyChunk const>{scratch.data(), scratch.size()});
+        scratch.clear();
       }
-      if (chunk_done) {
-        batch[count++] =
-          ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data};
-        if (count == max_batch) {
-          observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
-          count = 0;
+    };
+
+    if (emit_host && has_host_target) {
+      if (slice.host_chunks.empty()) {
+        bool host_done = true;
+        if (progress != nullptr && progress->track_contiguous) {
+          assert(io_rng.size <= progress->contiguous_remaining);
+          progress->contiguous_remaining -= io_rng.size;
+          host_done = (progress->contiguous_remaining == 0U);
+        }
+        if (host_done) {
+          scratch.push_back(
+            ReadyChunk{slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer});
+        }
+      } else {
+        constexpr std::size_t max_batch = 32;
+        for (std::size_t c = first_chunk; c < last_chunk; ++c) {
+          auto const& chunk  = slice.host_chunks[c];
+          auto const ov_lo   = std::max(io_rng.offset, chunk.range.offset);
+          auto const ov_hi   = std::min(io_rng.end(), chunk.range.end());
+          auto const ov_size = ov_hi > ov_lo ? (ov_hi - ov_lo) : 0U;
+          if (ov_size == 0U) { continue; }
+          bool chunk_done = true;
+          if (progress != nullptr && !progress->chunk_remaining.empty()) {
+            assert(c < progress->chunk_remaining.size());
+            assert(ov_size <= progress->chunk_remaining[c]);
+            progress->chunk_remaining[c] -= ov_size;
+            chunk_done = (progress->chunk_remaining[c] == 0U);
+          }
+          if (chunk_done) {
+            scratch.push_back(
+              ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data});
+            if (scratch.size() == max_batch) { flush_scratch(); }
+          }
         }
       }
     }
-    if (count != 0) { observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count}); }
+
+    if (notify_device) {
+      if (scratch.size() == scratch.capacity()) { flush_scratch(); }
+      scratch.push_back(make_device_ready_chunk(slice_index, slice));
+    }
+
+    flush_scratch();
   }
+};
+
+/// One in-flight asynchronous CUDA H2D copy tracked on an `HttpReactor` worker.
+struct ParkedCopy {
+  static constexpr std::size_t no_slot = std::numeric_limits<std::size_t>::max();
+
+  std::unique_ptr<HttpDataOp> op{};
+  std::size_t held_slot{no_slot};
+  CUcontext copy_ctx{nullptr};
+  CUdevice copy_device{0};
+  CUstream copy_stream{nullptr};
+  CUevent copy_event{nullptr};
+  int copy_device_id{-1};
+  CopyPollMode poll_mode{CopyPollMode::NONE};
+  CUresult copy_error{CUDA_SUCCESS};
+  bool owns_primary_ctx{false};
+  bool copy_event_owned{false};
 };
 
 struct WorkItem {
@@ -511,6 +604,21 @@ net::dns_options make_dns_options(HttpOptions const& opts) noexcept
   return d;
 }
 
+void set_epoll_pwait2_observer_for_testing(EpollPwait2Observer observer) noexcept
+{
+  g_epoll_pwait2_observer.store(observer, std::memory_order_release);
+}
+
+void set_uring_wait_observer_for_testing(UringWaitObserver observer) noexcept
+{
+  g_uring_wait_observer.store(observer, std::memory_order_release);
+}
+
+void set_disable_staging_hard_cap_for_testing(bool disable) noexcept
+{
+  g_disable_staging_hard_cap_for_testing.store(disable, std::memory_order_release);
+}
+
 void set_transport_test_hook_for_testing(TransportTestHook hook) noexcept
 {
   g_transport_test_hook.store(hook, std::memory_order_release);
@@ -525,16 +633,60 @@ void set_intake_observer_for_testing(IntakeObserver observer) noexcept
 // HttpReactor::WorkerState
 
 struct HttpReactor::WorkerState {
+  enum class StagingAllocResult : std::uint8_t { OK, PARK, FAILED };
+
+  struct PrivateTier {
+    IntrusiveNodeQueue staged{};
+    IntrusiveNodeQueue unstaged{};
+    // Host prefixes can bypass a full pool in FIFO order. Keep their device tails in
+    // that same order, then merge the three heads by original arrival on block return.
+    IntrusiveNodeQueue deferred{};
+    std::size_t next_seq{0};
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+      return staged.empty() && unstaged.empty() && deferred.empty();
+    }
+
+    void push_from_intake(RequestNode* node) noexcept
+    {
+      if (empty()) { next_seq = 0U; }
+      // HTTP expands whole slices, so the local transport's chunk cursor is idle while queued.
+      node->chunk_cursor = next_seq++;
+      (next_slice_needs_staging(node) ? staged : unstaged).push_back(node);
+    }
+
+    [[nodiscard]] RequestNode* pop_fifo() noexcept
+    {
+      IntrusiveNodeQueue* oldest = &staged;
+      for (auto* q : {&deferred, &unstaged}) {
+        if (!q->empty() &&
+            (oldest->empty() || q->head->chunk_cursor < oldest->head->chunk_cursor)) {
+          oldest = q;
+        }
+      }
+      return oldest->pop_front();
+    }
+  };
+
   struct SlotState {
     std::unique_ptr<HttpDataOp> data{};
     std::shared_ptr<HttpControlJob> ctl{};
+    bool held{false};
 
-    [[nodiscard]] bool free() const noexcept { return data == nullptr && ctl == nullptr; }
+    [[nodiscard]] bool free() const noexcept { return data == nullptr && ctl == nullptr && !held; }
   };
 
   HttpReactor& reactor;
   HttpOptions const& cfg;
   bool uring_wait{false};
+  bool const staged_enabled{false};
+  std::span<void* const> staging_blocks{};
+  std::size_t staging_block_bytes{0};
+  std::size_t staging_pool_bytes{0};
+  std::vector<int> staging_free{};
+  WorkerCudaContextCache cuda_ctx_cache;
+  WorkerEventPool event_pool;
   std::unique_ptr<net::uring_transport> transport{};
   OwnedFd epoll_fd{};
   OwnedFd retry_timer_fd{};
@@ -543,22 +695,39 @@ struct HttpReactor::WorkerState {
   std::size_t delayed_data{0};  // reserve data capacity even while a GET is in backoff
   std::deque<std::unique_ptr<HttpDataOp>> ready_data{};
   IntrusiveControlQueue ready_control{};
+  std::deque<std::unique_ptr<HttpDataOp>> staging_wait{};
+  std::vector<ParkedCopy> copying{};
   std::deque<std::unique_ptr<HttpDataOp>> pending{};
-  IntrusiveNodeQueue private_high{};
-  IntrusiveNodeQueue private_low{};
+  PrivateTier private_high{};
+  PrivateTier private_low{};
   IntrusiveControlQueue control_private{};
   RequestNode* active_high{nullptr};
   RequestNode* active_low{nullptr};
   std::size_t inflight{0};
   std::size_t control_streak{0};
   std::size_t high_streak{0};
+  std::size_t high_before_staged_low{0};
   std::string last_s3_bucket{};
   std::size_t upkeep_cursor{0};
   clock_type::time_point upkeep_retry_after{};
   HttpTransportStats stats{};
+  std::vector<void*> copy_dsts{};
+  std::vector<void const*> copy_srcs{};
+  std::vector<std::size_t> copy_sizes{};
+  std::vector<CUdeviceptr> copy_dst_scratch{};
+  std::vector<CUdeviceptr> copy_src_scratch{};
+  std::vector<ReadyChunk> ready_scratch{};
 
   WorkerState(HttpReactor& r, std::vector<int> iowq_cpus)
-    : reactor{r}, cfg{*r._config.options}, uring_wait{cfg.wait_mode == HttpWaitMode::URING}
+    : reactor{r},
+      cfg{*r._config.options},
+      uring_wait{cfg.wait_mode == HttpWaitMode::URING},
+      staged_enabled{!r._config.staging_blocks.empty()},
+      staging_blocks{r._config.staging_blocks},
+      staging_block_bytes{r._config.staging_block_bytes},
+      staging_pool_bytes{r._config.staging_blocks.size() * r._config.staging_block_bytes},
+      cuda_ctx_cache{/*grouped_device_id=*/-1, /*enable_cache=*/!r._config.staging_blocks.empty()},
+      event_pool{!r._config.staging_blocks.empty() ? max_direct_cached_devices : 0U}
   {
     net::transport_options topts{};
     topts.max_connections         = cfg.max_connections;
@@ -604,6 +773,19 @@ struct HttpReactor::WorkerState {
     }
     slots.resize(cfg.max_connections);
     retry_heap.reserve(cfg.max_connections);
+    ready_scratch.reserve(33U);
+    if (staged_enabled) {
+      staging_free.reserve(staging_blocks.size());
+      for (std::size_t i = staging_blocks.size(); i > 0U; --i) {
+        staging_free.push_back(static_cast<int>(i - 1U));
+      }
+      copying.reserve(cfg.max_connections);
+      copy_dsts.reserve(staging_blocks.size());
+      copy_srcs.reserve(staging_blocks.size());
+      copy_sizes.reserve(staging_blocks.size());
+      copy_dst_scratch.resize(staging_blocks.size());
+      copy_src_scratch.resize(staging_blocks.size());
+    }
 
     if (!uring_wait) {
       epoll_fd.reset(::epoll_create1(EPOLL_CLOEXEC));
@@ -673,6 +855,70 @@ struct HttpReactor::WorkerState {
     slots[idx].ctl.reset();
   }
 
+  void release_staging(HttpDataOp& op) noexcept
+  {
+    if (op.staging_block_indices.empty()) { return; }
+    for (int const blk_idx : op.staging_block_indices) {
+      assert(blk_idx >= 0 && static_cast<std::size_t>(blk_idx) < staging_blocks.size());
+      assert(staging_free.size() < staging_blocks.size());
+      staging_free.push_back(blk_idx);
+    }
+    op.staging_block_indices.clear();
+    if (op.needs_staging) { op.iovecs.clear(); }
+  }
+
+  void suppress_op_device(HttpDataOp& op) noexcept
+  {
+    if (op.needs_h2d && op.progress != nullptr) { op.progress->device_suppressed = true; }
+  }
+
+  [[nodiscard]] StagingAllocResult try_allocate_staging(HttpDataOp& op,
+                                                        std::exception_ptr& err_out) noexcept
+  {
+    if (!op.needs_staging || !op.staging_block_indices.empty()) { return StagingAllocResult::OK; }
+    auto const needed = blocks_needed(op.io_rng.size, staging_block_bytes);
+    if (!staged_enabled || needed == 0U || needed > staging_blocks.size()) {
+      try {
+        err_out = std::make_exception_ptr(std::system_error(
+          ENOMEM, std::generic_category(), "kvikio: HTTP host staging pool cannot fit segment"));
+      } catch (...) {
+        err_out = std::current_exception();
+      }
+      return StagingAllocResult::FAILED;
+    }
+    if (staging_free.size() < needed) {
+      if (staging_free.size() == staging_blocks.size()) {
+        try {
+          err_out = std::make_exception_ptr(std::system_error(
+            ENOMEM, std::generic_category(), "kvikio: HTTP host staging pool exhausted"));
+        } catch (...) {
+          err_out = std::current_exception();
+        }
+        return StagingAllocResult::FAILED;
+      }
+      return StagingAllocResult::PARK;
+    }
+    try {
+      op.staging_block_indices.reserve(needed);
+      op.iovecs.clear();
+      op.iovecs.reserve(needed);
+    } catch (...) {
+      err_out = std::current_exception();
+      return StagingAllocResult::FAILED;
+    }
+    std::size_t remaining = op.io_rng.size;
+    for (std::size_t i = 0; i < needed; ++i) {
+      int const blk_idx = staging_free.back();
+      staging_free.pop_back();
+      op.staging_block_indices.push_back(blk_idx);
+      auto const len = std::min(staging_block_bytes, remaining);
+      op.iovecs.push_back(iovec{staging_blocks[static_cast<std::size_t>(blk_idx)], len});
+      remaining -= len;
+    }
+    assert(remaining == 0U);
+    return StagingAllocResult::OK;
+  }
+
   void destroy_incoming(RequestNode*& node) noexcept
   {
     if (node == nullptr) { return; }
@@ -691,6 +937,7 @@ struct HttpReactor::WorkerState {
     reactor._queued_bytes.fetch_sub(rem, std::memory_order_relaxed);
     if (http_node_heap_owned(p)) { delete p; }
     owner->report_error(error);
+    cuda_ctx_cache.mark_user_callback_ran();
   }
 
   void complete_control_job(std::shared_ptr<HttpControlJob> const& job) noexcept
@@ -700,14 +947,19 @@ struct HttpReactor::WorkerState {
     signal_control_job_done(job);
   }
 
-  void fail_data(std::unique_ptr<HttpDataOp>& op, ErrorType const& error) noexcept
+  void fail_data(std::unique_ptr<HttpDataOp>& op,
+                 ErrorType const& error,
+                 bool fatal = false) noexcept
   {
     if (op == nullptr) { return; }
     ++stats.failures;
     publish_stats();
+    suppress_op_device(*op);
+    release_staging(*op);
     auto* const owner = op->owner;
     op.reset();
-    owner->report_error(error);
+    owner->report_error(error, fatal);
+    cuda_ctx_cache.mark_user_callback_ran();
   }
 
   void fail_work(WorkItem& w,
@@ -798,7 +1050,7 @@ struct HttpReactor::WorkerState {
     return !reactor._high_incoming.empty() || !reactor._low_incoming.empty();
   }
 
-  /// O(1) lock-held intake detach into worker-private data FIFOs and control queue.
+  /// O(1) lock-held intake detach into worker-private staged/unstaged FIFOs and control queue.
   bool ingest_intake(bool* stop_out = nullptr, bool* abort_out = nullptr) noexcept
   {
     RequestNode* high_head = nullptr;
@@ -821,14 +1073,14 @@ struct HttpReactor::WorkerState {
     while (high_head != nullptr) {
       auto* const next = high_head->next;
       high_head->next  = nullptr;
-      private_high.push_back(high_head);
+      private_high.push_from_intake(high_head);
       high_head = next;
       ++moved;
     }
     while (low_head != nullptr) {
       auto* const next = low_head->next;
       low_head->next   = nullptr;
-      private_low.push_back(low_head);
+      private_low.push_from_intake(low_head);
       low_head = next;
       ++moved;
     }
@@ -836,14 +1088,36 @@ struct HttpReactor::WorkerState {
     return moved != 0U;
   }
 
+  [[nodiscard]] bool has_runnable_staging_wait() const noexcept
+  {
+    if (staging_wait.empty()) { return false; }
+    auto const& front = *staging_wait.front();
+    if (!front.owner->should_continue()) { return true; }
+    auto const needed = blocks_needed(front.io_rng.size, staging_block_bytes);
+    if (!staged_enabled || needed == 0U || needed > staging_blocks.size()) { return true; }
+    if (staging_free.size() >= needed) { return true; }
+    return staging_free.size() == staging_blocks.size();
+  }
+
+  [[nodiscard]] bool staging_stalled() const noexcept
+  {
+    if (!staged_enabled) { return false; }
+    if (!staging_wait.empty()) { return !has_runnable_staging_wait(); }
+    return staging_free.empty();
+  }
+
   [[nodiscard]] bool has_runnable_active_data() const noexcept
   {
-    return !pending.empty() || active_high != nullptr || active_low != nullptr;
+    if (!pending.empty() || has_runnable_staging_wait()) { return true; }
+    if (!staging_stalled()) { return active_high != nullptr || active_low != nullptr; }
+    return (active_high != nullptr && !next_slice_needs_staging(active_high)) ||
+           (active_low != nullptr && !next_slice_needs_staging(active_low));
   }
 
   [[nodiscard]] bool has_runnable_private_data() const noexcept
   {
-    return !private_high.empty() || !private_low.empty();
+    if (!staging_stalled()) { return !private_high.empty() || !private_low.empty(); }
+    return !private_high.unstaged.empty() || !private_low.unstaged.empty();
   }
 
   [[nodiscard]] bool take_control(std::shared_ptr<HttpControlJob>& out) noexcept
@@ -856,11 +1130,13 @@ struct HttpReactor::WorkerState {
 
   [[nodiscard]] bool has_any_waiting_data() const noexcept
   {
-    return delayed_data != 0 || !ready_data.empty() || !pending.empty() || active_high != nullptr ||
-           active_low != nullptr || !private_high.empty() || !private_low.empty();
+    return delayed_data != 0 || !ready_data.empty() || !pending.empty() || !staging_wait.empty() ||
+           active_high != nullptr || active_low != nullptr || !private_high.empty() ||
+           !private_low.empty();
   }
 
-  /// Expand one slice from @p active into `pending` (or serve immediately from footer stash).
+  /// Expand one slice from @p active into `pending` (unstaged) or `staging_wait` (pure-device),
+  /// or serve immediately from the footer stash.
   void expand_node(RequestNode*& active, std::size_t free_connections) noexcept
   {
     if (active == nullptr) { return; }
@@ -869,6 +1145,7 @@ struct HttpReactor::WorkerState {
     if (node->empty()) {
       destroy_incoming(active);
       owner->on_complete();
+      cuda_ctx_cache.mark_user_callback_ran();
       return;
     }
     if (!owner->should_continue()) {
@@ -899,6 +1176,7 @@ struct HttpReactor::WorkerState {
           ReadyChunk const ready_chunk{
             slice_index, slice.id, slice.range, MemoryKind::HOST, slice.host_buffer};
           observer->on_ready_batch(std::span<ReadyChunk const>{&ready_chunk, 1});
+          cuda_ctx_cache.mark_user_callback_ran();
         }
       } else {
         constexpr std::size_t max_batch = 32;
@@ -912,12 +1190,14 @@ struct HttpReactor::WorkerState {
               ReadyChunk{slice_index, chunk.id, chunk.range, MemoryKind::HOST, chunk.data};
             if (count == max_batch) {
               observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
+              cuda_ctx_cache.mark_user_callback_ran();
               count = 0;
             }
           }
         }
         if (observer != nullptr && count != 0) {
           observer->on_ready_batch(std::span<ReadyChunk const>{batch.data(), count});
+          cuda_ctx_cache.mark_user_callback_ran();
         }
       }
 
@@ -927,42 +1207,73 @@ struct HttpReactor::WorkerState {
       if (node->empty()) {
         destroy_incoming(active);
         owner->on_complete();
+        cuda_ctx_cache.mark_user_callback_ran();
       }
       return;
     }
 
+    bool const has_host_target   = (slice.host_buffer != nullptr || !slice.host_chunks.empty());
+    bool const has_device_target = (slice.device_buffer != nullptr);
+    bool const needs_staging     = has_device_target && !has_host_target;
+
     try {
-      auto const target = dynamic_segment_target(
-        reactor._queued_bytes.load(std::memory_order_relaxed), free_connections, cfg);
+      if (has_device_target && !staged_enabled) {
+        throw std::system_error(ENOTSUP,
+                                std::generic_category(),
+                                "kvikio: device reads require a host staging pool "
+                                "(configure HttpOptions::host_staging)");
+      }
+      auto const backlog   = reactor._queued_bytes.load(std::memory_order_relaxed);
+      std::size_t hard_max = cfg.max_segment_bytes;
+      std::size_t target   = dynamic_segment_target(backlog, free_connections, cfg);
+      if (needs_staging &&
+          !g_disable_staging_hard_cap_for_testing.load(std::memory_order_acquire)) {
+        // Pure-device staging hard cap: never pull `target` back up to `min_segment_bytes` when
+        // `hard_max < min_segment_bytes`.
+        hard_max = std::min(cfg.max_segment_bytes, staging_pool_bytes);
+        target   = std::min(target, hard_max);
+      }
+
       std::vector<ByteRange> segments;
       if (slice.host_chunks.empty()) {
-        segments = plan_contiguous_segments(slice.range, target, cfg.max_segment_bytes);
+        segments = plan_contiguous_segments(slice.range, target, hard_max);
       } else {
-        segments = plan_scatter_segments(slice.host_chunks, target, cfg.max_segment_bytes);
+        segments = plan_scatter_segments(slice.host_chunks, target, hard_max);
       }
       if (segments.empty()) {
         throw std::runtime_error("kvikio: empty physical segment plan for HTTP slice");
       }
 
+      auto const effective_dev_rng = slice.device_range.value_or(slice.range);
       std::shared_ptr<HttpSliceProgress> progress;
       if (observer != nullptr) {
-        if (slice.host_chunks.empty() && segments.size() > 1U) {
-          progress                       = std::make_shared<HttpSliceProgress>();
-          progress->contiguous_remaining = slice.range.size;
-        } else if (!slice.host_chunks.empty()) {
-          bool any_split = false;
+        bool const need_contig =
+          has_host_target && slice.host_chunks.empty() && segments.size() > 1U;
+        bool const need_device = has_device_target && segments.size() > 1U;
+        bool need_chunks       = false;
+        if (has_host_target && !slice.host_chunks.empty()) {
           for (auto const& chunk : slice.host_chunks) {
-            if (chunk.range.size > cfg.max_segment_bytes) {
-              any_split = true;
+            if (chunk.range.size > hard_max) {
+              need_chunks = true;
               break;
             }
           }
-          if (any_split) {
-            progress = std::make_shared<HttpSliceProgress>();
+        }
+        if (need_contig || need_chunks || need_device) {
+          progress = std::make_shared<HttpSliceProgress>();
+          if (need_contig) {
+            progress->track_contiguous     = true;
+            progress->contiguous_remaining = slice.range.size;
+          }
+          if (need_chunks) {
             progress->chunk_remaining.resize(slice.host_chunks.size());
             for (std::size_t c = 0; c < slice.host_chunks.size(); ++c) {
               progress->chunk_remaining[c] = slice.host_chunks[c].range.size;
             }
+          }
+          if (need_device) {
+            progress->track_device     = true;
+            progress->device_remaining = effective_dev_rng.size;
           }
         }
       }
@@ -971,61 +1282,77 @@ struct HttpReactor::WorkerState {
       expanded.reserve(segments.size());
       std::size_t chunk_scan = 0;
       for (auto const seg : segments) {
-        auto op           = std::make_unique<HttpDataOp>();
-        op->owner         = owner;
-        op->object        = obj;
-        op->observer      = observer;
-        op->slice_index   = slice_index;
-        op->io_rng        = seg;
-        op->progress      = progress;
-        op->logical_bytes = seg.size;
+        auto op             = std::make_unique<HttpDataOp>();
+        op->owner           = owner;
+        op->object          = obj;
+        op->observer        = observer;
+        op->slice_index     = slice_index;
+        op->io_rng          = seg;
+        op->progress        = progress;
+        op->logical_bytes   = seg.size;
+        op->device_id       = node->device_id();
+        op->stream          = node->stream();
+        op->has_host_target = has_host_target;
+        op->needs_staging   = needs_staging;
 
-        if (slice.host_chunks.empty()) {
-          auto* const base = static_cast<std::uint8_t*>(slice.host_buffer);
-          op->iovecs.push_back(iovec{base + (seg.offset - slice.range.offset), seg.size});
-        } else {
-          while (chunk_scan < slice.host_chunks.size() &&
-                 slice.host_chunks[chunk_scan].range.end() <= seg.offset) {
-            ++chunk_scan;
+        if (has_device_target) {
+          auto const copy_lo = std::max(seg.offset, effective_dev_rng.offset);
+          auto const copy_hi = std::min(seg.end(), effective_dev_rng.end());
+          if (copy_hi > copy_lo) {
+            op->needs_h2d         = true;
+            op->device_copy_range = ByteRange{copy_lo, copy_hi - copy_lo};
           }
-          op->first_chunk = chunk_scan;
-          std::size_t c   = chunk_scan;
-          std::size_t cov = 0;
-          while (c < slice.host_chunks.size() && slice.host_chunks[c].range.offset < seg.end()) {
-            auto const& chunk  = slice.host_chunks[c];
-            auto const ov_lo   = std::max(seg.offset, chunk.range.offset);
-            auto const ov_hi   = std::min(seg.end(), chunk.range.end());
-            auto const ov_size = ov_hi - ov_lo;
-            if (ov_size != 0) {
-              auto* const base = static_cast<std::uint8_t*>(chunk.data);
-              op->iovecs.push_back(iovec{base + (ov_lo - chunk.range.offset), ov_size});
-              cov += ov_size;
-            }
-            ++c;
-          }
-          op->last_chunk = c;
-          if (cov != seg.size) {
-            throw std::runtime_error("kvikio: scatter chunks do not cover HTTP physical segment");
-          }
-          // Keep `chunk_scan` at the last chunk if it extends beyond `seg.end()`.
-          if (c > chunk_scan && slice.host_chunks[c - 1U].range.end() > seg.end()) {
-            chunk_scan = c - 1U;
+        }
+
+        if (has_host_target) {
+          if (slice.host_chunks.empty()) {
+            auto* const base = static_cast<std::uint8_t*>(slice.host_buffer);
+            op->iovecs.push_back(iovec{base + (seg.offset - slice.range.offset), seg.size});
           } else {
-            chunk_scan = c;
+            while (chunk_scan < slice.host_chunks.size() &&
+                   slice.host_chunks[chunk_scan].range.end() <= seg.offset) {
+              ++chunk_scan;
+            }
+            op->first_chunk = chunk_scan;
+            std::size_t c   = chunk_scan;
+            std::size_t cov = 0;
+            while (c < slice.host_chunks.size() && slice.host_chunks[c].range.offset < seg.end()) {
+              auto const& chunk  = slice.host_chunks[c];
+              auto const ov_lo   = std::max(seg.offset, chunk.range.offset);
+              auto const ov_hi   = std::min(seg.end(), chunk.range.end());
+              auto const ov_size = ov_hi - ov_lo;
+              if (ov_size != 0U) {
+                auto* const base = static_cast<std::uint8_t*>(chunk.data);
+                op->iovecs.push_back(iovec{base + (ov_lo - chunk.range.offset), ov_size});
+                cov += ov_size;
+              }
+              ++c;
+            }
+            op->last_chunk = c;
+            if (cov != seg.size) {
+              throw std::runtime_error("kvikio: scatter chunks do not cover HTTP physical segment");
+            }
+            // Keep `chunk_scan` at the last chunk if it extends beyond `seg.end()`.
+            if (c > chunk_scan && slice.host_chunks[c - 1U].range.end() > seg.end()) {
+              chunk_scan = c - 1U;
+            } else {
+              chunk_scan = c;
+            }
           }
         }
         expanded.push_back(std::move(op));
       }
 
-      // Strong exception safety: commit all ops to `pending` before mutating credits or `active`.
-      auto const pending_before = pending.size();
+      // Strong exception safety: commit all ops before mutating credits or `active`.
+      auto& dst_queue       = needs_staging ? staging_wait : pending;
+      auto const dst_before = dst_queue.size();
       try {
         for (auto& op : expanded) {
-          pending.push_back(std::move(op));
+          dst_queue.push_back(std::move(op));
         }
       } catch (...) {
-        while (pending.size() != pending_before) {
-          pending.pop_back();
+        while (dst_queue.size() != dst_before) {
+          dst_queue.pop_back();
         }
         throw;
       }
@@ -1048,8 +1375,9 @@ struct HttpReactor::WorkerState {
 
   [[nodiscard]] std::unique_ptr<HttpDataOp> next_fresh_data(std::size_t free_connections) noexcept
   {
-    // A chain of reentrant stash reads must periodically yield to CQEs and control.
+    // A chain of reentrant stash reads must periodically yield to CQEs, copies and control.
     for (std::size_t steps = 0; steps < 32U && reactor.is_accepting(); ++steps) {
+      // 1. Zero-staging ops (host-only / dual-target pinned) always proceed immediately.
       while (!pending.empty() && !pending.front()->owner->should_continue()) {
         auto op = std::move(pending.front());
         pending.pop_front();
@@ -1063,41 +1391,86 @@ struct HttpReactor::WorkerState {
         return op;
       }
 
+      // 2. Wake FIFO head of `staging_wait` whenever enough blocks are free (or sweep canceled /
+      //    deterministic ENOMEM).
+      while (!staging_wait.empty()) {
+        if (!staging_wait.front()->owner->should_continue()) {
+          auto op = std::move(staging_wait.front());
+          staging_wait.pop_front();
+          reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+          fail_data(op, canceled_error());
+          continue;
+        }
+        std::exception_ptr alloc_err;
+        auto const res = try_allocate_staging(*staging_wait.front(), alloc_err);
+        if (res == StagingAllocResult::OK) {
+          auto op = std::move(staging_wait.front());
+          staging_wait.pop_front();
+          reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+          return op;
+        }
+        if (res == StagingAllocResult::FAILED) {
+          auto op = std::move(staging_wait.front());
+          staging_wait.pop_front();
+          reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+          fail_data(op, alloc_err);
+          continue;
+        }
+        // StagingAllocResult::PARK: head-of-line stalled on staging -> fall through to bypass.
+        if (!staging_wait.front()->staging_wait_counted) {
+          staging_wait.front()->staging_wait_counted = true;
+          ++stats.staging_waits;
+        }
+        break;
+      }
+
+      // One priority decision per slice. A failed bypass must not erase the LOW
+      // credit earned on previous block releases.
       if (reactor._intake_pending.load(std::memory_order_acquire)) { ingest_intake(); }
-      if (active_high == nullptr) {
-        if (auto* const node = private_high.pop_front(); node != nullptr) {
-          record_intake_observer(0U, 1U);
-          if (!http_node_started(node)) {
-            mark_http_node_started(node);
-            ++stats.requests_started;
-          }
-          active_high = node;
+      bool const stalled = staging_stalled();
+      auto runnable      = [stalled](RequestNode const* active, PrivateTier const& tier) {
+        if (!stalled) { return active != nullptr || !tier.empty(); }
+        return (active != nullptr && !next_slice_needs_staging(active)) || !tier.unstaged.empty();
+      };
+      bool const high        = runnable(active_high, private_high);
+      bool const low         = runnable(active_low, private_low);
+      bool const low_waiting = active_low != nullptr || !private_low.empty();
+      // A younger LOW host read may bypass a blocked device head. It gets a turn
+      // without spending the older request's credit for a staging block.
+      if (!low_waiting) { high_streak = high_before_staged_low = 0; }
+      if (!high && !low) { return nullptr; }
+      bool const low_due = high_streak >= high_priority_burst_limit ||
+                           (!stalled && high_before_staged_low >= high_priority_burst_limit);
+      bool const take_high = high && (!low || !low_due);
+      auto account         = [&](std::size_t& streak) {
+        streak = take_high && low_waiting ? std::min(high_priority_burst_limit, streak + 1) : 0U;
+      };
+      account(high_streak);
+      if (!stalled) { account(high_before_staged_low); }
+      auto& active = take_high ? active_high : active_low;
+      auto& tier   = take_high ? private_high : private_low;
+      if (active && (!stalled || !next_slice_needs_staging(active))) {
+        expand_node(active, free_connections);
+        continue;
+      }
+      auto* node = stalled ? tier.unstaged.pop_front() : tier.pop_fifo();
+      assert(node != nullptr);
+      record_intake_observer(0U, 1U);
+      if (!http_node_started(node)) {
+        mark_http_node_started(node);
+        ++stats.requests_started;
+      }
+      auto const seq = node->chunk_cursor;
+      expand_node(node, free_connections);
+      if (!stalled) {
+        active = node;
+      } else if (node != nullptr) {
+        node->chunk_cursor = seq;
+        if (next_slice_needs_staging(node)) {
+          tier.deferred.push_back(node);
+        } else {
+          tier.unstaged.push_front(node);
         }
-      }
-      if (active_low == nullptr) {
-        if (auto* const node = private_low.pop_front(); node != nullptr) {
-          record_intake_observer(0U, 1U);
-          if (!http_node_started(node)) {
-            mark_http_node_started(node);
-            ++stats.requests_started;
-          }
-          active_low = node;
-        }
-      }
-
-      bool const has_high = active_high != nullptr;
-      bool const has_low  = active_low != nullptr;
-      if (!has_high && !has_low) {
-        high_streak = 0;
-        return nullptr;
-      }
-
-      if (has_high && (!has_low || high_streak < high_priority_burst_limit)) {
-        if (has_low) { ++high_streak; }
-        expand_node(active_high, free_connections);
-      } else {
-        high_streak = 0;
-        expand_node(active_low, free_connections);
       }
     }
     return nullptr;
@@ -1111,6 +1484,8 @@ struct HttpReactor::WorkerState {
     }
     // An authorizer or completion may enqueue during the previous grant.
     if (reactor._intake_pending.load(std::memory_order_acquire)) { ingest_intake(); }
+    // Preserve a slot even when data is waiting for a staging block. A HEAD can
+    // otherwise take it indefinitely while the block returns.
     bool const data_waiting = has_any_waiting_data();
     std::size_t const cap   = std::max<std::size_t>(1U, slots.size() / 2U);
     WorkItem work{};
@@ -1123,6 +1498,7 @@ struct HttpReactor::WorkerState {
     }
     control_streak = 0;
     if (!ready_data.empty()) {
+      // A retry may own staging blocks needed by the head of staging_wait.
       work.data = std::move(ready_data.front());
       ready_data.pop_front();
     } else {
@@ -1134,6 +1510,8 @@ struct HttpReactor::WorkerState {
   template <typename Sign>
   AuthorizedRequest authorize(Sign&& sign)
   {
+    // An external signer may switch the worker's current CUDA context or throw a raw URL.
+    cuda_ctx_cache.mark_user_callback_ran();
     try {
       return sign();
     } catch (std::bad_alloc const&) {
@@ -1461,6 +1839,7 @@ struct HttpReactor::WorkerState {
       queue.erase(out, queue.end());
     };
     compact_ops(ready_data, false);
+    compact_ops(staging_wait, true);
     compact_ops(pending, true);
 
     if (active_high != nullptr && !active_high->owner->should_continue()) {
@@ -1491,8 +1870,12 @@ struct HttpReactor::WorkerState {
         cancel_incoming_node(node, canceled_error());
       }
     };
-    compact_nodes(private_high);
-    compact_nodes(private_low);
+    compact_nodes(private_high.staged);
+    compact_nodes(private_high.unstaged);
+    compact_nodes(private_high.deferred);
+    compact_nodes(private_low.staged);
+    compact_nodes(private_low.unstaged);
+    compact_nodes(private_low.deferred);
 
     auto compact_control = [&](IntrusiveControlQueue& queue) noexcept {
       IntrusiveControlQueue kept{};
@@ -1598,6 +1981,431 @@ struct HttpReactor::WorkerState {
       auto const err = std::current_exception();
       fail_work(w, err, err);
     }
+  }
+
+  void release_held_slot(ParkedCopy& pc) noexcept
+  {
+    if (pc.held_slot != ParkedCopy::no_slot) {
+      assert(pc.held_slot < slots.size());
+      slots[pc.held_slot].held = false;
+      pc.held_slot             = ParkedCopy::no_slot;
+    }
+  }
+
+  CUresult release_copy_event(ParkedCopy& pc,
+                              bool destroy_event = false,
+                              bool driver_dead   = false) noexcept
+  {
+    CUevent const ev = std::exchange(pc.copy_event, nullptr);
+    if (ev == nullptr || driver_dead) { return CUDA_SUCCESS; }
+    if (!destroy_event && !pc.copy_event_owned) {
+      int const device_id = pc.copy_device_id >= 0 ? pc.copy_device_id : 0;
+      event_pool.release(device_id, ev);
+      return CUDA_SUCCESS;
+    }
+    if (pc.copy_ctx != nullptr) {
+      auto const bind_res = cuda_ctx_cache.bind_context(pc.copy_ctx, pc.copy_device_id);
+      if (bind_res.rc != CUDA_SUCCESS) { return bind_res.rc; }
+    }
+    try {
+      return kvikio::cudaAPI::instance().EventDestroy(ev);
+    } catch (...) {
+      return CUDA_ERROR_UNKNOWN;
+    }
+  }
+
+  CUresult release_copy_context(ParkedCopy& pc, bool driver_dead) noexcept
+  {
+    if (driver_dead) { cuda_ctx_cache.clear_cache_without_release(); }
+    if (!std::exchange(pc.owns_primary_ctx, false)) { return CUDA_SUCCESS; }
+    CUcontext const ctx = std::exchange(pc.copy_ctx, nullptr);
+    if (driver_dead) { return CUDA_SUCCESS; }
+    return cuda_ctx_cache.release_slot_primary(ctx, pc.copy_device);
+  }
+
+  void build_h2d_segments(HttpDataOp const& op) noexcept
+  {
+    auto const& slice            = op.owner->request_slices()[op.slice_index];
+    auto const effective_dev_rng = slice.device_range.value_or(slice.range);
+    auto* const dev_base         = static_cast<std::uint8_t*>(slice.device_buffer);
+    assert(dev_base != nullptr);
+
+    copy_dsts.clear();
+    copy_srcs.clear();
+    copy_sizes.clear();
+
+    assert(op.device_copy_range.offset >= op.io_rng.offset);
+    assert(op.device_copy_range.offset >= effective_dev_rng.offset);
+    std::size_t skip      = op.device_copy_range.offset - op.io_rng.offset;
+    std::size_t remaining = op.device_copy_range.size;
+    std::size_t dst_off   = op.device_copy_range.offset - effective_dev_rng.offset;
+
+    for (auto const& iov : op.iovecs) {
+      if (remaining == 0U) { break; }
+      if (skip >= iov.iov_len) {
+        skip -= iov.iov_len;
+        continue;
+      }
+      auto const avail = iov.iov_len - skip;
+      auto const take  = std::min(avail, remaining);
+      copy_dsts.push_back(dev_base + dst_off);
+      copy_srcs.push_back(static_cast<std::uint8_t const*>(iov.iov_base) + skip);
+      copy_sizes.push_back(take);
+      dst_off += take;
+      remaining -= take;
+      skip = 0U;
+    }
+    assert(remaining == 0U && !copy_dsts.empty());
+  }
+
+  void finish_copy_success(ParkedCopy& pc) noexcept
+  {
+    assert(pc.op != nullptr);
+    ++stats.h2d_copies;
+    auto op = std::move(pc.op);
+    release_held_slot(pc);
+    release_staging(*op);
+
+    bool notify_device = false;
+    if (op->observer != nullptr && op->needs_h2d) {
+      if (op->progress != nullptr && op->progress->track_device) {
+        assert(op->device_copy_range.size <= op->progress->device_remaining);
+        op->progress->device_remaining -= op->device_copy_range.size;
+        notify_device = !op->progress->device_suppressed && (op->progress->device_remaining == 0U);
+      } else {
+        notify_device = true;
+      }
+    }
+
+    op->publish_ready_chunks(/*emit_host=*/op->has_host_target, notify_device, ready_scratch);
+    auto* const owner = op->owner;
+    op.reset();
+    owner->on_complete();
+    cuda_ctx_cache.mark_user_callback_ran();
+  }
+
+  // Stop siblings on first failure, but keep this copy's credit until DMA has stopped.
+  // Repeated poll failures must not allocate an exception on every tick.
+  bool record_copy_error(ParkedCopy& pc, CUresult rc, char const* context) noexcept
+  {
+    if (rc == CUDA_SUCCESS) { return false; }
+    bool const fatal = is_fatal_report_cuda_error(rc);
+    if (pc.copy_error != CUDA_SUCCESS && (!fatal || is_fatal_report_cuda_error(pc.copy_error))) {
+      return false;
+    }
+    pc.copy_error = rc;
+    suppress_op_device(*pc.op);
+    pc.op->owner->record_error(make_cuda_error(rc, context), fatal);
+    return true;
+  }
+
+  // Notify only while the copy is still outstanding, outside the coordinator's error lock.
+  // A user callback may change the worker's CUDA context. Rebind before the next CUDA query.
+  bool report_pending_fault(ParkedCopy& pc, CUresult rc, char const* context) noexcept
+  {
+    if (!record_copy_error(pc, rc, context)) { return false; }
+    auto const& callback = reactor._config.on_cuda_fault;
+    if (callback.invoke == nullptr) { return false; }
+    callback.invoke(pc.copy_device_id, rc, callback.user_data);
+    cuda_ctx_cache.mark_user_callback_ran();
+    return true;
+  }
+
+  /// Called before any DMA, or once the target event, stream or driver proves DMA has stopped.
+  /// Merge cleanup errors before publishing DEVICE or retiring the final credit.
+  void settle_device_copy(ParkedCopy& pc, CUresult rc, char const* context) noexcept
+  {
+    assert(pc.op != nullptr);
+    record_copy_error(pc, rc, context);
+    bool const driver_dead = is_driver_dead_cuda_error(rc);
+    bool const destroy     = pc.copy_error != CUDA_SUCCESS;
+    auto const event_rc    = release_copy_event(pc, destroy, driver_dead);
+    record_copy_error(pc, event_rc, "release copy event");
+    auto const detach_rc =
+      release_copy_context(pc, driver_dead || is_driver_dead_cuda_error(event_rc));
+    record_copy_error(pc, detach_rc, "release slot CUDA context");
+    if (pc.copy_error == CUDA_SUCCESS) {
+      finish_copy_success(pc);
+      return;
+    }
+
+    auto op = std::move(pc.op);
+    release_held_slot(pc);
+    release_staging(*op);
+
+    if (op->has_host_target) {
+      op->publish_ready_chunks(/*emit_host=*/true, /*notify_device=*/false, ready_scratch);
+    }
+
+    ++stats.failures;
+    publish_stats();
+    auto* const owner = op->owner;
+    op.reset();
+    owner->on_complete();
+    cuda_ctx_cache.mark_user_callback_ran();
+  }
+
+  void finish_copy_invalid_arg(ParkedCopy& pc, char const* msg) noexcept
+  {
+    assert(pc.op != nullptr);
+    suppress_op_device(*pc.op);
+    (void)release_copy_event(pc);
+    auto const detach_rc = release_copy_context(pc, /*driver_dead=*/false);
+
+    auto op = std::move(pc.op);
+    release_held_slot(pc);
+    release_staging(*op);
+
+    if (op->has_host_target) {
+      op->publish_ready_chunks(/*emit_host=*/true, /*notify_device=*/false, ready_scratch);
+    }
+
+    ++stats.failures;
+    publish_stats();
+    auto* const owner = op->owner;
+    op.reset();
+    if (is_fatal_report_cuda_error(detach_rc)) {
+      owner->report_error(make_cuda_error(detach_rc, "release slot CUDA context"),
+                          /*fatal=*/true);
+    } else {
+      owner->report_error(make_invalid_arg_error(msg));
+    }
+    cuda_ctx_cache.mark_user_callback_ran();
+  }
+
+  void start_device_copy(std::size_t idx, std::unique_ptr<HttpDataOp> op) noexcept
+  {
+    assert(op != nullptr && op->needs_h2d);
+    if (!reactor.is_accepting() || !op->owner->should_continue()) {
+      suppress_op_device(*op);
+      release_staging(*op);
+      if (op->has_host_target) {
+        op->publish_ready_chunks(/*emit_host=*/true, /*notify_device=*/false, ready_scratch);
+      }
+      ++stats.failures;
+      publish_stats();
+      auto* const owner = op->owner;
+      op.reset();
+      owner->report_error(canceled_error());
+      cuda_ctx_cache.mark_user_callback_ran();
+      return;
+    }
+
+    // Pre-reserve all copy scratch vectors AND `copying` BEFORE touching CUDA so no post-launch
+    // `std::bad_alloc` can ever orphan an active DMA.
+    try {
+      auto const iov_count = op->iovecs.size();
+      if (copy_dsts.capacity() < iov_count) { copy_dsts.reserve(iov_count); }
+      if (copy_srcs.capacity() < iov_count) { copy_srcs.reserve(iov_count); }
+      if (copy_sizes.capacity() < iov_count) { copy_sizes.reserve(iov_count); }
+      if (copy_dst_scratch.size() < iov_count) { copy_dst_scratch.resize(iov_count); }
+      if (copy_src_scratch.size() < iov_count) { copy_src_scratch.resize(iov_count); }
+      reserve_one_more(copying);
+    } catch (...) {
+      auto const err = std::current_exception();
+      suppress_op_device(*op);
+      release_staging(*op);
+      if (op->has_host_target) {
+        op->publish_ready_chunks(/*emit_host=*/true, /*notify_device=*/false, ready_scratch);
+      }
+      ++stats.failures;
+      publish_stats();
+      auto* const owner = op->owner;
+      op.reset();
+      owner->report_error(err);
+      cuda_ctx_cache.mark_user_callback_ran();
+      return;
+    }
+
+    ParkedCopy pc{};
+    pc.op             = std::move(op);
+    pc.copy_device_id = pc.op->device_id >= 0 ? pc.op->device_id : 0;
+    pc.copy_stream    = pc.op->stream;
+
+    int const device_id   = pc.copy_device_id;
+    kvikio::cudaAPI* cuda = nullptr;
+    try {
+      cuda = &kvikio::cudaAPI::instance();
+    } catch (...) {
+      settle_device_copy(pc, CUDA_ERROR_NO_DEVICE, "cudaAPI");
+      return;
+    }
+
+    // Pre-launch: bind target device primary context and validate stream/capture/pinnedness.
+    auto const primary = cuda_ctx_cache.acquire_primary(device_id);
+    if (primary.rc != CUDA_SUCCESS) {
+      settle_device_copy(pc, primary.rc, "cuDevicePrimaryCtxRetain");
+      return;
+    }
+
+    bool const named_stream = !kvikio::is_default_cuda_stream(pc.copy_stream);
+    pc.copy_ctx             = primary.ctx;
+    pc.copy_device          = primary.device;
+    pc.owns_primary_ctx     = primary.slot_owned;
+    // Keep the number of pooled loans bounded. Overflow events must go through the
+    // checked destroy path rather than the event pool's best-effort eviction.
+    pc.copy_event_owned = primary.slot_owned || copying.size() >= max_events_per_bucket;
+    auto const bind_res =
+      cuda_ctx_cache.bind_context(primary.ctx, device_id, /*verify_current=*/!named_stream);
+    if (bind_res.rc != CUDA_SUCCESS) {
+      settle_device_copy(pc, bind_res.rc, "bind worker CUDA context");
+      return;
+    }
+
+    if (named_stream) {
+      CUcontext stream_ctx{nullptr};
+      auto const ctx_rc = cuda->StreamGetCtx(pc.copy_stream, &stream_ctx);
+      if (ctx_rc != CUDA_SUCCESS) {
+        settle_device_copy(pc, ctx_rc, "cuStreamGetCtx");
+        return;
+      }
+      if (stream_ctx != primary.ctx) {
+        settle_device_copy(
+          pc,
+          CUDA_ERROR_INVALID_CONTEXT,
+          "cuStreamGetCtx: named stream must belong to target device primary context");
+        return;
+      }
+    }
+
+    if (auto const cap_rc = check_stream_not_capturing(*cuda, pc.copy_stream);
+        cap_rc != CUDA_SUCCESS) {
+      settle_device_copy(pc, cap_rc, "cuStreamIsCapturing");
+      return;
+    }
+
+    build_h2d_segments(*pc.op);
+    if (pc.op->has_host_target) {
+      if (auto const pin_rc = check_h2d_srcs_pinned(*cuda, copy_srcs, copy_sizes);
+          pin_rc != CUDA_SUCCESS) {
+        if (pin_rc == CUDA_ERROR_INVALID_VALUE) {
+          finish_copy_invalid_arg(
+            pc, "kvikio: dual-target slice requires CUDA page-locked (pinned) host memory");
+        } else {
+          settle_device_copy(pc, pin_rc, "cuMemHostGetFlags");
+        }
+        return;
+      }
+    }
+
+    CUevent ev{nullptr};
+    CUresult const ev_rc = pc.copy_event_owned ? cuda->EventCreate(&ev, CU_EVENT_DISABLE_TIMING)
+                                               : event_pool.acquire(device_id, ev);
+    if (ev_rc != CUDA_SUCCESS) {
+      settle_device_copy(pc, ev_rc, "cuEventCreate");
+      return;
+    }
+
+    // Alias translation may fail before the first driver copy. Only a copy attempt can leave
+    // this copy's buffers in use, including a partially submitted batch on the fallback path.
+    pc.copy_event = ev;
+    bool attempted{};
+    auto copy_rc = kvikio::detail::submit_memcpy_batch(copy_dsts,
+                                                       copy_srcs,
+                                                       copy_sizes,
+                                                       pc.copy_stream,
+                                                       copy_dst_scratch,
+                                                       copy_src_scratch,
+                                                       attempted);
+    if (!attempted) {
+      settle_device_copy(pc, copy_rc, "prepare CUDA copy");
+      return;
+    }
+    char const* copy_op = "cuMemcpyBatchAsync";
+    if (copy_rc == CUDA_SUCCESS) {
+      copy_op = "cuEventRecord";
+      try {
+        copy_rc = cuda->EventRecord(ev, pc.copy_stream);
+      } catch (...) {
+        copy_rc = CUDA_ERROR_UNKNOWN;
+      }
+    }
+    if (copy_rc == CUDA_SUCCESS) {
+      pc.poll_mode = CopyPollMode::EVENT_QUERY;
+    } else {
+      if (is_fatal_cuda_error(copy_rc)) {
+        settle_device_copy(pc, copy_rc, copy_op);
+        return;
+      }
+      if (copy_rc == CUDA_ERROR_INVALID_CONTEXT) { cuda_ctx_cache.mark_user_callback_ran(); }
+      pc.poll_mode = CopyPollMode::STREAM_QUERY;
+      report_pending_fault(pc, copy_rc, copy_op);
+    }
+
+    if (cfg.hold_slot_during_copy) {
+      slots[idx].held = true;
+      pc.held_slot    = idx;
+    }
+    assert(copying.size() < copying.capacity());
+    copying.push_back(std::move(pc));
+  }
+
+  [[nodiscard]] bool try_complete_copy(ParkedCopy& pc) noexcept
+  {
+    // Another copy or callback can consume the worker-wide dirty flag between polls of this event.
+    bool const verify_current =
+      kvikio::is_default_cuda_stream(pc.copy_stream) || pc.poll_mode == CopyPollMode::RECHECK_EVENT;
+    auto const bind_res =
+      cuda_ctx_cache.bind_context(pc.copy_ctx, pc.copy_device_id, verify_current);
+    if (bind_res.rc != CUDA_SUCCESS) {
+      // A failed switch can report an asynchronous error from the previous context.
+      // Only driver-wide death proves that this copy's DMA has stopped here.
+      if (bind_res.driver_dead) {
+        settle_device_copy(pc, bind_res.rc, "bind worker CUDA context");
+        return true;
+      }
+      report_pending_fault(pc, bind_res.rc, "bind worker CUDA context");
+      return false;
+    }
+
+    kvikio::cudaAPI* cuda = nullptr;
+    try {
+      cuda = &kvikio::cudaAPI::instance();
+    } catch (...) {
+      return false;
+    }
+
+    if (pc.poll_mode != CopyPollMode::STREAM_QUERY) {
+      pc.poll_mode     = CopyPollMode::EVENT_QUERY;
+      auto const ev_rc = cuda->EventQuery(pc.copy_event);
+      if (ev_rc == CUDA_ERROR_NOT_READY) { return false; }
+      if (ev_rc == CUDA_SUCCESS || is_fatal_cuda_error(ev_rc)) {
+        settle_device_copy(pc, ev_rc, "cuEventQuery");
+        return true;
+      }
+      if (ev_rc == CUDA_ERROR_INVALID_CONTEXT) {
+        cuda_ctx_cache.mark_user_callback_ran();
+        if (!bind_res.freshly_bound) {
+          pc.poll_mode = CopyPollMode::RECHECK_EVENT;
+          return false;
+        }
+      }
+      // Keep polling the recorded event. The stream may contain unrelated later work.
+      // If the event keeps failing, a successful query of the same stream also proves safety.
+      if (report_pending_fault(pc, ev_rc, "cuEventQuery")) { return false; }
+    }
+
+    auto const stream_rc = cuda->StreamQuery(pc.copy_stream);
+    if (stream_rc == CUDA_SUCCESS || is_fatal_cuda_error(stream_rc)) {
+      settle_device_copy(pc, stream_rc, "cuStreamQuery");
+      return true;
+    }
+    if (stream_rc != CUDA_ERROR_NOT_READY) { report_pending_fault(pc, stream_rc, "cuStreamQuery"); }
+    if (stream_rc == CUDA_ERROR_INVALID_CONTEXT) { cuda_ctx_cache.mark_user_callback_ran(); }
+    return false;
+  }
+
+  void poll_copy_completions() noexcept
+  {
+    if (copying.empty()) { return; }
+    std::size_t write_idx = 0;
+    for (std::size_t read_idx = 0; read_idx < copying.size(); ++read_idx) {
+      if (!try_complete_copy(copying[read_idx])) {
+        if (write_idx != read_idx) { copying[write_idx] = std::move(copying[read_idx]); }
+        ++write_idx;
+      }
+    }
+    copying.resize(write_idx);
   }
 
   void finish_data(std::size_t idx, net::exchange_result& r)
@@ -1731,14 +2539,22 @@ struct HttpReactor::WorkerState {
       return;
     }
 
-    // 7. Full acceptance -> publish ready chunks and settle credit.
+    // 7. Full acceptance -> launch async H2D if needed, else publish ready chunks and settle
+    // credit.
     if (!ec && range_status && complete_body) {
       ++stats.gets;
       stats.get_bytes += io_rng.size;
-      d.publish_ready_chunks();
+      if (d.needs_h2d) {
+        auto op = std::move(slot.data);
+        start_device_copy(idx, std::move(op));
+        return;
+      }
+      d.publish_ready_chunks(/*emit_host=*/true, /*notify_device=*/false, ready_scratch);
       auto* const owner = d.owner;
+      release_staging(d);
       slot.data.reset();
       owner->on_complete();
+      cuda_ctx_cache.mark_user_callback_ran();
       return;
     }
 
@@ -1750,6 +2566,7 @@ struct HttpReactor::WorkerState {
     if (!ec && (status == 401U || status == 403U)) {
       auth_retriable = obj.origin_kind() == RemoteObjectImpl::OriginKind::S3;
       if (!auth_retriable && cfg.authorizer != nullptr) {
+        cuda_ctx_cache.mark_user_callback_ran();
         auth_retriable = cfg.authorizer->handles_url_auth();
       }
     }
@@ -1980,8 +2797,8 @@ struct HttpReactor::WorkerState {
       if (has_incoming_data_locked()) { return; }
     }
     if (bucket.empty() || cfg.authorizer == nullptr || has_retry() || !pending.empty() ||
-        active_high != nullptr || active_low != nullptr || !private_high.empty() ||
-        !private_low.empty()) {
+        !staging_wait.empty() || active_high != nullptr || active_low != nullptr ||
+        !private_high.empty() || !private_low.empty()) {
       return;
     }
     try {
@@ -2049,8 +2866,7 @@ struct HttpReactor::WorkerState {
       std::size_t const n = slots.size();
       for (std::size_t step = 0; step < n; ++step) {
         std::size_t const idx = (upkeep_cursor + step) % n;
-        if (slots[idx].data != nullptr || slots[idx].ctl != nullptr || transport->busy(idx) ||
-            !transport->established(idx)) {
+        if (!slots[idx].free() || transport->busy(idx) || !transport->established(idx)) {
           continue;
         }
         auto const idle_age = now - transport->idle_since(idx);
@@ -2083,10 +2899,7 @@ struct HttpReactor::WorkerState {
     auto const now = clock_type::now();
     std::optional<clock_type::time_point> earliest;
     for (std::size_t i = 0; i < slots.size(); ++i) {
-      if (slots[i].data != nullptr || slots[i].ctl != nullptr || transport->busy(i) ||
-          !transport->established(i)) {
-        continue;
-      }
+      if (!slots[i].free() || transport->busy(i) || !transport->established(i)) { continue; }
       auto const due = std::max(transport->idle_since(i) + cfg.upkeep_interval, upkeep_retry_after);
       if (!earliest.has_value() || due < *earliest) { earliest = due; }
     }
@@ -2146,6 +2959,10 @@ struct HttpReactor::WorkerState {
     }
 
     std::chrono::microseconds timeout_us = transport->timeout_us();
+    if (!copying.empty()) {
+      auto const poll_us = std::max(std::chrono::microseconds{1}, cfg.copy_poll_interval);
+      timeout_us         = (timeout_us.count() < 0) ? poll_us : std::min(timeout_us, poll_us);
+    }
     if (auto const upkeep_us = upkeep_timeout_us(); upkeep_us.count() >= 0) {
       timeout_us = (timeout_us.count() < 0) ? upkeep_us : std::min(timeout_us, upkeep_us);
     }
@@ -2161,6 +2978,14 @@ struct HttpReactor::WorkerState {
 
     ++stats.waits;
     if (uring_wait) {
+      if (auto const obs = g_uring_wait_observer.load(std::memory_order_acquire); obs != nullptr) {
+        constexpr std::int64_t k_max_us_for_ns = std::numeric_limits<std::int64_t>::max() / 1'000LL;
+        auto const obs_ns =
+          timeout_us.count() < 0
+            ? -1LL
+            : (std::min<std::int64_t>(timeout_us.count(), k_max_us_for_ns) * 1'000LL);
+        obs(obs_ns);
+      }
       transport->wait(timeout_us);
       clear_sleeping();
       return;
@@ -2245,13 +3070,16 @@ struct HttpReactor::WorkerState {
       if (auto const hook = g_transport_test_hook.load(std::memory_order_acquire)) {
         (void)hook(*transport, /*is_init=*/false);
       }
-      auto const before = inflight + active_control_slots();
+      auto const before = inflight + active_control_slots() + copying.size();
       process_completions();
+      poll_copy_completions();
       if (transport->ring_faulted()) {
         throw std::system_error(transport->ring_fault_error(), "kvikio: HTTP drain failed");
       }
       if (inflight == 0 && active_control_slots() == 0) { break; }
-      if (inflight + active_control_slots() < before) { backoff = std::chrono::microseconds{500}; }
+      if (inflight + active_control_slots() + copying.size() < before) {
+        backoff = std::chrono::microseconds{500};
+      }
       transport->wait(backoff);
       backoff = std::min(backoff * 2, std::chrono::microseconds{50'000});
     }
@@ -2271,6 +3099,32 @@ struct HttpReactor::WorkerState {
         drain_exchanges();
       } catch (...) {
         failure = std::current_exception();
+      }
+    }
+    // A faulted ring must never submit again. Keep polling pending copies while the
+    // transport reaps accepted SQEs, without making CUDA progress depend on the last CQE.
+    if (transport->ring_faulted()) {
+      auto backoff = std::chrono::microseconds{500};
+      while (!copying.empty()) {
+        auto const before = copying.size();
+        poll_copy_completions();
+        if (copying.empty()) { break; }
+        try {
+          auto const count = transport->poll().size();
+          if (count != 0 || copying.size() < before) { backoff = std::chrono::microseconds{500}; }
+        } catch (...) {
+          break;
+        }
+        bool net_busy = false;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+          if (transport->busy(i)) {
+            net_busy = true;
+            break;
+          }
+        }
+        if (!net_busy) { break; }
+        transport->wait(backoff);
+        backoff = std::min(backoff * 2, std::chrono::microseconds{50'000});
       }
     }
     transport->shutdown();
@@ -2303,6 +3157,13 @@ struct HttpReactor::WorkerState {
     }
     ready_data.clear();
 
+    for (auto& op : staging_wait) {
+      if (op == nullptr) { continue; }
+      reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
+      fail_data(op, data_error);
+    }
+    staging_wait.clear();
+
     for (auto& op : pending) {
       if (op == nullptr) { continue; }
       reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
@@ -2322,8 +3183,12 @@ struct HttpReactor::WorkerState {
         head = next;
       }
     };
-    drain_node_list(private_high.take_all());
-    drain_node_list(private_low.take_all());
+    drain_node_list(private_high.staged.take_all());
+    drain_node_list(private_high.unstaged.take_all());
+    drain_node_list(private_high.deferred.take_all());
+    drain_node_list(private_low.staged.take_all());
+    drain_node_list(private_low.unstaged.take_all());
+    drain_node_list(private_low.deferred.take_all());
 
     auto drain_control_queue = [&](IntrusiveControlQueue& q) noexcept {
       while (auto rem_job = q.pop_front()) {
@@ -2348,6 +3213,35 @@ struct HttpReactor::WorkerState {
     drain_node_list(rem_high);
     drain_node_list(rem_low);
     drain_control_queue(rem_control);
+
+    // Drain every already-launched GPU H2D copy BEFORE returning staging blocks, destroying CUDA
+    // events, releasing cached primary contexts, or allowing `~HttpTransport()` to free staging.
+    constexpr std::chrono::microseconds max_copy_backoff{100'000};
+    auto const init_backoff =
+      std::clamp(cfg.copy_poll_interval, std::chrono::microseconds{1}, max_copy_backoff);
+    auto copy_backoff = init_backoff;
+    while (!copying.empty()) {
+      auto const before = copying.size();
+      poll_copy_completions();
+      if (!copying.empty()) {
+        if (copying.size() < before) {
+          copy_backoff = init_backoff;
+        } else {
+          std::this_thread::sleep_for(copy_backoff);
+          copy_backoff = std::min(copy_backoff * 2, max_copy_backoff);
+        }
+      }
+    }
+
+    assert(inflight == 0U && copying.empty());
+    assert(staging_free.size() == staging_blocks.size());
+    for (auto& s : slots) {
+      assert(!s.held);
+      s.held = false;
+    }
+
+    event_pool.destroy_all(cuda_ctx_cache);
+    cuda_ctx_cache.release_all();
   }
 
   void run()
@@ -2366,6 +3260,7 @@ struct HttpReactor::WorkerState {
           if (!reactor.is_accepting()) { break; }
         }
         process_completions();
+        poll_copy_completions();
         if (transport->ring_faulted()) {
           throw std::system_error(transport->ring_fault_error(),
                                   "kvikio: fatal HTTP io_uring ring error");
