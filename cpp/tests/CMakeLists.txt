@@ -296,6 +296,32 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)
 
+  # Compile a dedicated TU with ONLY KvikIO's public include directories (no CUDA, no stdexec, no
+  # OpenSSL, no liburing, no GTest) to enforce at build time that http_options.hpp is pure STL.
+  add_library(http_options_pure_stl_check OBJECT http/http_options_pure_stl_check.cpp)
+  target_include_directories(
+    http_options_pure_stl_check PRIVATE "${KvikIO_SOURCE_DIR}/include"
+                                        "${KvikIO_BINARY_DIR}/include"
+  )
+  target_compile_options(
+    http_options_pure_stl_check PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
+  )
+  set_target_properties(
+    http_options_pure_stl_check
+    PROPERTIES CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               POSITION_INDEPENDENT_CODE ON
+  )
+
+  kvikio_add_test(
+    NAME HTTP_OPTIONS_STANDALONE_TEST NO_GPU SOURCES http/test_http_options_standalone.cpp
+    $<TARGET_OBJECTS:http_options_pure_stl_check>
+  )
+  set_tests_properties(HTTP_OPTIONS_STANDALONE_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+  add_dependencies(kvikio_experimental_tests HTTP_OPTIONS_STANDALONE_TEST)
+  add_dependencies(kvikio_experimental_asan_tests HTTP_OPTIONS_STANDALONE_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests HTTP_OPTIONS_STANDALONE_TEST)
+
   if(_kvikio_build_io_uring_support)
     kvikio_add_io_whitebox_test(
       NAME IO_URING_COMPONENTS_TEST NO_GPU SOURCES test_io_uring_components.cpp
@@ -400,6 +426,13 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_TLS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
     add_dependencies(kvikio_experimental_tests HTTP_TLS_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_TLS_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_AUTH_URI_TEST NO_GPU SOURCES http/test_http_auth_and_uri.cpp
+    )
+    set_tests_properties(HTTP_AUTH_URI_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+    add_dependencies(kvikio_experimental_tests HTTP_AUTH_URI_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_AUTH_URI_TEST)
   endif()
 endif()
 

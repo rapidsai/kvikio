@@ -987,6 +987,30 @@ TEST_F(IoContextTest, unimplemented_operations_and_empty_object_fail_synchronous
   EXPECT_THROW((void)context.open(new_path, writable), kx::NotImplementedError);
   EXPECT_FALSE(std::filesystem::exists(new_path));
 
+  // Local opens (bare path and file:// URI) reject any remote OpenOptions field synchronously with
+  // std::invalid_argument.
+  {
+    auto const file_uri = "file://" + kvikio::test::encode_file_uri_path(file.path());
+    for (std::string const& local_path : {file.path(), file_uri}) {
+      kx::OpenOptions bad_hint;
+      bad_hint.open_hint = kx::OpenHint::PARQUET_FOOTER_PROBE;
+      EXPECT_THROW((void)context.open(local_path, bad_hint), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_size;
+      bad_size.known_size = 4096;
+      EXPECT_THROW((void)context.open(local_path, bad_size), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_etag;
+      bad_etag.etag = "\"abc\"";
+      EXPECT_THROW((void)context.open(local_path, bad_etag), std::invalid_argument) << local_path;
+
+      kx::OpenOptions bad_headers;
+      bad_headers.headers.push_back(kx::HttpHeader{"X-Tenant", "t1"});
+      EXPECT_THROW((void)context.open(local_path, bad_headers), std::invalid_argument)
+        << local_path;
+    }
+  }
+
   auto const object = context.open(file.path());
   kx::WriteSlice const ws{{0, 4096}, buf.data()};
   std::array<kx::WriteSlice, 1> const ws_span{ws};

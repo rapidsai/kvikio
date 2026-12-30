@@ -519,6 +519,12 @@ IoObject IoContextImpl::open(std::string_view path, OpenOptions const& options)
     throw NotImplementedError(
       "kvikio: remote object URI schemes are not implemented yet by IoContext");
   }
+  if (options.open_hint != OpenHint::NONE || options.known_size.has_value() ||
+      !options.etag.empty() || !options.headers.empty()) {
+    throw_invalid(
+      "remote OpenOptions fields (open_hint, known_size, etag, headers) are not valid for local "
+      "paths");
+  }
   return IoObject{_transport->open(path, options), _id};
 }
 

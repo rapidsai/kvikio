@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <kvikio/observation.hpp>
@@ -163,6 +164,24 @@ struct ReactorGroup {
 };
 
 /**
+ * @brief Hint passed to remote `IoContext::open` to tailor metadata resolution.
+ */
+enum class OpenHint : std::uint8_t {
+  NONE,                  ///< default metadata resolution (`HEAD` when `known_size` is unset)
+  PARQUET_FOOTER_PROBE,  ///< suffix Range `GET` probing size, ETag, and tail bytes in one RTT
+};
+
+/**
+ * @brief One HTTP header name/value pair.
+ */
+struct HttpHeader {
+  std::string name{};   ///< HTTP field name (RFC 9110 token)
+  std::string value{};  ///< HTTP field value (no CR, LF, or NUL bytes)
+
+  friend bool operator==(HttpHeader const&, HttpHeader const&) = default;
+};
+
+/**
  * @brief Options of `IoContext::open`.
  */
 struct OpenOptions {
@@ -171,6 +190,17 @@ struct OpenOptions {
   ::mode_t permissions{0644};  ///< mode of a newly created file
   /// Best-effort preallocation in bytes for a writable local file; never changes `size()`.
   std::size_t size_hint_bytes{0};
+  /// Remote open probe hint (`OpenHint::NONE` default; remote paths only).
+  OpenHint open_hint{OpenHint::NONE};
+  /// Caller-known remote object size in bytes for 0-RTT open (remote paths only; mutually
+  /// exclusive with `OpenHint::PARQUET_FOOTER_PROBE`).
+  std::optional<std::size_t> known_size{};
+  /// Expected remote strong ETag validator pinned on 0-RTT open (remote paths only; requires
+  /// `known_size`).
+  std::string etag{};
+  /// Extra static HTTP headers attached to every request for this remote object (remote paths
+  /// only).
+  std::vector<HttpHeader> headers{};
 };
 
 /**
