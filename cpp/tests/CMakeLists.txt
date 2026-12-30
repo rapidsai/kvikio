@@ -392,6 +392,14 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_PLACEMENT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
     add_dependencies(kvikio_experimental_tests HTTP_PLACEMENT_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_PLACEMENT_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_TLS_TEST NO_GPU SOURCES http/test_ktls.cpp http/test_tls_provider.cpp
+      http/test_tls_record_layer.cpp http/test_tls_session.cpp
+    )
+    set_tests_properties(HTTP_TLS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_TLS_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_TLS_TEST)
   endif()
 endif()
 

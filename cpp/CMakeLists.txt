@@ -318,6 +318,15 @@ if(_kvikio_build_experimental_io)
       "src/experimental/http/codec/response_parser.cpp"
       "src/experimental/http/placement/net_topology.cpp"
       "src/experimental/http/placement/reactor_placement.cpp"
+      "src/experimental/http/tls/evp_aead.cpp"
+      "src/experimental/http/tls/key_schedule.cpp"
+      "src/experimental/http/tls/ktls.cpp"
+      "src/experimental/http/tls/openssl_context.cpp"
+      "src/experimental/http/tls/openssl_session.cpp"
+      "src/experimental/http/tls/openssl_session_cache.cpp"
+      "src/experimental/http/tls/openssl_trust_store.cpp"
+      "src/experimental/http/tls/record_opener.cpp"
+      "src/experimental/http/tls/tls.cpp"
     )
   endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public
