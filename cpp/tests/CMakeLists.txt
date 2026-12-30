@@ -433,6 +433,18 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_AUTH_URI_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
     add_dependencies(kvikio_experimental_tests HTTP_AUTH_URI_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_AUTH_URI_TEST)
+
+    kvikio_add_io_whitebox_test(NAME HTTP_DNS_TEST NO_GPU SOURCES http/test_http_dns.cpp)
+    set_tests_properties(HTTP_DNS_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
+    add_dependencies(kvikio_experimental_tests HTTP_DNS_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_DNS_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_NET_TRANSPORT_TEST NO_GPU SOURCES http/test_http_net_transport.cpp
+    )
+    set_tests_properties(HTTP_NET_TRANSPORT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_NET_TRANSPORT_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_NET_TRANSPORT_TEST)
   endif()
 endif()
 

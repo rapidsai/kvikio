@@ -35,6 +35,7 @@
 
 #include <kvikio/logger.hpp>
 
+#include "experimental/http/net/uring_transport.hpp"
 #include "experimental/http/placement/net_topology.hpp"
 #include "experimental/http/placement/reactor_placement.hpp"
 
@@ -1328,6 +1329,17 @@ TEST(HttpReactorPlacementTest, register_iowq_affinity_with_real_io_uring)
     EXPECT_EQ(wrap.state.last_ring, &ring);
     EXPECT_EQ(wrap.state.last_cpusz, CPU_ALLOC_SIZE(static_cast<std::size_t>(high_id) + 1));
     EXPECT_EQ(wrap.state.last_cpus, (std::vector<int>{2, high_id}));
+  }
+
+  // Exercise the production call site as well as the mask builder.
+  {
+    namespace net = kvikio::experimental::detail::net;
+    ScopedIowqWrap wrap{0};
+    net::transport_options opts{};
+    opts.iowq_cpus = {-1, 2, CPU_SETSIZE + 64};
+    net::uring_transport transport{opts, {}};
+    EXPECT_EQ(wrap.state.calls, 1U);
+    EXPECT_EQ(wrap.state.last_cpus, (std::vector<int>{2, CPU_SETSIZE + 64}));
   }
 
   // 4. End-to-end -EINVAL / -ENOSYS warn-once degradation through register_iowq_affinity.

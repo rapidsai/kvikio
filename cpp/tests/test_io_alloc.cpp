@@ -48,6 +48,7 @@
 #include "experimental/read_request.hpp"
 #include "experimental/transport.hpp"
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include "experimental/http/net/uring_transport.hpp"
 #include "experimental/http/placement/reactor_placement.hpp"
 #endif
 #include "utils/io_test_utils.hpp"
@@ -1240,6 +1241,27 @@ TEST_F(IoAllocTest, slice_device_tracker_and_device_prepare_desc_are_zero_alloca
 }
 
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
+TEST_F(IoAllocTest, http_url_allocation_failure_completes_once)
+{
+  kd::net::transport_options opts{};
+  opts.max_connections = 1;
+  kd::net::uring_transport transport{opts, {}};
+  kd::net::exchange request{};
+  request.url = "http://127.0.0.1/" + std::string(256, 'x');
+  ThreadAllocFault fault{0, 1, true};
+  {
+    kvikio::detail::ScopeExit disarm([]() noexcept { thread_alloc_fault = nullptr; });
+    thread_alloc_fault = &fault;
+    transport.submit(0, std::move(request));
+  }
+  ASSERT_GT(fault.count, 0U);
+  auto const& done = transport.poll();
+  ASSERT_EQ(done.size(), 1U);
+  EXPECT_EQ(done.front().result.ec, std::errc::not_enough_memory);
+  EXPECT_FALSE(transport.busy(0));
+  EXPECT_TRUE(transport.poll().empty());
+}
+
 TEST_F(IoAllocTest, http_placement_and_iowq_result_oom_noexcept)
 {
   namespace http = kvikio::experimental::detail::http;
@@ -1262,8 +1284,8 @@ TEST_F(IoAllocTest, http_placement_and_iowq_result_oom_noexcept)
   // 1. apply_reactor_thread_placement under single-shot (fail_at) and sustained (fail_from) OOM.
   for (bool const sustained : {false, true}) {
     for (bool const raise : {false, true}) {
-      bool clean                                 = false;
-      [[maybe_unused]] std::size_t injected_runs = 0;
+      bool clean                = false;
+      std::size_t injected_runs = 0;
       for (std::size_t n = 1; n < 1000 && !clean; ++n) {
         http::reset_placement_warnings_for_testing();
         http::reactor_placement placed;
@@ -1329,8 +1351,8 @@ TEST_F(IoAllocTest, http_placement_and_iowq_result_oom_noexcept)
 
   for (int const rc : {-EINVAL, -ENOSYS, -EPERM}) {
     for (bool const sustained : {false, true}) {
-      bool clean                = false;
-      std::size_t injected_runs = 0;
+      bool clean                                 = false;
+      [[maybe_unused]] std::size_t injected_runs = 0;
       for (std::size_t n = 1; n < 1000 && !clean; ++n) {
         http::reset_placement_warnings_for_testing();
         bool ok          = true;
