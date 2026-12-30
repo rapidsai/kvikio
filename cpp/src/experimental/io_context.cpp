@@ -210,12 +210,8 @@ void validate_transport_and_groups(IoContextOptions const& options)
   }
   if (options.http.has_value()) {
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
-    if (has_non_empty_host_staging(options.http->host_staging)) {
-      http::http_placement_config place_cfg{};
-      place_cfg.num_reactors           = options.http->num_reactors;
-      place_cfg.interface              = options.http->interface;
-      place_cfg.pin_to_irq_cpus        = options.http->pin_to_irq_cpus;
-      place_cfg.raise_reactor_priority = options.http->raise_reactor_priority;
+    if (has_non_empty_host_staging(options.http->host_staging) || !options.http->cpus.empty()) {
+      http::http_placement_config const place_cfg{*options.http};
       auto const http_reactors = http::discover_and_plan_http_reactors(place_cfg).plan.num_reactors;
       auto const http_bytes = planned_pool_staging_bytes(options.http->host_staging, http_reactors);
       if (http_bytes > std::numeric_limits<std::size_t>::max() - total) {
@@ -510,13 +506,9 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
       std::optional<http::http_pool_placement> http_placement;
       if (_options.http.has_value()) {
-        http::http_placement_config place_cfg{};
-        place_cfg.num_reactors           = _options.http->num_reactors;
-        place_cfg.interface              = _options.http->interface;
-        place_cfg.pin_to_irq_cpus        = _options.http->pin_to_irq_cpus;
-        place_cfg.raise_reactor_priority = _options.http->raise_reactor_priority;
-        http_placement                   = http::discover_and_plan_http_reactors(place_cfg);
-        remote_workers                   = http_placement->plan.num_reactors;
+        http::http_placement_config const place_cfg{*_options.http};
+        http_placement = http::discover_and_plan_http_reactors(place_cfg);
+        remote_workers = http_placement->plan.num_reactors;
       }
 #endif
       if (remote_workers > std::numeric_limits<std::size_t>::max() - local_workers) {

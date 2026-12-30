@@ -402,6 +402,9 @@ void HttpOptions::validate() const
     throw_invalid_option("mtu_reject_max_attempts", "must be >= 1");
   }
   if (fan_out == 0U) { throw_invalid_option("fan_out", "must be >= 1"); }
+  if (std::any_of(cpus.begin(), cpus.end(), [](int cpu) { return cpu < 0; })) {
+    throw_invalid_option("cpus", "CPU IDs must be nonnegative");
+  }
   if (num_reactors > 0U && fan_out > num_reactors && fan_out != 2U) {
     throw_invalid_option("fan_out",
                          "explicit non-default fan_out must not exceed configured num_reactors");
@@ -456,16 +459,22 @@ void HttpOptions::validate() const
 // -------------------------------------------------------------------------------------------------
 // planned_http_reactor_cpus
 
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+detail::http::http_placement_config::http_placement_config(HttpOptions const& options)
+  : cpus(options.cpus),
+    num_reactors(options.num_reactors),
+    interface(options.interface),
+    pin_to_irq_cpus(options.pin_to_irq_cpus),
+    raise_reactor_priority(options.raise_reactor_priority)
+{
+}
+#endif
+
 std::vector<int> planned_http_reactor_cpus(HttpOptions const& options)
 {
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
   options.validate();
-  detail::http::http_placement_config cfg{};
-  cfg.num_reactors           = options.num_reactors;
-  cfg.interface              = options.interface;
-  cfg.pin_to_irq_cpus        = options.pin_to_irq_cpus;
-  cfg.raise_reactor_priority = options.raise_reactor_priority;
-  return detail::http::planned_http_reactor_cpus(cfg);
+  return detail::http::planned_http_reactor_cpus(detail::http::http_placement_config{options});
 #else
   (void)options;
   throw_http_not_supported();

@@ -59,8 +59,8 @@ bool verify_http_options_pure_stl_tu()
   }
 
   HttpOptions opts{};
-  if (opts.num_reactors != 0U || !opts.interface.empty() || !opts.pin_to_irq_cpus ||
-      opts.raise_reactor_priority) {
+  if (!opts.cpus.empty() || opts.num_reactors != 0U || !opts.interface.empty() ||
+      !opts.pin_to_irq_cpus || opts.raise_reactor_priority) {
     return false;
   }
   if (opts.fan_out != 2U || opts.wait_mode != HttpWaitMode::EPOLL ||

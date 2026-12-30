@@ -2447,6 +2447,48 @@ TEST_F(IoContextTest, http_options_throw_enotsup_when_built_without_http_support
   }
 }
 #else
+TEST_F(IoContextTest, http_worker_mask_matches_grouped_local_semantics)
+{
+  cpu_set_t inherited{};
+  ASSERT_EQ(::sched_getaffinity(0, sizeof(inherited), &inherited), 0);
+  std::vector<int> cpus;
+  for (std::size_t cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 2; ++cpu) {
+    if (CPU_ISSET(cpu, &inherited)) { cpus.push_back(static_cast<int>(cpu)); }
+  }
+  ASSERT_FALSE(cpus.empty());
+  kx::IoContextOptions opts;
+  opts.enable_local    = false;
+  auto& http           = opts.http.emplace();
+  http.num_reactors    = 3;
+  http.pin_to_irq_cpus = false;
+  http.cpus            = {cpus.back(), cpus.front(), cpus.back()};
+  EXPECT_EQ(kx::planned_http_reactor_cpus(http), cpus);
+  http.host_staging.budget_bytes = 2U << 20;
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 6U << 20);
+  http.host_staging.budget_bytes = 0;
+  kx::IoContext ctx{opts};
+  std::size_t seen = 0;
+  for (auto const& task : std::filesystem::directory_iterator{"/proc/self/task"}) {
+    std::ifstream name(task.path() / "comm");
+    std::string line;
+    if (!std::getline(name, line) || !line.starts_with("kvikio-http-")) { continue; }
+    cpu_set_t mask{};
+    ASSERT_EQ(::sched_getaffinity(std::stoi(task.path().filename().string()), sizeof(mask), &mask),
+              0);
+    EXPECT_EQ(static_cast<std::size_t>(CPU_COUNT(&mask)), cpus.size());
+    for (int cpu : cpus) {
+      EXPECT_TRUE(CPU_ISSET(static_cast<std::size_t>(cpu), &mask));
+    }
+    ++seen;
+  }
+  EXPECT_EQ(seen, http.num_reactors);
+  ASSERT_TRUE(kvikio::test::wait_for(ctx.close()).succeeded());
+  http.cpus = {CPU_SETSIZE};
+  EXPECT_THROW((void)kx::planned_http_reactor_cpus(http), std::invalid_argument);
+  EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(opts), std::invalid_argument);
+  EXPECT_THROW(kx::IoContext{opts}, std::invalid_argument);
+}
+
 TEST_F(IoContextTest, http_public_dso_smoke_zero_rtt_open_and_object_queries)
 {
   // Exercises exported public HTTP symbols across the `libkvikio.so` DSO boundary.

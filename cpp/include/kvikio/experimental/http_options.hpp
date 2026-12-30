@@ -527,7 +527,11 @@ struct HttpOptions {
   std::chrono::milliseconds retry_jitter{50};            ///< random backoff jitter ceiling (>= 0)
   bool honor_retry_after{true};                          ///< respect Retry-After response header
 
-  // Reactor placement (NIC IRQ discovery; no manual pin_cpus/iowq_cpus)
+  // Reactor placement
+  /// Optional CPU mask shared by all HTTP workers, like ReactorGroup::cpus. Overrides IRQ
+  /// pinning. The mask is intersected with inherited affinity and must retain at least one
+  /// CPU. It does not set the number of workers. Failure to apply the mask fails startup.
+  std::vector<int> cpus{};
   std::size_t num_reactors{0};         ///< explicit reactor count (0 = automatic from NIC IRQs)
   std::string interface{};             ///< optional NIC interface name (empty = auto-discover)
   bool pin_to_irq_cpus{true};          ///< pin reactors to discovered steered NIC IRQ CPUs
@@ -563,11 +567,11 @@ struct HttpOptions {
 /**
  * @brief Preview the CPU IDs that HTTP reactors would pin to for @p options.
  *
- * Returns a sorted, deduplicated list of CPU IDs (empty when `pin_to_irq_cpus` is `false` or NIC
- * IRQs are not steered to a strict subset of the node's CPUs). Does not spawn threads, open
+ * Returns a sorted, deduplicated list of CPU IDs. An explicit list takes precedence. With no
+ * list, returns empty if IRQ pinning is disabled or unavailable. Does not spawn threads, open
  * rings, or emit warnings.
  *
- * Throws `std::invalid_argument` when @p options fails `validate()`, or
+ * Throws `std::invalid_argument` for invalid options or a disjoint CPU mask, or
  * `std::system_error(ENOTSUP)` when built without `KvikIO_IO_URING_HTTP_SUPPORT`.
  */
 [[nodiscard]] KVIKIO_EXPORT std::vector<int> planned_http_reactor_cpus(HttpOptions const& options);

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -138,7 +139,7 @@ bool set_current_thread_niceness(int nice_value) noexcept
   return ::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_value) == 0;
 }
 
-std::vector<int> intersect_in_order(std::vector<int> const& cpus, std::vector<int> const& allowed)
+std::vector<int> intersect_in_order(std::span<int const> cpus, std::vector<int> const& allowed)
 {
   std::vector<int> allowed_sorted(allowed.begin(), allowed.end());
   std::sort(allowed_sorted.begin(), allowed_sorted.end());
@@ -169,11 +170,24 @@ http_pool_placement discover_and_plan_impl(http_placement_config const& config,
     nic.reset();  // discovery failure degrades to default count, unpinned
   }
   auto plan = plan_http_reactors(config.num_reactors,
-                                 config.pin_to_irq_cpus,
+                                 config.cpus.empty() && config.pin_to_irq_cpus,
                                  nic,
                                  inherited_cpus,
                                  nic_topology::default_steered_max_cpus,
                                  emit_warnings);
+  if (!config.cpus.empty()) {
+    for (int cpu : config.cpus) {
+      if (cpu < 0 || cpu >= CPU_SETSIZE) {
+        throw std::invalid_argument("kvikio: HTTP CPU ID outside [0, CPU_SETSIZE)");
+      }
+    }
+    plan.pin_cpus = intersect_in_order(config.cpus, inherited_cpus);
+    if (plan.pin_cpus.empty()) {
+      throw std::invalid_argument("kvikio: HTTP cpus have no overlap with inherited affinity");
+    }
+    plan.shared_mask = true;
+    plan.reason      = "caller-specified CPU mask";
+  }
   return http_pool_placement{std::move(nic), std::move(plan)};
 }
 
@@ -358,7 +372,7 @@ std::vector<int> planned_http_reactor_cpus(http_placement_config const& config,
                                            std::vector<int> const& inherited_cpus,
                                            discovery_roots const& roots)
 {
-  if (!config.pin_to_irq_cpus) { return {}; }
+  if (config.cpus.empty() && !config.pin_to_irq_cpus) { return {}; }
   auto cpus =
     discover_and_plan_impl(config, inherited_cpus, roots, /*emit_warnings=*/false).plan.pin_cpus;
   std::sort(cpus.begin(), cpus.end());
@@ -369,7 +383,7 @@ std::vector<int> planned_http_reactor_cpus(http_placement_config const& config,
 std::vector<int> planned_http_reactor_cpus(http_placement_config const& config,
                                            discovery_roots const& roots)
 {
-  if (!config.pin_to_irq_cpus) { return {}; }
+  if (config.cpus.empty() && !config.pin_to_irq_cpus) { return {}; }
   return planned_http_reactor_cpus(config, get_current_thread_affinity(), roots);
 }
 
@@ -439,20 +453,24 @@ reactor_placement apply_reactor_thread_placement(http_pool_plan const& plan,
 {
   reactor_placement placed;
   try {
-    if (reactor_index < plan.pin_cpus.size()) {
-      int const target_cpu = plan.pin_cpus[reactor_index];
-      // Re-check against this worker thread's own inherited mask so a worker started from a
-      // narrower cpuset than the planning thread never widens its affinity.
+    if (plan.shared_mask || reactor_index < plan.pin_cpus.size()) {
       auto const inherited = get_current_thread_affinity();
-      bool const allowed =
-        target_cpu >= 0 &&
-        std::find(inherited.begin(), inherited.end(), target_cpu) != inherited.end();
-      if (allowed) {
-        std::array<int, 1> const target{target_cpu};
-        if (set_current_thread_affinity(target)) {
-          placed.cpu       = target_cpu;
-          placed.pinned    = true;
-          placed.iowq_cpus = compute_iowq_cpus(inherited, plan.pin_cpus);
+      auto const pins      = std::span<int const>{plan.pin_cpus};
+      // A worker may inherit a narrower mask than the planning thread.
+      auto const target =
+        plan.shared_mask ? intersect_in_order(pins, inherited) : std::vector<int>{};
+      auto const mask =
+        plan.shared_mask ? std::span<int const>{target} : pins.subspan(reactor_index, 1);
+      if (!mask.empty() &&
+          (plan.shared_mask ||
+           std::find(inherited.begin(), inherited.end(), mask.front()) != inherited.end()) &&
+          set_current_thread_affinity(mask)) {
+        placed.cpu       = mask.size() == 1 ? mask.front() : -1;
+        placed.pinned    = true;
+        placed.iowq_cpus = compute_iowq_cpus(inherited, pins);
+        if (placed.iowq_cpus.empty()) {
+          warn_once(g_warned_iowq_aff,
+                    "kvikio: http: no spare CPUs for io-wq, retaining inherited affinity");
         }
       }
     }

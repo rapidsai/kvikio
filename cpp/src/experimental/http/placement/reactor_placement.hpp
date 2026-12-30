@@ -19,6 +19,10 @@
 
 struct io_uring;
 
+namespace kvikio::experimental {
+struct HttpOptions;
+}
+
 namespace kvikio::experimental::detail::http {
 
 /// Reactor count used when `num_reactors == 0` and the NIC does not have steered queue IRQs.
@@ -26,6 +30,9 @@ inline constexpr std::size_t default_http_num_reactors = 2;
 
 /// Placement inputs mirrored from `HttpOptions`.
 struct http_placement_config {
+  http_placement_config() = default;
+  explicit http_placement_config(HttpOptions const& options);
+  std::span<int const> cpus{};         ///< borrowed from options during planning
   std::size_t num_reactors{0};         ///< 0 = auto from steered NIC IRQs (else default 2)
   std::string interface;               ///< empty = default egress route interface
   bool pin_to_irq_cpus{true};          ///< pin reactors to steered NIC IRQ CPUs
@@ -36,7 +43,7 @@ struct http_placement_config {
 struct http_pool_plan {
   /// Number of reactors to start (always >= 1).
   std::size_t num_reactors{0};
-  /// Empty when unpinned; otherwise one target CPU per reactor (index-aligned).
+  /// Shared explicit mask, one IRQ CPU per reactor, or empty when unpinned.
   std::vector<int> pin_cpus;
   /// True when `num_reactors` was derived from steered NIC IRQs.
   bool from_irqs{false};
@@ -44,6 +51,7 @@ struct http_pool_plan {
   bool configured{false};
   /// One-line human explanation of the placement decision for startup logging.
   std::string reason;
+  bool shared_mask{false};  ///< every worker uses the entire mask
 };
 
 /// Result of attempting to elevate a pinned reactor thread's scheduling priority.
@@ -58,7 +66,7 @@ struct reactor_priority {
 
 /// Result of applying a pool plan to the calling reactor thread.
 struct reactor_placement {
-  int cpu{-1};  ///< pinned CPU id, or -1 when unpinned
+  int cpu{-1};  ///< single CPU id, or -1 for a mask or no pin
   bool pinned{false};
   /// io-wq affinity for a pinned reactor's ring: the thread's inherited affinity minus every
   /// pinned CPU in the pool (ascending, distinct). Empty means leave io-wq at its default mask.
@@ -132,8 +140,7 @@ struct http_pool_placement {
 [[nodiscard]] reactor_priority raise_reactor_priority() noexcept;
 
 /// Apply `plan` to the calling thread for reactor `reactor_index`:
-/// - Pins to `plan.pin_cpus[reactor_index]` only if it lies within this thread's own inherited
-///   affinity (never widens the thread's cpuset);
+/// - Applies the shared CPU mask or the indexed IRQ pin within the inherited affinity;
 /// - Computes `iowq_cpus = inherited_affinity - unique(plan.pin_cpus)` (sorted, distinct);
 /// - When pinned and `raise_priority` is true, attempts `raise_reactor_priority()`.
 /// Never throws; on partial allocation failure preserves any applied pin and clears `iowq_cpus`

@@ -548,6 +548,16 @@ TEST(HttpOptionsStandaloneTest, request_authorizer_defaults)
   EXPECT_TRUE(passthrough.headers.empty());
 }
 
+TEST(HttpOptionsStandaloneTest, explicit_reactor_count_and_cpu_ids)
+{
+  kx::HttpOptions opts;
+  opts.cpus         = {3, 1};
+  opts.num_reactors = 4;
+  EXPECT_NO_THROW(opts.validate());
+  opts.cpus[0] = -1;
+  EXPECT_THROW(opts.validate(), std::invalid_argument);
+}
+
 TEST(HttpOptionsStandaloneTest, planned_cpus_and_sigv4_match_build_feature)
 {
   kx::HttpOptions opts{};

@@ -943,6 +943,35 @@ TEST(HttpReactorPlacementTest, inherited_affinity_trims_and_empty_intersection_w
 #endif
 }
 
+TEST(HttpReactorPlacementTest, explicit_mask_overrides_irq_pinning_without_sizing_the_pool)
+{
+  FakeHost host;
+  setup_eight_queue_host(host, [](int queue) { return std::to_string(queue); });
+  std::vector<int> const cpus{8, 6, 8};
+  http_placement_config cfg;
+  cfg.interface = "ens5";
+  cfg.cpus      = cpus;
+  for (bool pin : {false, true}) {
+    cfg.pin_to_irq_cpus = pin;
+    std::vector<int> const allowed{4, 6, 8};
+    cfg.num_reactors     = 0;
+    auto const placement = discover_and_plan_http_reactors(cfg, allowed, host.roots());
+    EXPECT_EQ(placement.plan.pin_cpus, (std::vector<int>{8, 6}));
+    EXPECT_TRUE(placement.plan.shared_mask);
+    EXPECT_EQ(placement.plan.num_reactors, 8U);
+    cfg.num_reactors = 4;
+    EXPECT_EQ(discover_and_plan_http_reactors(cfg, allowed, host.roots()).plan.num_reactors, 4U);
+    EXPECT_EQ(planned_http_reactor_cpus(cfg, allowed, host.roots()), (std::vector<int>{6, 8}));
+    std::vector<int> const narrow{4, 6};
+    EXPECT_EQ(planned_http_reactor_cpus(cfg, narrow, host.roots()), (std::vector<int>{6}));
+    std::vector<int> const disjoint{4};
+    EXPECT_THROW((void)planned_http_reactor_cpus(cfg, disjoint, host.roots()),
+                 std::invalid_argument);
+    EXPECT_THROW((void)discover_and_plan_http_reactors(cfg, disjoint, host.roots()),
+                 std::invalid_argument);
+  }
+}
+
 TEST(HttpReactorPlacementTest, end_to_end_discovery_and_planned_http_reactor_cpus)
 {
   FakeHost host;
@@ -1112,6 +1141,10 @@ TEST(HttpReactorPlacementTest, apply_reactor_thread_placement_pins_and_computes_
   EXPECT_TRUE(placed.iowq_cpus.empty());
 
   // Narrow 1-CPU worker affinity matching pin_cpus yields empty iowq_cpus.
+  reset_placement_warnings_for_testing();
+#if KVIKIO_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_WARN
+  ScopedLogCapture capture;
+#endif
   http_pool_plan single_plan;
   single_plan.num_reactors = 1;
   single_plan.pin_cpus     = {mine.front()};
@@ -1120,7 +1153,11 @@ TEST(HttpReactorPlacementTest, apply_reactor_thread_placement_pins_and_computes_
     std::array<int, 1> const one{mine.front()};
     narrowed = set_current_thread_affinity(one);
     placed   = apply_reactor_thread_placement(single_plan, 0, /*raise_priority=*/false);
+    (void)apply_reactor_thread_placement(single_plan, 0, /*raise_priority=*/false);
   }).join();
+#if KVIKIO_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_WARN
+  EXPECT_EQ(capture.count_occurrences("no spare CPUs for io-wq"), 1U);
+#endif
   ASSERT_TRUE(narrowed);
   EXPECT_TRUE(placed.pinned);
   EXPECT_EQ(placed.cpu, mine.front());

@@ -3375,6 +3375,9 @@ void HttpReactor::worker_entry(std::mutex& start_mutex,
   try {
     auto const placement = apply_reactor_thread_placement(
       *_config.plan, _config.reactor_index, _config.options->raise_reactor_priority);
+    if (!_config.options->cpus.empty() && !placement.pinned) {
+      throw std::runtime_error("kvikio: cannot apply HTTP reactor CPU mask");
+    }
     state = std::make_unique<WorkerState>(*this, placement.iowq_cpus);
   } catch (...) {
     std::lock_guard lock{start_mutex};
