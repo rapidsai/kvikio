@@ -68,7 +68,8 @@ class RemoteObjectImpl final : public ObjectImpl {
     std::span<HttpHeader const> object_headers,
     std::shared_ptr<void> stash_owner         = {},
     std::span<std::uint8_t const> stash_bytes = {},
-    std::size_t stash_offset                  = 0);
+    std::size_t stash_offset                  = 0,
+    bool emit_weak_etag_warning               = true);
 
   /// Construct a direct `http(s)://` remote object bound to @p binding.
   [[nodiscard]] static std::shared_ptr<RemoteObjectImpl const> make_direct(
@@ -81,7 +82,8 @@ class RemoteObjectImpl final : public ObjectImpl {
     bool dynamic_url_auth,
     std::shared_ptr<void> stash_owner         = {},
     std::span<std::uint8_t const> stash_bytes = {},
-    std::size_t stash_offset                  = 0);
+    std::size_t stash_offset                  = 0,
+    bool emit_weak_etag_warning               = true);
 
   [[nodiscard]] std::size_t size() const noexcept override { return _size; }
   [[nodiscard]] bool writable() const noexcept override { return false; }

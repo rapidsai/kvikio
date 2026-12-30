@@ -552,6 +552,9 @@ struct HttpReactor::WorkerState {
   std::size_t inflight{0};
   std::size_t control_streak{0};
   std::size_t high_streak{0};
+  std::string last_s3_bucket{};
+  std::size_t upkeep_cursor{0};
+  clock_type::time_point upkeep_retry_after{};
   HttpTransportStats stats{};
 
   WorkerState(HttpReactor& r, std::vector<int> iowq_cpus)
@@ -1184,6 +1187,7 @@ struct HttpReactor::WorkerState {
         auto validated = validate_authorized_s3_request(obj.static_headers(), auth);
         x.url          = std::move(auth.url);
         append_headers_to_exchange(validated.headers, x.headers);
+        if (!obj.s3_ref().bucket.empty()) { last_s3_bucket = obj.s3_ref().bucket; }
       } else {
         if (cfg.authorizer != nullptr) {
           auto auth = authorize([&] {
@@ -1212,13 +1216,16 @@ struct HttpReactor::WorkerState {
     }
   }
 
-  void start_control(std::size_t idx, std::shared_ptr<HttpControlJob> job)
+  bool start_control(std::size_t idx, std::shared_ptr<HttpControlJob> job)
   {
+    bool const is_warm = (job->kind == HttpControlJob::Kind::WARM);
     if (job->canceled.load(std::memory_order_acquire)) {
-      ++stats.failures;
-      job->error = make_canceled_exception("kvikio: HTTP control request canceled");
+      if (!is_warm) {
+        ++stats.failures;
+        job->error = make_canceled_exception("kvikio: HTTP control request canceled");
+      }
       complete_control_job(job);
-      return;
+      return false;
     }
     auto& slot = slots[idx];
     slot.ctl   = job;
@@ -1229,27 +1236,82 @@ struct HttpReactor::WorkerState {
       x.capture_full_etag   = job->capture_full_etag;
       job->fresh_connection = false;
 
-      HttpMethod const http_method =
-        (job->kind == HttpControlJob::Kind::HEAD) ? HttpMethod::HEAD : HttpMethod::GET;
-
       if (job->kind == HttpControlJob::Kind::HEAD) {
         x.method        = method::head;
         x.target        = net::body_target::discard;
         x.accept_status = 200;
+      } else if (job->kind == HttpControlJob::Kind::PROBE) {
+        x.method         = method::get;
+        x.suffix_bytes   = job->probe_bytes;
+        x.target         = net::body_target::buffer;
+        x.buffer_limit   = job->probe_bytes;
+        x.accept_status  = 206;
+        x.require_length = true;
+      } else if (job->kind == HttpControlJob::Kind::LIST) {
+        x.method         = method::get;
+        x.target         = net::body_target::buffer;
+        x.buffer_limit   = std::size_t{256} << 20;
+        x.accept_status  = 200;
+        x.require_length = false;
+      } else if (job->kind == HttpControlJob::Kind::WARM) {
+        x.method         = method::get;
+        x.target         = net::body_target::discard;
+        x.buffer_limit   = 0;
+        x.accept_status  = 0;
+        x.require_length = false;
       } else {
         throw std::logic_error("kvikio: unsupported HTTP control job kind");
       }
 
-      if (job->origin == RemoteObjectImpl::OriginKind::S3) {
+      if (job->kind == HttpControlJob::Kind::LIST || job->kind == HttpControlJob::Kind::WARM) {
+        if (cfg.authorizer == nullptr) {
+          if (is_warm) {
+            release_slot(idx);
+            complete_control_job(job);
+            return false;
+          }
+          throw CredentialError("kvikio: s3:// list request requires HttpOptions::authorizer");
+        }
+        auto auth = authorize([&] {
+          return cfg.authorizer->authorize_list(job->bucket, job->query, presign_ttl(cfg));
+        });
+        if (is_warm) {
+          std::string reason;
+          auto validated = try_validate_authorized_s3_request(job->static_headers, auth, &reason);
+          if (!validated.has_value()) {
+            try {
+              KVIKIO_LOG_WARN("kvikio: skipping S3 warmup/upkeep request for '%s': %s",
+                              job->redacted_path.c_str(),
+                              reason.c_str());
+            } catch (...) {
+            }
+            release_slot(idx);
+            complete_control_job(job);
+            return false;
+          }
+          x.url = std::move(auth.url);
+          append_headers_to_exchange(validated->headers, x.headers);
+        } else {
+          auto validated = validate_authorized_s3_request(job->static_headers, auth);
+          x.url          = std::move(auth.url);
+          append_headers_to_exchange(validated.headers, x.headers);
+        }
+        if (!job->bucket.empty()) { last_s3_bucket = job->bucket; }
+      } else if (job->origin == RemoteObjectImpl::OriginKind::S3) {
         if (cfg.authorizer == nullptr) {
           throw CredentialError("kvikio: s3:// control request requires HttpOptions::authorizer");
         }
+        HttpMethod const http_method =
+          (job->kind == HttpControlJob::Kind::HEAD) ? HttpMethod::HEAD : HttpMethod::GET;
         auto auth = authorize(
           [&] { return cfg.authorizer->authorize(job->s3_ref, http_method, presign_ttl(cfg)); });
         auto validated = validate_authorized_s3_request(job->static_headers, auth);
         x.url          = std::move(auth.url);
         append_headers_to_exchange(validated.headers, x.headers);
+        if (!job->s3_ref.bucket.empty()) { last_s3_bucket = job->s3_ref.bucket; }
       } else {
+        HttpMethod const http_method =
+          (job->kind == HttpControlJob::Kind::HEAD) ? HttpMethod::HEAD : HttpMethod::GET;
         if (cfg.authorizer != nullptr) {
           auto auth = authorize([&] {
             return cfg.authorizer->authorize_url(job->direct_url, http_method, presign_ttl(cfg));
@@ -1266,17 +1328,50 @@ struct HttpReactor::WorkerState {
 
       if (!reactor.is_accepting() || job->canceled.load(std::memory_order_acquire)) {
         release_slot(idx);
-        ++stats.failures;
-        job->error = make_canceled_exception("kvikio: HTTP control request canceled");
+        if (!is_warm) {
+          ++stats.failures;
+          job->error = make_canceled_exception("kvikio: HTTP control request canceled");
+        }
         complete_control_job(job);
-        return;
+        return false;
       }
       transport->submit(idx, std::move(x));
-    } catch (...) {
+      return true;
+    } catch (std::exception const& e) {
+      if (is_warm) {
+        try {
+          auto const safe_msg = redact_urls_in_text(e.what());
+          KVIKIO_LOG_WARN("kvikio: skipping S3 warmup/upkeep request for '%s': %s",
+                          job->redacted_path.c_str(),
+                          safe_msg.c_str());
+          (void)safe_msg;
+        } catch (...) {
+        }
+        release_slot(idx);
+        complete_control_job(job);
+        return false;
+      }
       ++stats.failures;
       job->error = std::current_exception();
       release_slot(idx);
       complete_control_job(job);
+      return false;
+    } catch (...) {
+      if (is_warm) {
+        try {
+          KVIKIO_LOG_WARN("kvikio: skipping S3 warmup/upkeep request for '%s': unknown error",
+                          job->redacted_path.c_str());
+        } catch (...) {
+        }
+        release_slot(idx);
+        complete_control_job(job);
+        return false;
+      }
+      ++stats.failures;
+      job->error = std::current_exception();
+      release_slot(idx);
+      complete_control_job(job);
+      return false;
     }
   }
 
@@ -1718,6 +1813,19 @@ struct HttpReactor::WorkerState {
     if (r.ec || is_retriable_status(r.meta.status)) { std::vector<char>{}.swap(r.body); }
     try {
       auto& job = *w.ctl;
+      if (job.kind == HttpControlJob::Kind::WARM) {
+        if ((r.ec || r.meta.status != 200U) && reactor.is_accepting()) {
+          try {
+            KVIKIO_LOG_WARN("kvikio: S3 warmup/upkeep failed for '%s' (HTTP %u, error %d)",
+                            job.redacted_path.c_str(),
+                            static_cast<unsigned>(r.meta.status),
+                            r.ec.value());
+          } catch (...) {
+          }
+        }
+        complete_control_job(w.ctl);
+        return;
+      }
       if (r.ec == make_error_code(errc::stale_connection) && !job.stale_retried) {
         if (!reactor.is_accepting() || job.canceled.load(std::memory_order_acquire)) {
           ++stats.failures;
@@ -1800,7 +1908,14 @@ struct HttpReactor::WorkerState {
         return;
       }
 
-      bool const ok = !r.ec && (job.kind != HttpControlJob::Kind::HEAD || status == 200U);
+      bool ok = false;
+      if (job.kind == HttpControlJob::Kind::HEAD) {
+        ok = !r.ec && status == 200U;
+      } else if (job.kind == HttpControlJob::Kind::LIST) {
+        ok = !r.ec && status == 200U;
+      } else if (job.kind == HttpControlJob::Kind::PROBE) {
+        ok = !r.ec && (status == 206U || status == 200U || status == 416U);
+      }
       if (ok) {
         if (job.kind == HttpControlJob::Kind::HEAD) { ++stats.heads; }
         ++stats.control_requests;
@@ -1853,6 +1968,134 @@ struct HttpReactor::WorkerState {
            active_control_slots() < std::max<std::size_t>(1U, slots.size() / 2U);
   }
 
+  void maybe_warm() noexcept
+  {
+    std::string bucket;
+    {
+      std::lock_guard lock{reactor._intake_mutex};
+      if (!reactor._warm_requested) { return; }
+      reactor._warm_requested = false;
+      bucket                  = std::move(reactor._warm_bucket);
+      reactor._warm_bucket.clear();
+      if (has_incoming_data_locked()) { return; }
+    }
+    if (bucket.empty() || cfg.authorizer == nullptr || has_retry() || !pending.empty() ||
+        active_high != nullptr || active_low != nullptr || !private_high.empty() ||
+        !private_low.empty()) {
+      return;
+    }
+    try {
+      if (auto const violation = check_s3_static_headers(cfg.default_headers);
+          violation.has_value()) {
+        KVIKIO_LOG_WARN(
+          "kvikio: skipping S3 warmup for 's3://%s/': %s", bucket.c_str(), violation->c_str());
+        return;
+      }
+
+      last_s3_bucket = bucket;
+
+      auto const static_hdrs = merge_headers(cfg.default_headers, {});
+
+      for (std::size_t i = 0; i < slots.size(); ++i) {
+        // Signing the previous warmup may itself have enqueued a read.
+        if (reactor.queued_bytes() != 0U || !reactor.is_accepting()) { break; }
+        if (!slots[i].free() || transport->busy(i) || transport->established(i)) { continue; }
+        try {
+          auto job               = std::make_shared<HttpControlJob>();
+          job->kind              = HttpControlJob::Kind::WARM;
+          job->origin            = RemoteObjectImpl::OriginKind::S3;
+          job->bucket            = bucket;
+          job->query             = "list-type=2&max-keys=0";
+          job->redacted_path     = "s3://" + bucket + "/";
+          job->static_headers    = static_hdrs;
+          job->capture_full_etag = false;
+          if (!start_control(i, std::move(job))) { break; }
+          ++stats.warmups;
+        } catch (...) {
+          break;
+        }
+      }
+    } catch (...) {
+    }
+  }
+
+  // An overdue idle slot must not force zero-time waits when upkeep is suppressed.
+  [[nodiscard]] bool upkeep_eligible() const noexcept
+  {
+    return cfg.upkeep_http1 && cfg.upkeep_interval.count() > 0 && !last_s3_bucket.empty() &&
+           cfg.authorizer != nullptr && !has_retry() && !has_runnable_active_data() &&
+           private_high.empty() && private_low.empty() && reactor.queued_bytes() == 0U &&
+           reactor.is_accepting();
+  }
+
+  void maybe_upkeep() noexcept
+  {
+    if (!upkeep_eligible()) { return; }
+    auto const now = clock_type::now();
+    if (now < upkeep_retry_after) { return; }
+    try {
+      if (auto const violation = check_s3_static_headers(cfg.default_headers);
+          violation.has_value()) {
+        try {
+          KVIKIO_LOG_WARN("kvikio: skipping S3 upkeep_http1 for 's3://%s/': %s",
+                          last_s3_bucket.c_str(),
+                          violation->c_str());
+        } catch (...) {
+        }
+        upkeep_retry_after = now + cfg.upkeep_interval;
+        return;
+      }
+
+      std::size_t const n = slots.size();
+      for (std::size_t step = 0; step < n; ++step) {
+        std::size_t const idx = (upkeep_cursor + step) % n;
+        if (slots[idx].data != nullptr || slots[idx].ctl != nullptr || transport->busy(idx) ||
+            !transport->established(idx)) {
+          continue;
+        }
+        auto const idle_age = now - transport->idle_since(idx);
+        if (idle_age < cfg.upkeep_interval) { continue; }
+
+        upkeep_cursor          = (idx + 1U) % n;
+        auto job               = std::make_shared<HttpControlJob>();
+        job->kind              = HttpControlJob::Kind::WARM;
+        job->origin            = RemoteObjectImpl::OriginKind::S3;
+        job->bucket            = last_s3_bucket;
+        job->query             = "list-type=2&max-keys=0";
+        job->redacted_path     = "s3://" + last_s3_bucket + "/";
+        job->static_headers    = merge_headers(cfg.default_headers, {});
+        job->capture_full_etag = false;
+        if (start_control(idx, std::move(job))) {
+          ++stats.upkeeps;
+        } else {
+          upkeep_retry_after = now + cfg.upkeep_interval;
+        }
+        break;
+      }
+    } catch (...) {
+      upkeep_retry_after = now + cfg.upkeep_interval;
+    }
+  }
+
+  [[nodiscard]] std::chrono::microseconds upkeep_timeout_us() const noexcept
+  {
+    if (!upkeep_eligible()) { return std::chrono::microseconds{-1}; }
+    auto const now = clock_type::now();
+    std::optional<clock_type::time_point> earliest;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      if (slots[i].data != nullptr || slots[i].ctl != nullptr || transport->busy(i) ||
+          !transport->established(i)) {
+        continue;
+      }
+      auto const due = std::max(transport->idle_since(i) + cfg.upkeep_interval, upkeep_retry_after);
+      if (!earliest.has_value() || due < *earliest) { earliest = due; }
+    }
+    if (!earliest.has_value()) { return std::chrono::microseconds{-1}; }
+    if (*earliest <= now) { return std::chrono::microseconds{0}; }
+    return std::max(std::chrono::microseconds{1},
+                    std::chrono::duration_cast<std::chrono::microseconds>(*earliest - now));
+  }
+
   void wait_for_events()
   {
     auto const snapshot      = snapshot_stats();
@@ -1868,7 +2111,7 @@ struct HttpReactor::WorkerState {
         stopped_before_wait = true;
       } else {
         abort_pending = reactor._abort_requested;
-        if (!should_sleep || abort_pending) {
+        if (!should_sleep || abort_pending || reactor._warm_requested) {
           should_sleep = false;
         } else if (free_slot &&
                    (!reactor._control_incoming.empty() || has_incoming_data_locked())) {
@@ -1903,6 +2146,9 @@ struct HttpReactor::WorkerState {
     }
 
     std::chrono::microseconds timeout_us = transport->timeout_us();
+    if (auto const upkeep_us = upkeep_timeout_us(); upkeep_us.count() >= 0) {
+      timeout_us = (timeout_us.count() < 0) ? upkeep_us : std::min(timeout_us, upkeep_us);
+    }
     // Bound EPOLL too, in case the sandbox allows creating but not arming the retry timer.
     if (!retry_heap.empty()) {
       auto const now = clock_type::now();
@@ -2036,8 +2282,10 @@ struct HttpReactor::WorkerState {
     for (auto& s : slots) {
       if (s.data != nullptr) { fail_data(s.data, data_error); }
       if (s.ctl != nullptr) {
-        ++stats.failures;
-        s.ctl->error = control_error;
+        if (s.ctl->kind != HttpControlJob::Kind::WARM) {
+          ++stats.failures;
+          s.ctl->error = control_error;
+        }
         complete_control_job(s.ctl);
         s.ctl.reset();
       }
@@ -2129,6 +2377,8 @@ struct HttpReactor::WorkerState {
         collect_due_retries();
         submit();
         if (!reactor.is_accepting()) { break; }
+        maybe_warm();
+        maybe_upkeep();
 
         if (transport->ring_faulted()) {
           throw std::system_error(transport->ring_fault_error(),
@@ -2218,14 +2468,7 @@ void HttpReactor::worker_entry(std::mutex& start_mutex,
     ~WorkerIdGuard() noexcept { slot.store(std::thread::id{}, std::memory_order_release); }
   } const worker_id_guard{_worker_id};
   _worker_id.store(std::this_thread::get_id(), std::memory_order_release);
-
-  struct WorkerThreadFlagGuard {
-    bool prev{false};
-    WorkerThreadFlagGuard() noexcept : prev{std::exchange(current_thread_in_reactor_worker(), true)}
-    {
-    }
-    ~WorkerThreadFlagGuard() noexcept { current_thread_in_reactor_worker() = prev; }
-  } const worker_flag_guard{};
+  ScopedReactorWorkerMarker const worker_flag_guard{};
 
   if (!_config.thread_name.empty()) {
     char name[16]{};
@@ -2327,6 +2570,17 @@ void HttpReactor::wake_for_abort() noexcept
     wake             = _sleeping;
   }
   if (wake) { write_wakeup(); }
+}
+
+void HttpReactor::warmup(std::string bucket) noexcept
+{
+  {
+    std::lock_guard lock{_intake_mutex};
+    if (!_accepting || _stop_requested) { return; }
+    _warm_bucket    = std::move(bucket);
+    _warm_requested = true;
+  }
+  write_wakeup();
 }
 
 void HttpReactor::request_stop() noexcept

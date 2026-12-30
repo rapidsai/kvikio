@@ -108,16 +108,19 @@ void encode_le32_bytes(std::uint32_t v, std::array<unsigned char, 4>& buf) noexc
 }
 
 [[nodiscard]] std::string normalize_etag_or_warn(std::string raw_etag,
-                                                 std::string const& redacted_path)
+                                                 std::string const& redacted_path,
+                                                 bool emit_warning)
 {
   if (raw_etag.empty()) { return {}; }
   if (is_strong_etag(raw_etag)) { return raw_etag; }
-  try {
-    KVIKIO_LOG_WARN(
-      "kvikio: remote object '%s' has a weak or malformed ETag; disabling etag(), identity(), "
-      "and If-Match validation for this handle",
-      redacted_path.c_str());
-  } catch (...) {
+  if (emit_warning) {
+    try {
+      KVIKIO_LOG_WARN(
+        "kvikio: remote object '%s' has a weak or malformed ETag; disabling etag(), identity(), "
+        "and If-Match validation for this handle",
+        redacted_path.c_str());
+    } catch (...) {
+    }
   }
   (void)redacted_path;
   return {};
@@ -208,7 +211,8 @@ std::shared_ptr<RemoteObjectImpl const> RemoteObjectImpl::make_s3(
   std::span<HttpHeader const> object_headers,
   std::shared_ptr<void> stash_owner,
   std::span<std::uint8_t const> stash_bytes,
-  std::size_t stash_offset)
+  std::size_t stash_offset,
+  bool emit_weak_etag_warning)
 {
   validate_s3_static_headers(default_headers);
   validate_s3_static_headers(object_headers);
@@ -216,7 +220,7 @@ std::shared_ptr<RemoteObjectImpl const> RemoteObjectImpl::make_s3(
   auto canonical_headers = canonicalize_static_headers(default_headers, object_headers);
   auto merged_headers    = merge_headers(default_headers, object_headers);
   auto redacted          = redact_url_for_log(path);
-  auto strong_etag       = normalize_etag_or_warn(std::move(raw_etag), redacted);
+  auto strong_etag = normalize_etag_or_warn(std::move(raw_etag), redacted, emit_weak_etag_warning);
   auto identity =
     compute_remote_identity(size, strong_etag, canonical_headers, /*dynamic_url_auth=*/false);
 
@@ -245,12 +249,13 @@ std::shared_ptr<RemoteObjectImpl const> RemoteObjectImpl::make_direct(
   bool dynamic_url_auth,
   std::shared_ptr<void> stash_owner,
   std::span<std::uint8_t const> stash_bytes,
-  std::size_t stash_offset)
+  std::size_t stash_offset,
+  bool emit_weak_etag_warning)
 {
   auto canonical_headers = canonicalize_static_headers(default_headers, object_headers);
   auto merged_headers    = merge_headers(default_headers, object_headers);
   auto redacted          = redact_url_for_log(path);
-  auto strong_etag       = normalize_etag_or_warn(std::move(raw_etag), redacted);
+  auto strong_etag = normalize_etag_or_warn(std::move(raw_etag), redacted, emit_weak_etag_warning);
   auto identity = compute_remote_identity(size, strong_etag, canonical_headers, dynamic_url_auth);
 
   return std::shared_ptr<RemoteObjectImpl const>(new RemoteObjectImpl{std::move(path),

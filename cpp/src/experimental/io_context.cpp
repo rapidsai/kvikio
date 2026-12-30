@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -286,6 +287,12 @@ bool& current_thread_in_reactor_worker() noexcept
 {
   thread_local bool in_worker{false};
   return in_worker;
+}
+
+bool& current_thread_in_footer_resolve_callback() noexcept
+{
+  thread_local bool in_callback{false};
+  return in_callback;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -721,6 +728,180 @@ SourceRef IoContextImpl::close()
   return SourceRef{_close};
 }
 
+void IoContextImpl::warmup(std::string_view bucket_url) noexcept
+{
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_close == nullptr || _remote_transport == nullptr || !_close->try_enter_submit()) { return; }
+  struct GateGuard {
+    CloseState* gate;
+    ~GateGuard() noexcept { gate->leave_submit(); }
+  } const gate_guard{_close};
+  static_cast<HttpTransport*>(_remote_transport.get())->warmup(bucket_url);
+#else
+  (void)bucket_url;
+#endif
+}
+
+void IoContextImpl::list_objects_paged(std::string_view bucket,
+                                       std::string_view prefix,
+                                       std::size_t page_size,
+                                       std::function<bool(ListObjectsV2Page const&)> const& sink,
+                                       std::optional<std::size_t> max_scanned)
+{
+  if (current_thread_in_reactor_worker()) {
+    throw std::logic_error(
+      "kvikio: list_objects_paged() cannot be called from a reactor worker thread");
+  }
+  if (_close == nullptr || !_close->try_enter_submit()) {
+    throw std::logic_error("kvikio: the IoContext is closed");
+  }
+  struct GateGuard {
+    CloseState* gate;
+    ~GateGuard() noexcept { gate->leave_submit(); }
+  } const gate_guard{_close};
+
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport == nullptr) {
+    throw std::system_error(ENOTSUP,
+                            std::generic_category(),
+                            "kvikio: HTTP/S3 transport is not enabled in this IoContext");
+  }
+  static_cast<HttpTransport*>(_remote_transport.get())
+    ->list_objects_paged(bucket, prefix, page_size, sink, max_scanned);
+#else
+  (void)bucket;
+  (void)prefix;
+  (void)page_size;
+  (void)sink;
+  (void)max_scanned;
+  throw std::system_error(
+    ENOTSUP,
+    std::generic_category(),
+    "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
+}
+
+std::vector<ListEntry> IoContextImpl::list_objects(std::string_view bucket,
+                                                   std::string_view prefix,
+                                                   std::size_t page_size,
+                                                   std::optional<std::size_t> max_keys,
+                                                   std::optional<std::size_t> max_scanned)
+{
+  if (current_thread_in_reactor_worker()) {
+    throw std::logic_error("kvikio: list_objects() cannot be called from a reactor worker thread");
+  }
+  if (_close == nullptr || !_close->try_enter_submit()) {
+    throw std::logic_error("kvikio: the IoContext is closed");
+  }
+  struct GateGuard {
+    CloseState* gate;
+    ~GateGuard() noexcept { gate->leave_submit(); }
+  } const gate_guard{_close};
+
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport == nullptr) {
+    throw std::system_error(ENOTSUP,
+                            std::generic_category(),
+                            "kvikio: HTTP/S3 transport is not enabled in this IoContext");
+  }
+  return static_cast<HttpTransport*>(_remote_transport.get())
+    ->list_objects(bucket, prefix, page_size, max_keys, max_scanned);
+#else
+  (void)bucket;
+  (void)prefix;
+  (void)page_size;
+  (void)max_keys;
+  (void)max_scanned;
+  throw std::system_error(
+    ENOTSUP,
+    std::generic_category(),
+    "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
+}
+
+std::size_t IoContextImpl::list_max_matches() const noexcept
+{
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport != nullptr) {
+    return static_cast<HttpTransport const*>(_remote_transport.get())->list_max_matches();
+  }
+#endif
+  return 0U;
+}
+
+void IoContextImpl::resolve_footer_objects(
+  std::span<std::string const> paths,
+  std::function<void(FooterResolveResult)> const& on_result,
+  std::stop_token stop)
+{
+  if (current_thread_in_footer_resolve_callback()) {
+    throw std::logic_error(
+      "kvikio: resolve_footer_objects() cannot be called re-entrantly from inside an on_result "
+      "callback");
+  }
+  if (current_thread_in_reactor_worker()) {
+    throw std::logic_error(
+      "kvikio: resolve_footer_objects() cannot be called from a reactor worker thread");
+  }
+  if (_close == nullptr || !_close->try_enter_submit()) {
+    throw std::logic_error("kvikio: the IoContext is closed");
+  }
+  struct GateGuard {
+    CloseState* gate;
+    ~GateGuard() noexcept { gate->leave_submit(); }
+  } const gate_guard{_close};
+
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport == nullptr) {
+    throw std::system_error(ENOTSUP,
+                            std::generic_category(),
+                            "kvikio: HTTP/S3 transport is not enabled in this IoContext");
+  }
+  static_cast<HttpTransport*>(_remote_transport.get())
+    ->resolve_footer_objects(_id, paths, on_result, std::move(stop));
+#else
+  (void)paths;
+  (void)on_result;
+  (void)stop;
+  throw std::system_error(
+    ENOTSUP,
+    std::generic_category(),
+    "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
+}
+
+std::size_t IoContextImpl::footer_stash_reserved_bytes() const noexcept
+{
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport != nullptr) {
+    return static_cast<HttpTransport const*>(_remote_transport.get())
+      ->footer_stash_reserved_bytes();
+  }
+#endif
+  return 0U;
+}
+
+std::size_t IoContextImpl::footer_stash_reserved_peak_bytes() const noexcept
+{
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport != nullptr) {
+    return static_cast<HttpTransport const*>(_remote_transport.get())
+      ->footer_stash_reserved_peak_bytes();
+  }
+#endif
+  return 0U;
+}
+
+HttpTransportStats IoContextImpl::http_stats() const noexcept
+{
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (_remote_transport != nullptr) {
+    return static_cast<HttpTransport const*>(_remote_transport.get())->stats();
+  }
+#endif
+  return HttpTransportStats{};
+}
+
 IoContextImpl& IoContextAccess::impl(IoContext& context) { return *context._impl; }
 
 }  // namespace detail
@@ -852,6 +1033,47 @@ DoneSender IoContext::flush(IoObject const& object)
   }
   throw NotImplementedError("kvikio: flushes of the io_uring transport are not implemented yet");
 }
+
+void IoContext::warmup(std::string_view bucket_url) noexcept { _impl->warmup(bucket_url); }
+
+void IoContext::list_objects_paged(std::string_view bucket,
+                                   std::string_view prefix,
+                                   std::size_t page_size,
+                                   std::function<bool(ListObjectsV2Page const&)> const& sink,
+                                   std::optional<std::size_t> max_scanned)
+{
+  _impl->list_objects_paged(bucket, prefix, page_size, sink, max_scanned);
+}
+
+std::vector<ListEntry> IoContext::list_objects(std::string_view bucket,
+                                               std::string_view prefix,
+                                               std::size_t page_size,
+                                               std::optional<std::size_t> max_keys,
+                                               std::optional<std::size_t> max_scanned)
+{
+  return _impl->list_objects(bucket, prefix, page_size, max_keys, max_scanned);
+}
+
+std::size_t IoContext::list_max_matches() const noexcept { return _impl->list_max_matches(); }
+
+void IoContext::resolve_footer_objects(std::span<std::string const> paths,
+                                       std::function<void(FooterResolveResult)> const& on_result,
+                                       std::stop_token stop)
+{
+  _impl->resolve_footer_objects(paths, on_result, std::move(stop));
+}
+
+std::size_t IoContext::footer_stash_reserved_bytes() const noexcept
+{
+  return _impl->footer_stash_reserved_bytes();
+}
+
+std::size_t IoContext::footer_stash_reserved_peak_bytes() const noexcept
+{
+  return _impl->footer_stash_reserved_peak_bytes();
+}
+
+HttpTransportStats IoContext::http_stats() const noexcept { return _impl->http_stats(); }
 
 DoneSender IoContext::close() { return DoneSender{_impl->close()}; }
 

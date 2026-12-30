@@ -43,6 +43,29 @@ struct ScopedReactorWorkerMarker {
   ScopedReactorWorkerMarker& operator=(ScopedReactorWorkerMarker const&) = delete;
 };
 
+/// Thread-local flag set while executing `IoContext::resolve_footer_objects()`'s `on_result`
+/// callback so any nested or cross-context `resolve_footer_objects()` call on the same thread is
+/// rejected synchronously with `std::logic_error` before acquiring any FIFO mutex or ticket.
+[[nodiscard]] bool& current_thread_in_footer_resolve_callback() noexcept;
+
+/// RAII guard marking the active thread as executing a `resolve_footer_objects()` callback.
+struct ScopedFooterResolveCallbackGuard {
+  bool previous{false};
+
+  ScopedFooterResolveCallbackGuard() noexcept
+    : previous{std::exchange(current_thread_in_footer_resolve_callback(), true)}
+  {
+  }
+
+  ~ScopedFooterResolveCallbackGuard() noexcept
+  {
+    current_thread_in_footer_resolve_callback() = previous;
+  }
+
+  ScopedFooterResolveCallbackGuard(ScopedFooterResolveCallbackGuard const&)            = delete;
+  ScopedFooterResolveCallbackGuard& operator=(ScopedFooterResolveCallbackGuard const&) = delete;
+};
+
 /// Notified once by each transport worker thread right before exit.
 class WorkerExitListener {
  public:

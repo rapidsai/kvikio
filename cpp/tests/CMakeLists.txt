@@ -322,6 +322,15 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_asan_tests HTTP_OPTIONS_STANDALONE_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests HTTP_OPTIONS_STANDALONE_TEST)
 
+  kvikio_add_test(
+    NAME HTTP_HEADER_ORDER_TEST NO_GPU SOURCES http/test_http_header_order.cpp
+    http/http_header_order_reverse.cpp
+  )
+  set_tests_properties(HTTP_HEADER_ORDER_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+  add_dependencies(kvikio_experimental_tests HTTP_HEADER_ORDER_TEST)
+  add_dependencies(kvikio_experimental_asan_tests HTTP_HEADER_ORDER_TEST)
+  add_dependencies(kvikio_experimental_exp_only_tests HTTP_HEADER_ORDER_TEST)
+
   if(_kvikio_build_io_uring_support)
     kvikio_add_io_whitebox_test(
       NAME IO_URING_COMPONENTS_TEST NO_GPU SOURCES test_io_uring_components.cpp
@@ -452,6 +461,20 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_HOST_READ_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
     add_dependencies(kvikio_experimental_tests HTTP_HOST_READ_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_HOST_READ_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_CONTROL_PLANE_TEST NO_GPU SOURCES http/test_http_control_plane.cpp
+    )
+    set_tests_properties(HTTP_CONTROL_PLANE_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_CONTROL_PLANE_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CONTROL_PLANE_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_CONTROL_OOM_TEST NO_GPU SOURCES http/test_http_control_oom.cpp
+    )
+    set_tests_properties(HTTP_CONTROL_OOM_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_CONTROL_OOM_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CONTROL_OOM_TEST)
   endif()
 endif()
 

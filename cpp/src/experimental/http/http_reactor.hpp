@@ -56,6 +56,7 @@ struct HttpControlJob {
   std::string bucket{};
   std::string query{};
   std::size_t probe_bytes{0};
+  std::size_t tag{0};
   bool fresh_connection{false};
   bool capture_full_etag{true};
 
@@ -130,6 +131,9 @@ class HttpReactor final {
 
   /// Wake the worker immediately to scan for stopped data requests and canceled control jobs.
   void wake_for_abort() noexcept;
+
+  /// Request asynchronous best-effort warm-up of idle connection slots for @p bucket.
+  void warmup(std::string bucket) noexcept;
 
   /// Stop accepting new work and wake the worker to cancel and drain all in-flight operations.
   void request_stop() noexcept;
@@ -269,6 +273,8 @@ class HttpReactor final {
   IntrusiveNodeQueue _low_incoming{};
   IntrusiveControlQueue _control_incoming{};
   bool _abort_requested{false};
+  bool _warm_requested{false};
+  std::string _warm_bucket{};
   bool _stop_requested{false};
   bool _accepting{true};
   bool _sleeping{false};

@@ -565,11 +565,15 @@ TEST_F(HttpHostReadTest, open_options_and_read_policy_validation)
     open_opts.etag = "\"abc\"";
     EXPECT_THROW((void)ctx.open(url, open_opts), std::invalid_argument);
   }
-  // PARQUET_FOOTER_PROBE alone -> NotImplementedError (Task 6b).
+  // PARQUET_FOOTER_PROBE alone succeeds and retains tail stash bytes.
   {
     kx::OpenOptions open_opts;
     open_opts.open_hint = kx::OpenHint::PARQUET_FOOTER_PROBE;
-    EXPECT_THROW((void)ctx.open(url, open_opts), kx::NotImplementedError);
+    auto const probed   = ctx.open(url, open_opts);
+    EXPECT_EQ(probed.size(), data.size());
+    EXPECT_EQ(probed.retained_bytes(), data.size());
+    EXPECT_TRUE(probed.host_read_is_local(0, data.size()));
+    EXPECT_EQ(ctx.footer_stash_reserved_bytes(), 0U);
   }
   // s3:// without authorizer -> CredentialError.
   {
@@ -603,12 +607,13 @@ TEST_F(HttpHostReadTest, open_options_and_read_policy_validation)
                  std::invalid_argument);
   }
 
-  // Zero-byte slice completes immediately with 0 bytes and 0 GETs.
+  // Zero-byte slice completes immediately with 0 bytes and 0 additional GETs.
   {
-    auto const res = kt::wait_for(ctx.read(obj, kx::ReadSlice{{100, 0}, nullptr}));
+    auto const gets_before = server.get_count();
+    auto const res         = kt::wait_for(ctx.read(obj, kx::ReadSlice{{100, 0}, nullptr}));
     ASSERT_TRUE(res.succeeded()) << res.what();
     EXPECT_EQ(*res.value, 0U);
-    EXPECT_EQ(server.get_count(), 0U);
+    EXPECT_EQ(server.get_count(), gets_before);
   }
 }
 
@@ -1791,6 +1796,39 @@ TEST_F(HttpHostReadTest, truncated_body_does_not_retry_a_changed_version)
   }
 }
 
+TEST_F(HttpHostReadTest, close_preserves_terminal_404_with_pending_body)
+{
+  for (auto const mode : {kx::HttpWaitMode::EPOLL, kx::HttpWaitMode::URING}) {
+    constexpr std::string_view head = "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n\r\n";
+    RawTcpServer server{
+      [head](int fd, std::string const&, std::size_t, std::size_t, std::atomic<bool> const& stop) {
+        RawTcpServer::send_all(fd, head);
+        while (!stop.load()) {
+          std::this_thread::sleep_for(1ms);
+        }
+        return false;
+      }};
+    kx::IoContext ctx{make_remote_only_options(make_loopback_http_options(1, mode))};
+    kx::OpenOptions known;
+    known.known_size = 4096;
+    auto const obj   = ctx.open(server.endpoint() + "/held", known);
+    std::array<char, 128> buffer{};
+    auto op = kt::start(ctx.read(obj, kx::ReadSlice{{0, buffer.size()}, buffer.data()}));
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (ctx.http_stats().recv_scratch_bytes < head.size() &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    bool const received = ctx.http_stats().recv_scratch_bytes == head.size();
+    EXPECT_FALSE(op.done());
+    EXPECT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    ASSERT_TRUE(received);
+    auto const result = op.wait(2s);
+    expect_http_status(result, 404U);
+    EXPECT_EQ(server.requests_seen(), 1U);
+  }
+}
+
 TEST_F(HttpHostReadTest, stalled_412_error_body_fails_immediately_in_one_get)
 {
   // RAII raw TCP server that sends HTTP/1.1 412 with Content-Length: 1 and stalls (never sends
@@ -2210,6 +2248,54 @@ TEST_F(HttpHostReadTest, partial_content_206_mismatched_content_length_and_dupli
     expect_http_errc(res, http::errc::http_bad_message);
     EXPECT_EQ(server.requests_seen(), 1U);
     EXPECT_EQ(collector.count(), 0U);
+  }
+}
+
+TEST_F(HttpHostReadTest, synchronous_signer_failures_yield_to_reactor_polling)
+{
+  struct FailingSigner final : kx::RequestAuthorizer {
+    std::function<void()> before_failure;
+    kx::AuthorizedRequest authorize_url(std::string_view,
+                                        kx::HttpMethod,
+                                        std::chrono::seconds) override
+    {
+      before_failure();
+      throw std::runtime_error("signer failed");
+    }
+  };
+  for (auto mode : {kx::HttpWaitMode::EPOLL, kx::HttpWaitMode::URING}) {
+    auto signer          = std::make_shared<FailingSigner>();
+    auto opts            = make_loopback_http_options(1, mode);
+    opts.max_connections = 2;
+    opts.authorizer      = signer;
+    kx::IoContext ctx{make_remote_only_options(std::move(opts))};
+    kx::OpenOptions known;
+    known.known_size = 1;
+    auto const obj   = ctx.open("http://127.0.0.1:1/fail", known);
+    std::array<std::uint8_t, 96> dst{};
+    auto read = [&](std::size_t i) { return ctx.read(obj, kx::ReadSlice{{0, 1}, &dst[i]}); };
+    std::vector<kt::Started<decltype(read(0))>> pending;
+    std::size_t calls        = 0;
+    std::uint64_t first_pass = 0;
+    std::uint64_t last_pass  = 0;
+    signer->before_failure   = [&] {
+      // Enqueue from the worker so there can be no gap between synchronous rejections.
+      if (++calls == 1) {
+        first_pass = ctx.http_stats().passes;
+        for (std::size_t i = 1; i < dst.size(); ++i) {
+          pending.emplace_back(read(i));
+        }
+      }
+      last_pass = ctx.http_stats().passes;
+    };
+    auto const first = kt::wait_for(read(0));
+    ASSERT_TRUE(first.error);
+    ASSERT_EQ(pending.size(), dst.size() - 1);
+    for (auto& op : pending) {
+      EXPECT_TRUE(op.take().error);
+    }
+    EXPECT_EQ(calls, dst.size());
+    EXPECT_GT(last_pass, first_pass);
   }
 }
 
@@ -3114,6 +3200,352 @@ TEST_F(HttpHostReadTest, stop_before_wait_revokes_staged_send)
     EXPECT_TRUE(res.stopped()) << res.what();
     EXPECT_TRUE(kt::wait_for(ctx.close()).succeeded());
     EXPECT_EQ(server.get_count(), 0U);
+  }
+}
+
+TEST_F(HttpHostReadTest,
+       reused_connection_econnreset_cancel_race_preserves_error_in_both_cqe_orders)
+{
+  auto const data = make_pattern(8 * 1024);
+  kt::loopback_range_server server{data};
+
+  struct HookGuard {
+    ~HookGuard() noexcept
+    {
+      kd::http::set_transport_test_hook_for_testing(nullptr);
+      DualCqeRaceState::active = nullptr;
+    }
+  } const hook_guard;
+
+  DualCqeRaceState state;
+  DualCqeRaceState::active = &state;
+  kd::http::set_transport_test_hook_for_testing(&DualCqeRaceState::transport_hook);
+
+  // 1. Data-plane `read()` on a reused keep-alive connection: both CQE arrival orders preserve
+  //    raw `ECONNRESET` via `set_error`, perform zero retries, and complete exactly once.
+  for (bool const close_context : {false, true}) {
+    for (bool const primary_first : {true, false}) {
+      for (int const primary : {-ECONNRESET, -ETIMEDOUT, 0}) {
+        bool const eof = primary == 0;
+        state.reset(primary_first, primary);
+
+        auto http_opts               = make_loopback_http_options(1, kx::HttpWaitMode::EPOLL);
+        http_opts.max_connections    = 1;
+        http_opts.max_retry_attempts = 4;
+        kx::IoContext ctx{make_remote_only_options(std::move(http_opts))};
+        kx::OpenOptions known;
+        known.known_size = data.size();
+        auto const obj   = ctx.open(server.endpoint() + "/race/data.bin", known);
+
+        // Warm up slot 0 so the raced request runs on a reused keep-alive connection.
+        std::vector<std::uint8_t> warm_buf(1024, 0U);
+        auto const warm_res =
+          kt::wait_for(ctx.read(obj, kx::ReadSlice{{0, warm_buf.size()}, warm_buf.data()}));
+        ASSERT_TRUE(warm_res.succeeded()) << warm_res.what();
+        auto const gets_before = server.get_count();
+
+        // Arm deterministic dual-CQE race on the reused connection.
+        state.swallow_enabled.store(true, std::memory_order_release);
+
+        struct CountingRecv {
+          using receiver_concept = stdexec::receiver_t;
+
+          struct Shared {
+            stdexec::inplace_stop_source stop_src;
+            std::mutex mu;
+            std::condition_variable cv;
+            std::atomic<int> values{0};
+            std::atomic<int> errors{0};
+            std::atomic<int> stops{0};
+            std::exception_ptr err;
+            bool done{false};
+          };
+
+          struct Env {
+            stdexec::inplace_stop_source* src;
+            auto query(stdexec::get_stop_token_t) const noexcept { return src->get_token(); }
+          };
+
+          Shared* shared;
+
+          [[nodiscard]] Env get_env() const noexcept { return Env{&shared->stop_src}; }
+
+          void set_value(std::size_t) && noexcept
+          {
+            shared->values.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lock{shared->mu};
+            shared->done = true;
+            shared->cv.notify_all();
+          }
+
+          void set_error(std::exception_ptr e) && noexcept
+          {
+            shared->errors.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lock{shared->mu};
+            shared->err  = std::move(e);
+            shared->done = true;
+            shared->cv.notify_all();
+          }
+
+          void set_stopped() && noexcept
+          {
+            shared->stops.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lock{shared->mu};
+            shared->done = true;
+            shared->cv.notify_all();
+          }
+        };
+
+        CountingRecv::Shared shared;
+        std::vector<std::uint8_t> out(1024, 0U);
+        auto op = stdexec::connect(ctx.read(obj, kx::ReadSlice{{0, out.size()}, out.data()}),
+                                   CountingRecv{&shared});
+        stdexec::start(op);
+
+        {
+          std::unique_lock lock{state.mu};
+          EXPECT_TRUE(state.cv.wait_for(lock, 5000ms, [&] { return state.primary_submitted; }));
+        }
+        EXPECT_TRUE(state.observed_reused.load(std::memory_order_acquire));
+        if (close_context) {
+          EXPECT_TRUE(kt::wait_for(ctx.close()).succeeded());
+        } else {
+          shared.stop_src.request_stop();
+        }
+
+        {
+          std::unique_lock lock{shared.mu};
+          if (!shared.cv.wait_for(lock, 5000ms, [&] { return shared.done; })) {
+            // Drain any swallowed primary/cancel pair before destroying borrowed state.
+            lock.unlock();
+            (void)kt::wait_for(ctx.close());
+            FAIL() << "timed out waiting for synthetic CQEs";
+          }
+        }
+
+        EXPECT_TRUE(state.dispatched.load(std::memory_order_acquire));
+        EXPECT_EQ(shared.values.load(), 0);
+        EXPECT_EQ(shared.stops.load(), eof ? 1 : 0);
+        EXPECT_EQ(shared.errors.load(), eof ? 0 : 1);
+        if (eof) {
+          EXPECT_TRUE(state.advanced);
+        } else {
+          ASSERT_NE(shared.err, nullptr);
+          EXPECT_EQ(error_code_of(shared.err), std::error_code(-primary, std::system_category()));
+        }
+        EXPECT_EQ(server.get_count(), gets_before);
+        auto const st = get_http_stats(ctx);
+        EXPECT_EQ(st.retries, 0U);
+        EXPECT_EQ(st.stale_retries, 0U);
+      }
+    }
+  }
+
+  // 2. Control-plane `resolve_footer_objects()` (HEAD via `footer_probe_bytes == 0`) on a reused
+  //    connection: both CQE arrival orders preserve raw `ECONNRESET` over stop_token cancellation.
+  for (bool const close_context : {false, true}) {
+    for (bool const primary_first : {true, false}) {
+      for (int const primary : {-ECONNRESET, -ETIMEDOUT, 0}) {
+        bool const eof = primary == 0;
+        state.reset(primary_first, primary);
+
+        auto http_opts               = make_loopback_http_options(1, kx::HttpWaitMode::EPOLL);
+        http_opts.max_connections    = 1;
+        http_opts.max_retry_attempts = 4;
+        http_opts.footer_probe_bytes = 0;
+        kx::IoContext ctx{make_remote_only_options(std::move(http_opts))};
+
+        // Establish keep-alive connection on slot 0 via a normal HEAD open.
+        auto const warm_obj = ctx.open(server.endpoint() + "/race/ctl-warm.bin");
+        ASSERT_EQ(warm_obj.size(), data.size());
+
+        state.swallow_enabled.store(true, std::memory_order_release);
+        std::stop_source stop_src;
+        std::atomic<int> callbacks{0};
+        std::exception_ptr ctl_err;
+        std::array<std::string, 1> paths{server.endpoint() + "/race/ctl-race.bin"};
+
+        std::jthread stopper{[&] {
+          std::unique_lock lock{state.mu};
+          EXPECT_TRUE(state.cv.wait_for(lock, 5000ms, [&] { return state.primary_submitted; }));
+          lock.unlock();
+          if (close_context) {
+            EXPECT_TRUE(kt::wait_for(ctx.close()).succeeded());
+          } else {
+            stop_src.request_stop();
+          }
+        }};
+
+        ctx.resolve_footer_objects(
+          paths,
+          [&](kx::FooterResolveResult res) {
+            callbacks.fetch_add(1, std::memory_order_relaxed);
+            ctl_err = std::move(res.error);
+          },
+          stop_src.get_token());
+        stopper.join();
+
+        EXPECT_TRUE(state.observed_reused.load(std::memory_order_acquire));
+        EXPECT_TRUE(state.dispatched.load(std::memory_order_acquire));
+        EXPECT_EQ(callbacks.load(), 1);
+        ASSERT_NE(ctl_err, nullptr);
+        if (eof) {
+          EXPECT_TRUE(state.advanced);
+          EXPECT_EQ(error_code_of(ctl_err), std::make_error_code(std::errc::operation_canceled));
+        } else {
+          EXPECT_EQ(error_code_of(ctl_err), std::error_code(-primary, std::system_category()));
+        }
+        auto const st = get_http_stats(ctx);
+        EXPECT_EQ(st.retries, 0U);
+        EXPECT_EQ(st.stale_retries, 0U);
+      }
+    }
+  }
+}
+
+TEST_F(HttpHostReadTest, reused_connection_late_stop_preserves_econnreset_and_cancels_pure_stale)
+{
+  auto const data = make_pattern(8 * 1024);
+  kt::loopback_range_server server{data};
+
+  struct HookGuard {
+    ~HookGuard() noexcept
+    {
+      kd::http::set_transport_test_hook_for_testing(nullptr);
+      LateStopRaceState::active = nullptr;
+    }
+  } const hook_guard;
+
+  LateStopRaceState state;
+  LateStopRaceState::active = &state;
+  kd::http::set_transport_test_hook_for_testing(&LateStopRaceState::transport_hook);
+
+  // 1. Data-plane read():
+  //    (a) -ECONNRESET + late stop_token -> raw ECONNRESET, 0 retries, 0 stale_retries
+  //    (b) -ECONNRESET + late ctx.close() -> raw ECONNRESET, 0 retries, 0 stale_retries
+  //    (c) 0 (pure EOF stale) + late stop_token -> STOPPED
+  //    (d) -ECANCELED + late stop_token -> STOPPED
+  //    (e) -ECONNRESET without stop -> 1x free stale retry and succeeds!
+  //    (f) -ENOMEM without stop -> original error without retry
+  //    (g) -ETIMEDOUT from the socket, not the local watchdog, survives late stop.
+  struct DataCase {
+    int cqe_res;
+    bool stop_token;
+    bool close_ctx;
+    bool expect_os_error;
+    bool expect_stopped;
+    bool expect_success;
+  };
+  for (auto const tc : std::array<DataCase, 7>{{
+         {-ECONNRESET, true, false, true, false, false},
+         {-ECONNRESET, false, true, true, false, false},
+         {0, true, false, false, true, false},
+         {-ECANCELED, true, false, false, true, false},
+         {-ECONNRESET, false, false, false, false, true},
+         {-ENOMEM, false, false, true, false, false},
+         {-ETIMEDOUT, true, false, true, false, false},
+       }}) {
+    state.armed.store(false, std::memory_order_release);
+    state.dispatched.store(false, std::memory_order_release);
+    state.observed_reused.store(false, std::memory_order_release);
+    state.inject_result.store(tc.cqe_res, std::memory_order_release);
+    state.on_dispatched = nullptr;
+
+    auto http_opts               = make_loopback_http_options(1, kx::HttpWaitMode::EPOLL);
+    http_opts.max_connections    = 1;
+    http_opts.max_retry_attempts = 4;
+    kx::IoContext ctx{make_remote_only_options(std::move(http_opts))};
+    kx::OpenOptions known;
+    known.known_size = data.size();
+    auto const obj   = ctx.open(server.endpoint() + "/late-stop/data.bin", known);
+
+    std::vector<std::uint8_t> warm_buf(1024, 0U);
+    ASSERT_TRUE(kt::wait_for(ctx.read(obj, kx::ReadSlice{{0, warm_buf.size()}, warm_buf.data()}))
+                  .succeeded());
+
+    stdexec::inplace_stop_source stop_src;
+    std::optional<kt::Started<decltype(ctx.close())>> closer;
+    if (tc.close_ctx) {
+      // Initiate asynchronously inside the hook. Only the test thread may wait.
+      state.on_dispatched = [&] { closer.emplace(ctx.close()); };
+    } else if (tc.stop_token) {
+      state.on_dispatched = [&] { stop_src.request_stop(); };
+    }
+
+    state.armed.store(true, std::memory_order_release);
+    std::vector<std::uint8_t> out(1024, 0U);
+    auto const res = kt::wait_for_with_stop(
+      ctx.read(obj, kx::ReadSlice{{0, out.size()}, out.data()}), stop_src.get_token(), 5s);
+    if (tc.close_ctx) {
+      ASSERT_TRUE(closer.has_value());
+      EXPECT_TRUE(closer->wait(5s).succeeded());
+    }
+
+    EXPECT_TRUE(state.observed_reused.load(std::memory_order_acquire));
+    EXPECT_TRUE(state.dispatched.load(std::memory_order_acquire));
+    auto const st = get_http_stats(ctx);
+    if (tc.expect_os_error) {
+      ASSERT_TRUE(is_error(res)) << res.what();
+      EXPECT_EQ(error_code_of(res.error), std::error_code(-tc.cqe_res, std::system_category()));
+      EXPECT_EQ(st.retries, 0U);
+      EXPECT_EQ(st.stale_retries, 0U);
+    } else if (tc.expect_stopped) {
+      EXPECT_TRUE(res.stopped()) << res.what();
+      EXPECT_EQ(st.retries, 0U);
+      EXPECT_EQ(st.stale_retries, 0U);
+    } else if (tc.expect_success) {
+      ASSERT_TRUE(res.succeeded()) << res.what();
+      EXPECT_EQ(st.stale_retries, 1U);
+    }
+  }
+
+  // 2. Control-plane resolve_footer_objects() (HEAD):
+  //    -ECONNRESET + late stop_token -> raw ECONNRESET; 0 (EOF stale) + late stop_token ->
+  //    canceled.
+  for (int const cqe_res : {-ECONNRESET, 0, -ECANCELED, -ENOMEM, -ETIMEDOUT}) {
+    state.armed.store(false, std::memory_order_release);
+    state.dispatched.store(false, std::memory_order_release);
+    state.observed_reused.store(false, std::memory_order_release);
+    state.inject_result.store(cqe_res, std::memory_order_release);
+
+    auto http_opts               = make_loopback_http_options(1, kx::HttpWaitMode::EPOLL);
+    http_opts.max_connections    = 1;
+    http_opts.max_retry_attempts = 4;
+    http_opts.footer_probe_bytes = 0;
+    kx::IoContext ctx{make_remote_only_options(std::move(http_opts))};
+    auto const warm = ctx.open(server.endpoint() + "/late-stop/ctl-warm.bin");
+    ASSERT_EQ(warm.size(), data.size());
+
+    std::stop_source stop_src;
+    state.on_dispatched = nullptr;
+    if (cqe_res != -ENOMEM) {
+      state.on_dispatched = [&] { stop_src.request_stop(); };
+    }
+    state.armed.store(true, std::memory_order_release);
+
+    std::array<std::string, 1> paths{server.endpoint() + "/late-stop/ctl-race.bin"};
+    std::size_t callbacks = 0;
+    std::exception_ptr ctl_err;
+    ctx.resolve_footer_objects(
+      paths,
+      [&](kx::FooterResolveResult res) {
+        ++callbacks;
+        ctl_err = std::move(res.error);
+      },
+      stop_src.get_token());
+
+    EXPECT_TRUE(state.observed_reused.load(std::memory_order_acquire));
+    EXPECT_TRUE(state.dispatched.load(std::memory_order_acquire));
+    EXPECT_EQ(callbacks, 1U);
+    ASSERT_NE(ctl_err, nullptr);
+    if (cqe_res == -ECONNRESET || cqe_res == -ENOMEM || cqe_res == -ETIMEDOUT) {
+      EXPECT_EQ(error_code_of(ctl_err), std::error_code(-cqe_res, std::system_category()));
+    } else {
+      EXPECT_EQ(error_code_of(ctl_err), std::make_error_code(std::errc::operation_canceled));
+    }
+    auto const st = get_http_stats(ctx);
+    EXPECT_EQ(st.retries, 0U);
+    EXPECT_EQ(st.stale_retries, 0U);
   }
 }
 

@@ -7,11 +7,15 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <variant>
@@ -63,8 +67,11 @@
  * Current capability matrix (experimental — names and signatures may change):
  * - Implemented: local `io_uring` read-only `open()`, host, pure-device, and dual-target
  *   `read()`/`batch_read()` (`DirectIoPolicy::AUTO` only; use `IoUringOptions::use_direct_io =
- *   false` for buffered reads), remote HTTP/1.1 + S3 `io_uring` host `open()`/`read()`/
- *   `batch_read()` (when built with `KvikIO_IO_URING_HTTP_SUPPORT`), dual-channel local + remote
+ *   false` for buffered reads), remote HTTP/1.1 + S3 `io_uring` host `open()` (including
+ *   `OpenHint::PARQUET_FOOTER_PROBE` and zero-network worker-served footer stash),
+ *   `read()`/`batch_read()`, control-plane `resolve_footer_objects()`, `list_objects_paged()`,
+ *   `list_objects()`, `list_max_matches()`, `warmup()`, `footer_stash_reserved*_bytes()`, and
+ *   `http_stats()` (when built with `KvikIO_IO_URING_HTTP_SUPPORT`), dual-channel local + remote
  *   routing, `supports()`, `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback,
  *   `stop_token`, `close()`, `HostStagingOptions` pools, `reactor_groups` placement/routing, and
  *   lazy `start()` device and stream resolution.
@@ -255,6 +262,24 @@ class KVIKIO_EXPORT IoObject {
 };
 
 /**
+ * @brief One per-entry outcome delivered to `IoContext::resolve_footer_objects()`'s callback.
+ *
+ * Separates the long-lived handle `object` (always stashless: `retained_bytes() == 0`) from the
+ * short-lived tail-probe payload lease `owner`/`footer` so dropping `owner` immediately returns
+ * its reservation to the batch stash budget while keeping `object` valid. An already-delivered
+ * `owner` lease keeps `footer` readable even after `IoContext::close()` or `~IoContext()`.
+ */
+struct FooterResolveResult {
+  std::size_t index{0};                      ///< 0-based index in the caller's `paths` span
+  std::string path{};                        ///< Original path string from `paths[index]`
+  IoObject object{};                         ///< Opened handle (always stashless on success)
+  std::shared_ptr<std::byte const> owner{};  ///< Stash-budget lease (may outlive `IoContext`)
+  std::span<std::byte const> footer{};       ///< Tail bytes in `owner` (empty on HEAD / error)
+  std::size_t window_lo{0};                  ///< Object byte offset of `footer[0]`
+  std::exception_ptr error{};                ///< Non-null when this entry failed or was canceled
+};
+
+/**
  * @brief Context for the low-level asynchronous I/O API.
  *
  * Owns its transport resources (threads, rings, host staging). Thread-safe across concurrent calls;
@@ -323,7 +348,7 @@ class KVIKIO_EXPORT IoContext {
    * paths are not percent-decoded; `file:` URIs require an absolute path, empty or `localhost`
    * authority, and percent-encoding for characters outside RFC 3986 path grammar. Remote opens
    * validate URI/options and either construct 0-RTT (when `OpenOptions::known_size` is set) or
-   * issue a network `HEAD` request.
+   * issue a network `HEAD` or a suffix GET for `OpenHint::PARQUET_FOOTER_PROBE`.
    *
    * @throws std::logic_error if the context is closed or a blocking remote `open()` is called from
    * a reactor worker thread.
@@ -382,6 +407,88 @@ class KVIKIO_EXPORT IoContext {
 
   /// Make every write completed before `start()` durable (`fdatasync`).
   [[nodiscard]] DoneSender flush(IoObject const& object);
+
+  /**
+   * @brief Best-effort asynchronous TCP/TLS connection warm-up for an S3 bucket.
+   *
+   * Accepts `s3://bucket`, `s3://bucket/`, or `s3://bucket/key` and dispatches non-blocking 0-key
+   * `ListObjectsV2` requests across idle HTTP reactor slots, throttled per bucket by
+   * `HttpOptions::conn_max_age` (falling back to 60 s when `conn_max_age == 0`). Silent no-op for
+   * non-`s3://` URLs, disabled/unbuilt HTTP transports, or closed contexts; never throws.
+   */
+  void warmup(std::string_view bucket_url) noexcept;
+
+  /**
+   * @brief Stream S3 `ListObjectsV2` pages under @p bucket / @p prefix to @p sink.
+   *
+   * Clamps `page_size` to `[1, 1000]` (`0 -> 1000`), validates continuation tokens against missing
+   * or cyclic pagination, and throws if `max_scanned` (default `HttpOptions::list_max_scanned`) is
+   * exceeded rather than truncating silently. Stops early when @p sink returns `false`.
+   * The sink runs on the calling thread. It may start `close()` asynchronously, but must not
+   * wait for it or destroy the context because close waits for this call to return.
+   *
+   * @throws std::logic_error if the context is closed or called from any reactor worker thread.
+   * @throws std::system_error with `ENOTSUP` if HTTP transport is disabled or not built, or HTTP /
+   * transport status errors.
+   * @throws std::invalid_argument for empty `bucket`, empty `sink`, `max_scanned == 0`, or S3
+   * static-header policy violations.
+   * @throws CredentialError if `HttpOptions::authorizer` is null or rejects `authorize_list()`.
+   */
+  void list_objects_paged(std::string_view bucket,
+                          std::string_view prefix,
+                          std::size_t page_size,
+                          std::function<bool(ListObjectsV2Page const&)> const& sink,
+                          std::optional<std::size_t> max_scanned = std::nullopt);
+
+  /**
+   * @brief Collect all S3 `ListObjectsV2` entries under @p bucket / @p prefix up to @p max_keys.
+   *
+   * Fails closed if the listing exceeds @p max_keys (default `HttpOptions::list_max_matches`) or
+   * @p max_scanned (default `HttpOptions::list_max_scanned`).
+   */
+  [[nodiscard]] std::vector<ListEntry> list_objects(
+    std::string_view bucket,
+    std::string_view prefix,
+    std::size_t page_size                  = 1000,
+    std::optional<std::size_t> max_keys    = std::nullopt,
+    std::optional<std::size_t> max_scanned = std::nullopt);
+
+  /// Configured `HttpOptions::list_max_matches` cap, or `0` when HTTP transport is disabled.
+  [[nodiscard]] std::size_t list_max_matches() const noexcept;
+
+  /**
+   * @brief Concurrently probe Parquet footers for a batch of remote paths and stream results.
+   *
+   * Serializes batches per context in FIFO order, bounds concurrent probes by
+   * `HttpOptions::footer_resolve_max_inflight` and retained tail bytes by
+   * `HttpOptions::footer_resolve_stash_budget`, and invokes @p on_result serially on the calling
+   * thread in completion order exactly once per path. Supports both `s3://` and `http(s)://` URLs
+   * with per-entry isolation for malformed paths or S3 static-header violations. Observes both
+   * @p stop and `IoContext::close()`. Release delivered owners as you consume them. Retaining
+   * all owners until this call returns can block admission of the next probe indefinitely.
+   * The callback may start `close()` asynchronously, but must not wait for it or destroy the
+   * context because close waits for this call to return.
+   *
+   * @throws std::logic_error if the context is closed, called from any reactor worker thread, or
+   * called re-entrantly from inside any `resolve_footer_objects()` `on_result` callback.
+   * @throws std::system_error with `ENOTSUP` if HTTP transport is disabled or not built.
+   * @throws std::invalid_argument for empty `paths`, empty `on_result`, disabled batching
+   * (`footer_resolve_max_inflight == 0`), or `footer_resolve_stash_budget < footer_probe_bytes`.
+   */
+  void resolve_footer_objects(std::span<std::string const> paths,
+                              std::function<void(FooterResolveResult)> const& on_result,
+                              std::stop_token stop = {});
+
+  /// Bytes currently reserved in the batch footer-resolve stash budget (`0` when HTTP is disabled).
+  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept;
+
+  /// High-water mark of bytes reserved in the batch footer-resolve stash budget (`0` when HTTP is
+  /// disabled).
+  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept;
+
+  /// Cumulative HTTP transport statistics aggregated across all HTTP reactors (zeroed when HTTP
+  /// transport is disabled or not built).
+  [[nodiscard]] HttpTransportStats http_stats() const noexcept;
 
   /**
    * @brief Stop accepting new requests, cancel unstarted work, and drain accepted in-flight I/O.

@@ -5,12 +5,18 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stop_token>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <kvikio/experimental/detail/async.hpp>
+#include <kvikio/experimental/http_options.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #include <kvikio/experimental/io_types.hpp>
 
@@ -25,6 +31,12 @@ class IoContextImpl {
  public:
   IoContextImpl(IoContextOptions options, CudaFaultCallback on_cuda_fault);
   ~IoContextImpl();
+
+  [[nodiscard]] static IoObject make_object(std::shared_ptr<ObjectImpl const> impl,
+                                            std::uint64_t owner_id) noexcept
+  {
+    return IoObject{std::move(impl), owner_id};
+  }
 
   [[nodiscard]] TransportKind transport_kind() const noexcept { return _transport_kind; }
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept
@@ -42,6 +54,26 @@ class IoContextImpl {
                                       ReadOptions const& options,
                                       ReadyChunkCallback on_chunk_ready = {});
   [[nodiscard]] SourceRef close();
+
+  void warmup(std::string_view bucket_url) noexcept;
+  void list_objects_paged(std::string_view bucket,
+                          std::string_view prefix,
+                          std::size_t page_size,
+                          std::function<bool(ListObjectsV2Page const&)> const& sink,
+                          std::optional<std::size_t> max_scanned = std::nullopt);
+  [[nodiscard]] std::vector<ListEntry> list_objects(
+    std::string_view bucket,
+    std::string_view prefix,
+    std::size_t page_size                  = 1000,
+    std::optional<std::size_t> max_keys    = std::nullopt,
+    std::optional<std::size_t> max_scanned = std::nullopt);
+  [[nodiscard]] std::size_t list_max_matches() const noexcept;
+  void resolve_footer_objects(std::span<std::string const> paths,
+                              std::function<void(FooterResolveResult)> const& on_result,
+                              std::stop_token stop = {});
+  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept;
+  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept;
+  [[nodiscard]] HttpTransportStats http_stats() const noexcept;
 
   [[nodiscard]] std::shared_ptr<ObjectImpl const> const& object_of(IoObject const& object) const;
   [[nodiscard]] Transport& transport_for(ObjectImpl const& impl) const;

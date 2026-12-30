@@ -31,6 +31,7 @@
 #include <cstring>
 #include <ctime>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -208,6 +209,14 @@ struct range_fault_policy {
   /// Failed GETs advertise a 64-byte error body, send 5 bytes, then close.
   bool truncate_error_body{false};
   std::optional<std::string> content_range;
+  /// Optional second `Content-Range` header appended on 206 responses (for conflict tests).
+  std::optional<std::string> second_content_range;
+  /// Send `ListObjectsV2` responses using `Transfer-Encoding: chunked`.
+  bool chunked_list{false};
+  /// Optional dynamic XML generator for `ListObjectsV2` (receives full HTTP request target).
+  std::function<std::string(std::string const& target)> custom_list_xml{};
+  /// Optional HTTP status override for `ListObjectsV2` (0 = 200 OK).
+  int list_fail_status{0};
   response_body_policy body;
 };
 
@@ -220,12 +229,13 @@ struct scripted_response {
   /// Zero selects the server's normal successful response for this method.
   int status{0};
   std::chrono::milliseconds delay{0};
-  std::optional<std::string> etag;
-  std::optional<std::string> retry_after;
+  std::optional<std::string> etag{};
+  std::optional<std::string> retry_after{};
   bool malformed_content_range{false};
   std::uint8_t body_xor{0};
-  std::optional<std::string> content_range;
-  std::optional<response_body_policy> body;
+  std::optional<std::string> content_range{};
+  std::optional<std::string> second_content_range{};
+  std::optional<response_body_policy> body{};
   bool ignore_range{false};
   bool chunked_transfer_encoding{false};
   std::size_t trailing_garbage{0};
@@ -346,6 +356,12 @@ class loopback_range_server {
   {
     std::scoped_lock lock{_put_records_mutex};
     return _put_records;
+  }
+
+  [[nodiscard]] std::vector<std::string> list_targets() const
+  {
+    std::scoped_lock lock{_list_records_mutex};
+    return _list_targets;
   }
 
   explicit loopback_range_server(std::vector<std::uint8_t> object,
@@ -786,7 +802,7 @@ class loopback_range_server {
       auto const scripted = scripted_step(key, false, key_idx);
       delay_response(scripted);
       send_interim_headers(conn, _fault.interim_head_etag, {}, _fault.interim_head_retry_after);
-      bool const scripted_failure = scripted && scripted->status >= 400;
+      bool const scripted_failure = scripted && scripted->status >= 300;
       bool const policy_failure =
         !scripted && (_fault.fail_all_heads || head_idx < _fault.fail_first_heads);
       if (scripted_failure || policy_failure) {
@@ -810,15 +826,30 @@ class loopback_range_server {
 
     if (is_list) {
       if (!pause_response(_fault.response_delay)) { return true; }
+      auto const target = request_target(request);
+      {
+        std::scoped_lock lock{_list_records_mutex};
+        _list_targets.push_back(target);
+      }
       _list_count.fetch_add(1, std::memory_order_relaxed);
-      auto const body = list_xml();
+      if (_fault.list_fail_status >= 300) {
+        std::string response =
+          "HTTP/1.1 " + std::to_string(_fault.list_fail_status) + " Error\r\nContent-Length: 0";
+        append_connection_header(response, close_connection);
+        response += "\r\n\r\n";
+        send_all(conn, response);
+        return close_connection;
+      }
+      auto const body = _fault.custom_list_xml ? _fault.custom_list_xml(target) : list_xml();
       std::string response =
         "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: " +
         std::to_string(body.size());
       append_connection_header(response, close_connection);
       response += "\r\n\r\n";
-      bool const sent = send_response(
-        conn, response, {reinterpret_cast<std::uint8_t const*>(body.data()), body.size()}, {});
+      std::span<std::uint8_t const> const body_span{
+        reinterpret_cast<std::uint8_t const*>(body.data()), body.size()};
+      bool const sent = _fault.chunked_list ? send_chunked(conn, response, body_span, 0, 32)
+                                            : send_response(conn, response, body_span, {});
       return close_connection || !sent;
     }
 
@@ -866,7 +897,7 @@ class loopback_range_server {
                          _fault.interim_get_etag,
                          _fault.interim_get_content_range,
                          _fault.interim_get_retry_after);
-    bool const scripted_failure = scripted && scripted->status >= 400;
+    bool const scripted_failure = scripted && scripted->status >= 300;
     bool const policy_failure =
       !scripted && (_fault.fail_all_gets || get_idx < _fault.fail_first_gets);
     if (scripted_failure || policy_failure) {
@@ -923,6 +954,10 @@ class loopback_range_server {
           response += "\r\nContent-Range: bytes " + std::to_string(start) + "-" +
                       std::to_string(end) + "/" + std::to_string(_object.size());
         }
+        auto const& second_cr = scripted && scripted->second_content_range
+                                  ? scripted->second_content_range
+                                  : _fault.second_content_range;
+        if (second_cr) { response += "\r\nContent-Range: " + *second_cr; }
         append_etag_header(response, response_etag(scripted, _fault.successful_get_etag));
       }
       append_connection_header(response, close_connection);
@@ -1293,6 +1328,8 @@ class loopback_range_server {
   std::vector<get_record> _get_records;
   mutable std::mutex _put_records_mutex;
   std::vector<put_record> _put_records;
+  mutable std::mutex _list_records_mutex;
+  std::vector<std::string> _list_targets;
   std::thread _thread;
   std::mutex _workers_mutex;
   std::vector<int> _client_fds;
