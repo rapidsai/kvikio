@@ -316,17 +316,29 @@ TEST_F(IoContextTest, open_accepts_file_scheme_paths)
     expect_invalid("file://" + dir_prefix + name);
   }
 
-  // Remote URI schemes (including underscore-separated internal schemes) must fail with
-  // NotImplementedError instead of falling through to ENOENT.
-  for (auto const* uri : {"s3://bucket/key.parquet",
-                          "rdma_s3://bucket/key.parquet",
-                          "https://example.com/file.bin",
-                          "http://example.com/file.bin",
+  // HTTP/S3 URI schemes fail with ENOTSUP on a local-only IoContext (remote channel not
+  // configured), while unimplemented schemes still fail with NotImplementedError rather than
+  // falling through to ENOENT.
+  for (auto const* uri :
+       {"s3://bucket/key.parquet", "https://example.com/file.bin", "http://example.com/file.bin"}) {
+    EXPECT_TRUE(
+      kvikio::test::throws_system_error([&] { (void)context.open(uri); }, std::errc::not_supported))
+      << uri;
+  }
+  for (auto const* uri : {"rdma_s3://bucket/key.parquet",
                           "gs://bucket/object",
                           "az://container/blob",
                           "hdfs://namenode/path"}) {
     EXPECT_THROW((void)context.open(uri), kx::NotImplementedError) << uri;
   }
+
+  EXPECT_TRUE(context.supports("/tmp/example.bin"));
+  EXPECT_TRUE(context.supports("file:///tmp/example.bin"));
+  EXPECT_FALSE(context.supports("http://example.com/file.bin"));
+  EXPECT_FALSE(context.supports("https://example.com/file.bin"));
+  EXPECT_FALSE(context.supports("s3://bucket/key.parquet"));
+  EXPECT_FALSE(context.supports("gs://bucket/object"));
+  EXPECT_FALSE(context.supports("rdma_s3://bucket/key.parquet"));
 }
 
 TEST_F(IoContextTest, open_keeps_the_errno_of_a_missing_file_and_rejects_non_regular_files)
@@ -2366,6 +2378,77 @@ TEST_F(IoContextTest, reactor_group_cpu_affinity_respects_inherited_mask_and_rej
     EXPECT_FALSE(probe.out_of_mask.load());
   }
 }
+
+#ifndef KVIKIO_IO_URING_HTTP_FOUND
+TEST_F(IoContextTest, http_options_throw_enotsup_when_built_without_http_support)
+{
+  // Remote-only context with http options throws ENOTSUP in both construction and staging planner.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local = false;
+    opts.http         = kx::HttpOptions{};
+    EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)kx::IoContext{opts}; },
+                                                  std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)kx::IoContext::planned_host_staging_bytes(opts); }, std::errc::not_supported));
+  }
+
+  // Dual-channel context (enable_local = true + http) also throws ENOTSUP.
+  {
+    kx::IoContextOptions opts;
+    opts.enable_local          = true;
+    opts.io_uring.num_reactors = 1;
+    opts.http                  = kx::HttpOptions{};
+    EXPECT_TRUE(kvikio::test::throws_system_error([&] { (void)kx::IoContext{opts}; },
+                                                  std::errc::not_supported));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)kx::IoContext::planned_host_staging_bytes(opts); }, std::errc::not_supported));
+  }
+
+  // Local-only context reports false for remote URIs and throws ENOTSUP on open().
+  {
+    kx::IoContext ctx;
+    EXPECT_FALSE(ctx.supports("http://127.0.0.1:8080/a.bin"));
+    EXPECT_FALSE(ctx.supports("https://127.0.0.1:8443/a.bin"));
+    EXPECT_FALSE(ctx.supports("s3://bucket/key"));
+    EXPECT_TRUE(kvikio::test::throws_system_error(
+      [&] { (void)ctx.open("https://127.0.0.1:8443/a.bin"); }, std::errc::not_supported));
+  }
+}
+#else
+TEST_F(IoContextTest, http_public_dso_smoke_zero_rtt_open_and_object_queries)
+{
+  // Exercises exported public HTTP symbols across the `libkvikio.so` DSO boundary.
+  kx::IoContextOptions opts;
+  opts.enable_local = false;
+  kx::HttpOptions http_opts;
+  http_opts.num_reactors    = 1;
+  http_opts.pin_to_irq_cpus = false;
+  opts.http                 = http_opts;
+
+  EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 0U);
+  kx::IoContext ctx{opts};
+  EXPECT_EQ(ctx.host_staging_bytes(), 0U);
+  EXPECT_FALSE(ctx.supports("/tmp/local.bin"));
+  EXPECT_FALSE(ctx.supports("file:///tmp/local.bin"));
+  EXPECT_TRUE(ctx.supports("http://127.0.0.1:8080/bucket/key.parquet"));
+  EXPECT_TRUE(ctx.supports("https://127.0.0.1:8443/bucket/key.parquet"));
+  EXPECT_FALSE(ctx.supports("s3://bucket/key.parquet"));
+
+  kx::OpenOptions open_opts;
+  open_opts.known_size = 4096U;
+  open_opts.etag       = "\"dso-smoke-etag\"";
+  auto const obj       = ctx.open("https://127.0.0.1:8443/bucket/key.parquet", open_opts);
+  EXPECT_EQ(obj.size(), 4096U);
+  EXPECT_EQ(obj.etag(), "\"dso-smoke-etag\"");
+  EXPECT_EQ(obj.retained_bytes(), 0U);
+  EXPECT_FALSE(obj.host_read_is_local(0, 1));
+  EXPECT_FALSE(obj.identity().empty());
+
+  auto const closed = kvikio::test::wait_for(ctx.close());
+  ASSERT_TRUE(closed.succeeded()) << closed.what();
+}
+#endif
 
 TEST_F(IoContextTest, host_only_suite_does_not_load_libcuda)
 {

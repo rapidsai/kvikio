@@ -2146,8 +2146,9 @@ void IoUringReactor::enqueue(RequestNode* request) noexcept
 
 void IoUringReactor::worker_loop(std::stop_token const& stop_token, std::promise<void>& ready)
 {
-  // Clear `_worker_id` after `_on_exit->worker_exited()` returns so `on_worker_thread()` still
-  // detects inline `close()` callbacks running on this thread.
+  // Clear `_worker_id` and the global reactor-worker marker after `_on_exit->worker_exited()`
+  // returns so inline `close()` callbacks running on this thread still observe both flags.
+  ScopedReactorWorkerMarker const worker_marker{};
   struct WorkerIdGuard {
     std::atomic<std::thread::id>& slot;
     ~WorkerIdGuard() noexcept { slot.store(std::thread::id{}, std::memory_order_relaxed); }

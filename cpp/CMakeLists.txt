@@ -315,6 +315,9 @@ if(_kvikio_build_experimental_io)
       APPEND
       _experimental_sources
       "src/experimental/http/errc.cpp"
+      "src/experimental/http/http_object.cpp"
+      "src/experimental/http/http_reactor.cpp"
+      "src/experimental/http/http_transport.cpp"
       "src/experimental/http/codec/chunked_decoder.cpp"
       "src/experimental/http/codec/classify.cpp"
       "src/experimental/http/codec/content_range.cpp"

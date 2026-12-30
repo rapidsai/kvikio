@@ -20,6 +20,7 @@
 #include <cuda.h>
 
 #include <kvikio/experimental/detail/async.hpp>
+#include <kvikio/experimental/http_options.hpp>
 #include <kvikio/experimental/io_types.hpp>
 #include <kvikio/shim/utils.hpp>
 
@@ -62,11 +63,15 @@
  * Current capability matrix (experimental — names and signatures may change):
  * - Implemented: local `io_uring` read-only `open()`, host, pure-device, and dual-target
  *   `read()`/`batch_read()` (`DirectIoPolicy::AUTO` only; use `IoUringOptions::use_direct_io =
- *   false` for buffered reads), `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback,
+ *   false` for buffered reads), remote HTTP/1.1 + S3 `io_uring` host `open()`/`read()`/
+ *   `batch_read()` (when built with `KvikIO_IO_URING_HTTP_SUPPORT`), dual-channel local + remote
+ *   routing, `supports()`, `ReadyChunkCallback`, priorities, `O_DIRECT` + page-cache fallback,
  *   `stop_token`, `close()`, `HostStagingOptions` pools, `reactor_groups` placement/routing, and
  *   lazy `start()` device and stream resolution.
- * - Not yet implemented (`NotImplementedError`): writable `open()`, `write()`, `flush()`,
- *   per-request `DirectIoPolicy` overrides, `POSIX_LIBCURL`, and remote URI schemes.
+ * - Not yet implemented (`NotImplementedError`): writable local `open()`, local
+ * `write()`/`flush()`, per-request local `DirectIoPolicy` overrides, `POSIX_LIBCURL`, and
+ * unsupported URI schemes
+ *   (`gs://`, `az://`, `hdfs://`, `rdma_s3://`).
  */
 
 namespace kvikio::experimental {
@@ -129,6 +134,10 @@ struct IoContextOptions {
   std::vector<ReactorGroup> reactor_groups{};
   /// Where blocking I/O runs; KvikIO's default I/O scheduler when unset.
   std::optional<stdexec::task_scheduler> scheduler{};
+  /// Enable local file transport (`false` creates a remote-only context when `http` is set).
+  bool enable_local{true};
+  /// Optional remote HTTP/1.1 + S3 `io_uring` transport configuration.
+  std::optional<HttpOptions> http{};
 };
 
 /**
@@ -219,6 +228,20 @@ class KVIKIO_EXPORT IoObject {
   /// (or any copy) lives.
   [[nodiscard]] std::string_view path() const noexcept;
 
+  /// Full strong RFC 7232 quoted ETag captured at open (e.g. `"abc123"`), or empty for local
+  /// files, empty handles, or remote opens with a missing/weak/malformed ETag. Valid even after
+  /// the owning context closes.
+  [[nodiscard]] std::string_view etag() const noexcept;
+
+  /// Number of read-only tail-stash bytes retained inside this handle (0 for local files and
+  /// stashless remote handles). Valid even after the owning context closes.
+  [[nodiscard]] std::size_t retained_bytes() const noexcept;
+
+  /// Whether a host read of `[offset, offset + size)` can be served directly from this handle's
+  /// in-memory tail stash without issuing a network request (`false` for local files or handles
+  /// without a covering stash). Valid even after the owning context closes.
+  [[nodiscard]] bool host_read_is_local(std::size_t offset, std::size_t size) const noexcept;
+
   /// Whether this handle names an opened object.
   explicit operator bool() const noexcept { return _impl != nullptr; }
 
@@ -284,15 +307,31 @@ class KVIKIO_EXPORT IoContext {
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept;
 
   /**
-   * @brief Open a local regular file (bare path or strict `file:` URI) bound to this `IoContext`.
+   * @brief Pure, side-effect-free query of whether this context's enabled transports claim @p path.
    *
-   * Read-only opens keep reading the original inode after path rename/replacement. Bare paths are
-   * not percent-decoded; `file:` URIs require an absolute path, empty or `localhost` authority, and
-   * percent-encoding for characters outside RFC 3986 path grammar (including spaces, `?`, `#`).
+   * Returns `true` for bare paths / `file:` URIs when `enable_local` is true, `s3://` URIs when
+   * `http` is enabled with a non-null `authorizer`, and `http(s)://` URIs when `http` is enabled
+   * (and built with `KvikIO_IO_URING_HTTP_SUPPORT`). Performs no I/O.
+   */
+  [[nodiscard]] bool supports(std::string_view path) const noexcept;
+
+  /**
+   * @brief Open a local regular file (bare path or strict `file:` URI) or remote object
+   * (`s3://`, `http://`, `https://`) bound to this `IoContext`.
    *
-   * @throws std::system_error with open errno (`ENOENT`, `EACCES`, ...) or `EINVAL` for
-   * non-regular files / invalid `file:` URIs.
-   * @throws NotImplementedError for writable opens or remote URI schemes.
+   * Read-only local opens keep reading the original inode after path rename/replacement. Bare
+   * paths are not percent-decoded; `file:` URIs require an absolute path, empty or `localhost`
+   * authority, and percent-encoding for characters outside RFC 3986 path grammar. Remote opens
+   * validate URI/options and either construct 0-RTT (when `OpenOptions::known_size` is set) or
+   * issue a network `HEAD` request.
+   *
+   * @throws std::logic_error if the context is closed or a blocking remote `open()` is called from
+   * a reactor worker thread.
+   * @throws std::invalid_argument for malformed paths or conflicting `OpenOptions`.
+   * @throws std::system_error with open errno, `ENOTSUP` for disabled/unbuilt transports or
+   * writable remote opens, or HTTP/network status errors.
+   * @throws CredentialError when `s3://` has no authorizer or remote authorization fails.
+   * @throws NotImplementedError for writable local opens or unimplemented URI schemes.
    */
   [[nodiscard]] IoObject open(std::string_view path, OpenOptions const& options = {});
 

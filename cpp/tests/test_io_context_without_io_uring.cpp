@@ -34,3 +34,16 @@ TEST(IoContextWithoutIoUringTest, posix_libcurl_is_not_implemented_yet)
   options.transport = kx::TransportPolicy::POSIX_LIBCURL;
   EXPECT_THROW(kx::IoContext{options}, kx::NotImplementedError);
 }
+
+TEST(IoContextWithoutIoUringTest, http_option_reports_not_supported_without_io_uring)
+{
+  kx::IoContextOptions options;
+  options.enable_local = false;
+  options.http         = kx::HttpOptions{};
+  try {
+    kx::IoContext context{options};
+    ADD_FAILURE() << "the context was constructed";
+  } catch (std::system_error const& e) {
+    EXPECT_EQ(e.code(), std::errc::not_supported) << e.what();
+  }
+}

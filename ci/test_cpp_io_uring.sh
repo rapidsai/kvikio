@@ -139,9 +139,11 @@ EOF
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdexec/execution.hpp>
+#include <kvikio/experimental/http_options.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #ifndef KVIKIO_EXPERIMENTAL_IO_FOUND
 #error "KVIKIO_EXPERIMENTAL_IO_FOUND must be defined"
@@ -162,7 +164,19 @@ int main() {
     std::ofstream out(path, std::ios::binary);
     out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
   }
-  kx::IoContext ctx{};
+  kx::IoContextOptions opts{};
+  opts.enable_local = true;
+  opts.http         = kx::HttpOptions{};
+  opts.http->num_reactors = 1;
+  opts.http->max_connections = 2;
+  opts.http->authorizer = std::make_shared<kx::SigV4HeaderAuthorizer>(
+    kx::S3Credentials{"ak", "sk", {}}, "us-east-1", "http://127.0.0.1:1");
+  opts.http->validate();
+  (void)kx::planned_http_reactor_cpus(*opts.http);
+  kx::IoContext ctx{opts};
+  assert(ctx.supports(path.string()));
+  assert(ctx.supports("s3://bucket/key"));
+  assert(ctx.supports("https://example.invalid/object"));
   auto obj = ctx.open(path.string());
   std::vector<char> buf(payload.size(), '\0');
   auto res = stdexec::sync_wait(ctx.read(obj, {{0, buf.size()}, buf.data()}));
@@ -253,9 +267,11 @@ if [[ -x cpp/build/examples/EXPERIMENTAL_IO_CONTEXT_EXAMPLE ]]; then
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdexec/execution.hpp>
+#include <kvikio/experimental/http_options.hpp>
 #include <kvikio/experimental/io_context.hpp>
 #ifndef KVIKIO_IO_URING_HTTP_FOUND
 #error "KVIKIO_IO_URING_HTTP_FOUND must be defined"
@@ -270,7 +286,19 @@ int main() {
     std::ofstream out(path, std::ios::binary);
     out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
   }
-  kx::IoContext ctx{};
+  kx::IoContextOptions opts{};
+  opts.enable_local = true;
+  opts.http         = kx::HttpOptions{};
+  opts.http->num_reactors = 1;
+  opts.http->max_connections = 2;
+  opts.http->authorizer = std::make_shared<kx::SigV4HeaderAuthorizer>(
+    kx::S3Credentials{"ak", "sk", {}}, "us-east-1", "http://127.0.0.1:1");
+  opts.http->validate();
+  (void)kx::planned_http_reactor_cpus(*opts.http);
+  kx::IoContext ctx{opts};
+  assert(ctx.supports(path.string()));
+  assert(ctx.supports("s3://bucket/key"));
+  assert(ctx.supports("https://example.invalid/object"));
   auto obj = ctx.open(path.string());
   std::vector<char> buf(payload.size(), '\0');
   auto res = stdexec::sync_wait(ctx.read(obj, {{0, buf.size()}, buf.data()}));

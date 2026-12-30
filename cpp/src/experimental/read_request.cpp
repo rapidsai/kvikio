@@ -171,15 +171,7 @@ BytesRequestDesc prepare_read_desc(Transport& transport,
     case IoPriority::LOW: break;
     default: throw_invalid("unknown IoPriority value");
   }
-  switch (direct_io) {
-    case DirectIoPolicy::AUTO: break;
-    case DirectIoPolicy::BUFFERED:
-    case DirectIoPolicy::PREFER:
-    case DirectIoPolicy::REQUIRE:
-      throw NotImplementedError(
-        "kvikio: per-request DirectIoPolicy overrides on read() are not implemented yet");
-    default: throw_invalid("unknown DirectIoPolicy value");
-  }
+  transport.validate_read_direct_io(direct_io);
   switch (gds) {
     case GdsPolicy::AUTO:
     case GdsPolicy::PREFER: break;

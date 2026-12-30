@@ -445,6 +445,13 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_NET_TRANSPORT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
     add_dependencies(kvikio_experimental_tests HTTP_NET_TRANSPORT_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_NET_TRANSPORT_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_HOST_READ_TEST NO_GPU SOURCES http/test_http_host_read.cpp
+    )
+    set_tests_properties(HTTP_HOST_READ_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 180)
+    add_dependencies(kvikio_experimental_tests HTTP_HOST_READ_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_HOST_READ_TEST)
   endif()
 endif()
 

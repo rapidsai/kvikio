@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -29,9 +30,14 @@
 #include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
+#include "experimental/http/uri_parser.hpp"
 #include "experimental/io_context_impl.hpp"
 #ifdef KVIKIO_IO_URING_FOUND
 #include "experimental/io_uring/io_uring_transport.hpp"
+#endif
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include "experimental/http/http_transport.hpp"
+#include "experimental/http/placement/reactor_placement.hpp"
 #endif
 #include "experimental/read_request.hpp"
 
@@ -47,36 +53,9 @@ namespace {
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
-[[nodiscard]] bool has_remote_uri_scheme(std::string_view path) noexcept
+[[nodiscard]] bool has_non_empty_host_staging(HostStagingOptions const& staging) noexcept
 {
-  auto const sep = path.find("://");
-  if (sep == std::string_view::npos || sep == 0) return false;
-  auto const scheme   = path.substr(0, sep);
-  auto const is_alpha = [](char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-  };
-  auto const is_scheme_char = [&](char c) noexcept {
-    return is_alpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == '_';
-  };
-  if (!is_alpha(scheme.front())) return false;
-  for (char const c : scheme) {
-    if (!is_scheme_char(c)) return false;
-  }
-  constexpr std::string_view file_scheme = "file";
-  if (scheme.size() == file_scheme.size()) {
-    bool is_file = true;
-    for (std::size_t i = 0; i < file_scheme.size(); ++i) {
-      auto const lower = (scheme[i] >= 'A' && scheme[i] <= 'Z')
-                           ? static_cast<char>(scheme[i] - 'A' + 'a')
-                           : scheme[i];
-      if (lower != file_scheme[i]) {
-        is_file = false;
-        break;
-      }
-    }
-    if (is_file) return false;
-  }
-  return true;
+  return staging.budget_bytes != 0 || !staging.blocks.empty() || staging.blocks_owner != nullptr;
 }
 
 void validate_host_staging(HostStagingOptions const& staging)
@@ -134,50 +113,75 @@ void validate_transport_and_groups(IoContextOptions const& options)
     case TransportPolicy::POSIX_LIBCURL: break;
     default: throw_invalid("unknown IoContext transport policy");
   }
-  validate_host_staging(options.host_staging);
-  if (!options.reactor_groups.empty()) {
-    if (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr) {
-      throw_invalid(
-        "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
-        "level");
-    }
-    std::vector<HostStagingOptions const*> group_stagings;
-    group_stagings.reserve(options.reactor_groups.size());
-    for (std::size_t i = 0; i < options.reactor_groups.size(); ++i) {
-      auto const& group = options.reactor_groups[i];
-      if (group.device_id < 0) { throw_invalid("ReactorGroup device_id must be non-negative"); }
-      for (std::size_t j = 0; j < i; ++j) {
-        if (options.reactor_groups[j].device_id == group.device_id) {
-          throw_invalid("ReactorGroup device_id must be unique across reactor_groups");
-        }
-      }
-      if (group.num_read_reactors >
-          std::numeric_limits<std::size_t>::max() - group.num_write_reactors) {
-        throw_invalid("ReactorGroup reactor count overflows");
-      }
-      if (group.num_read_reactors + group.num_write_reactors == 0) {
-        throw_invalid("ReactorGroup needs at least one reactor");
-      }
-      for (int const cpu : group.cpus) {
-        if (cpu < 0 || cpu >= CPU_SETSIZE) {
-          throw_invalid("ReactorGroup cpu id is out of valid range [0, CPU_SETSIZE)");
-        }
-      }
-      if (group.host_staging.has_value()) {
-        validate_host_staging(*group.host_staging);
-        group_stagings.push_back(&*group.host_staging);
-      }
-    }
-    validate_external_staging_blocks(group_stagings);
-  } else {
-    HostStagingOptions const* const top_staging = &options.host_staging;
-    validate_external_staging_blocks(std::span<HostStagingOptions const* const>{&top_staging, 1});
+  if (!options.enable_local && !options.http.has_value()) {
+    throw_invalid("IoContext must enable at least one transport (enable_local or http)");
   }
+
+  std::vector<HostStagingOptions const*> all_external_stagings;
+  if (options.enable_local) {
+    validate_host_staging(options.host_staging);
+    if (!options.reactor_groups.empty()) {
+      if (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr) {
+        throw_invalid(
+          "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
+          "level");
+      }
+      all_external_stagings.reserve(options.reactor_groups.size() +
+                                    (options.http.has_value() ? 1U : 0U));
+      for (std::size_t i = 0; i < options.reactor_groups.size(); ++i) {
+        auto const& group = options.reactor_groups[i];
+        if (group.device_id < 0) { throw_invalid("ReactorGroup device_id must be non-negative"); }
+        for (std::size_t j = 0; j < i; ++j) {
+          if (options.reactor_groups[j].device_id == group.device_id) {
+            throw_invalid("ReactorGroup device_id must be unique across reactor_groups");
+          }
+        }
+        if (group.num_read_reactors >
+            std::numeric_limits<std::size_t>::max() - group.num_write_reactors) {
+          throw_invalid("ReactorGroup reactor count overflows");
+        }
+        if (group.num_read_reactors + group.num_write_reactors == 0) {
+          throw_invalid("ReactorGroup needs at least one reactor");
+        }
+        for (int const cpu : group.cpus) {
+          if (cpu < 0 || cpu >= CPU_SETSIZE) {
+            throw_invalid("ReactorGroup cpu id is out of valid range [0, CPU_SETSIZE)");
+          }
+        }
+        if (group.host_staging.has_value()) {
+          validate_host_staging(*group.host_staging);
+          all_external_stagings.push_back(&*group.host_staging);
+        }
+      }
+    } else if (options.http.has_value()) {
+      all_external_stagings.push_back(&options.host_staging);
+    } else {
+      HostStagingOptions const* const top_staging = &options.host_staging;
+      validate_external_staging_blocks(std::span{&top_staging, 1U});
+    }
+  } else {
+    if (has_non_empty_host_staging(options.host_staging)) {
+      throw_invalid(
+        "top-level host_staging cannot be set when enable_local is false; configure "
+        "http->host_staging instead");
+    }
+    if (!options.reactor_groups.empty()) {
+      throw_invalid("reactor_groups cannot be set when enable_local is false");
+    }
+  }
+
+  if (options.http.has_value()) {
+    options.http->validate();
+    all_external_stagings.push_back(&options.http->host_staging);
+  }
+  if (!all_external_stagings.empty()) { validate_external_staging_blocks(all_external_stagings); }
+
   if (options.transport == TransportPolicy::POSIX_LIBCURL) {
     throw NotImplementedError(
       "kvikio: the POSIX_LIBCURL transport of IoContext is not implemented yet");
   }
-  if (options.reactor_groups.empty() && options.io_uring.num_reactors == 0) {
+  if (options.enable_local && options.reactor_groups.empty() &&
+      options.io_uring.num_reactors == 0) {
     throw_invalid("IoContext needs at least one reactor (io_uring.num_reactors)");
   }
 }
@@ -185,19 +189,35 @@ void validate_transport_and_groups(IoContextOptions const& options)
 [[nodiscard]] std::size_t compute_planned_host_staging_bytes(IoContextOptions const& options)
 {
   validate_transport_and_groups(options);
-  if (options.reactor_groups.empty()) {
-    return planned_pool_staging_bytes(options.host_staging, options.io_uring.num_reactors);
-  }
   std::size_t total = 0;
-  for (auto const& group : options.reactor_groups) {
-    auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
-    auto const& effective_staging =
-      group.host_staging.has_value() ? *group.host_staging : options.host_staging;
-    auto const group_bytes = planned_pool_staging_bytes(effective_staging, group_reactors);
-    if (group_bytes > std::numeric_limits<std::size_t>::max() - total) {
-      throw_invalid("planned host staging size overflows");
+  if (options.enable_local) {
+    if (options.reactor_groups.empty()) {
+      total = planned_pool_staging_bytes(options.host_staging, options.io_uring.num_reactors);
+    } else {
+      for (auto const& group : options.reactor_groups) {
+        auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
+        auto const& effective_staging =
+          group.host_staging.has_value() ? *group.host_staging : options.host_staging;
+        auto const group_bytes = planned_pool_staging_bytes(effective_staging, group_reactors);
+        if (group_bytes > std::numeric_limits<std::size_t>::max() - total) {
+          throw_invalid("planned host staging size overflows");
+        }
+        total += group_bytes;
+      }
     }
-    total += group_bytes;
+  }
+  if (options.http.has_value()) {
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+    if (has_non_empty_host_staging(options.http->host_staging)) {
+      throw NotImplementedError(
+        "kvikio: HttpOptions::host_staging (HTTP device staging) is not implemented yet");
+    }
+#else
+    throw std::system_error(
+      ENOTSUP,
+      std::generic_category(),
+      "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
   }
   return total;
 }
@@ -245,8 +265,9 @@ void validate_transport_and_groups(IoContextOptions const& options)
   return message;
 }
 
-[[nodiscard]] std::size_t count_total_workers(IoContextOptions const& options)
+[[nodiscard]] std::size_t count_local_workers(IoContextOptions const& options)
 {
+  if (!options.enable_local) { return 0; }
   if (options.reactor_groups.empty()) { return options.io_uring.num_reactors; }
   std::size_t total = 0;
   for (auto const& group : options.reactor_groups) {
@@ -260,6 +281,12 @@ void validate_transport_and_groups(IoContextOptions const& options)
 }
 
 }  // namespace
+
+bool& current_thread_in_reactor_worker() noexcept
+{
+  thread_local bool in_worker{false};
+  return in_worker;
+}
 
 // -------------------------------------------------------------------------------------------------
 // AsyncOp: default fallbacks for unsupported operation kinds
@@ -278,15 +305,25 @@ void AsyncOp::start_done(Waiter<void>& waiter) noexcept
 // CloseState
 
 /// Tracks context shutdown; lazily triggers transport stop on `start_done()` and completes waiters
-/// once all workers exit. Reference-counted so it can outlive the transport.
+/// once all workers exit. Reference-counted so it can outlive the transports.
 class CloseState final : public AsyncSource, public WorkerExitListener, public SubmitGate {
  public:
-  explicit CloseState(std::size_t workers) noexcept : _workers{workers} {}
+  CloseState(std::size_t workers, bool enable_http)
+    : _close_stop_source{enable_http ? std::stop_source{} : std::stop_source{std::nostopstate}},
+      _workers{workers}
+  {
+  }
 
-  void attach_transport(Transport& transport) noexcept { _transport = &transport; }
+  void attach_local_transport(Transport& transport) noexcept { _local_transport = &transport; }
+  void attach_remote_transport(Transport& transport) noexcept { _remote_transport = &transport; }
 
-  /// Serialize stopping the transport once so concurrent `close()` calls and `~IoContextImpl()`
-  /// cannot outrun an in-progress `Transport::request_stop()` and destroy `_transport` early.
+  [[nodiscard]] std::stop_token close_stop_token() const noexcept
+  {
+    return _close_stop_source.get_token();
+  }
+
+  /// Serialize stopping transports once so concurrent `close()` calls and `~IoContextImpl()`
+  /// cannot outrun an in-progress `Transport::request_stop()` and destroy a transport early.
   /// Returns true only to the caller that initiated shutdown.
   bool stop_transport_once() noexcept
   {
@@ -294,7 +331,9 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
     std::call_once(_stop_once, [this, &initiated]() noexcept {
       initiated                       = true;
       bool const no_active_submitters = close_gate();
-      if (_transport != nullptr) { _transport->request_stop(); }
+      _close_stop_source.request_stop();
+      if (_local_transport != nullptr) { _local_transport->request_stop(); }
+      if (_remote_transport != nullptr) { _remote_transport->request_stop(); }
       if (no_active_submitters) {
         std::lock_guard lock(_mutex);
         _submitters_drained = true;
@@ -304,7 +343,7 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
     return initiated;
   }
 
-  /// Block until all in-flight `ReadOp::start_bytes()` calls have exited `Transport::submit()`.
+  /// Block until all in-flight data submissions and blocking control-plane calls have exited.
   void wait_submitters_drained() noexcept
   {
     std::unique_lock lock(_mutex);
@@ -328,7 +367,10 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
       std::lock_guard lock(_mutex);
       // A thread-local policy may have denied the first caller's eventfd write. While workers
       // remain, this lock keeps the last worker_exited() and thus transport destruction at bay.
-      if (!initiated && _workers != 0) { _transport->wake(); }
+      if (!initiated && _workers != 0) {
+        if (_local_transport != nullptr) { _local_transport->wake(); }
+        if (_remote_transport != nullptr) { _remote_transport->wake(); }
+      }
       _close_requested = true;
       if (can_complete_locked()) {
         waiters  = std::exchange(_waiters, nullptr);
@@ -355,7 +397,7 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
     notify_all<Waiter<void>>(waiters, [](Waiter<void>& queued) { queued.result = Outcome::VALUE; });
   }
 
-  /// Mark close requested from `~IoContextImpl()` after stopping the transport.
+  /// Mark close requested from `~IoContextImpl()` after stopping the transports.
   void mark_closed() noexcept
   {
     stop_transport_once();
@@ -395,8 +437,10 @@ class CloseState final : public AsyncSource, public WorkerExitListener, public S
   std::once_flag _stop_once;
   std::mutex _mutex;
   std::condition_variable _drained_cv;
+  std::stop_source _close_stop_source;
   std::size_t _workers;
-  Transport* _transport{nullptr};
+  Transport* _local_transport{nullptr};
+  Transport* _remote_transport{nullptr};
   bool _close_requested{false};
   bool _submitters_drained{false};
   WaiterBase* _waiters{nullptr};
@@ -417,29 +461,84 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
         "kvikio: the POSIX_LIBCURL transport of IoContext is not implemented yet");
     case TransportPolicy::PREFER_IO_URING:
     case TransportPolicy::IO_URING: {
+      if (_options.enable_local) {
+#ifndef KVIKIO_IO_URING_FOUND
+        throw std::system_error(ENOTSUP,
+                                std::generic_category(),
+                                "kvikio: built without io_uring support (KvikIO_IO_URING_SUPPORT)");
+#endif
+      }
+      if (_options.http.has_value()) {
+#ifndef KVIKIO_IO_URING_HTTP_FOUND
+        throw std::system_error(
+          ENOTSUP,
+          std::generic_category(),
+          "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
+      }
 #ifdef KVIKIO_IO_URING_FOUND
-      if (auto const error = probe_io_uring(); error != 0) {
-        bool const forbidden = error == EPERM || error == EACCES || error == ENOSYS;
-        std::string what     = io_uring_probe_error_hint(error);
-        if (forbidden && _options.transport == TransportPolicy::PREFER_IO_URING) {
-          what += " The POSIX and libcurl fallback of PREFER_IO_URING is not implemented yet.";
+      if (_options.enable_local) {
+        if (auto const error = probe_io_uring(); error != 0) {
+          bool const forbidden = error == EPERM || error == EACCES || error == ENOSYS;
+          std::string what     = io_uring_probe_error_hint(error);
+          if (forbidden && _options.transport == TransportPolicy::PREFER_IO_URING) {
+            what += " The POSIX and libcurl fallback of PREFER_IO_URING is not implemented yet.";
+          }
+          throw std::system_error(error, std::generic_category(), what);
         }
-        throw std::system_error(error, std::generic_category(), what);
       }
       _transport_kind          = TransportKind::IO_URING;
-      auto const total_workers = count_total_workers(_options);
-      _close                   = new CloseState{total_workers};
+      auto const local_workers = count_local_workers(_options);
+      std::size_t remote_workers{0};
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+      std::optional<http::http_pool_placement> http_placement;
+      if (_options.http.has_value()) {
+        http::http_placement_config place_cfg{};
+        place_cfg.num_reactors           = _options.http->num_reactors;
+        place_cfg.interface              = _options.http->interface;
+        place_cfg.pin_to_irq_cpus        = _options.http->pin_to_irq_cpus;
+        place_cfg.raise_reactor_priority = _options.http->raise_reactor_priority;
+        http_placement                   = http::discover_and_plan_http_reactors(place_cfg);
+        remote_workers                   = http_placement->plan.num_reactors;
+      }
+#endif
+      if (remote_workers > std::numeric_limits<std::size_t>::max() - local_workers) {
+        throw_invalid("total reactor count overflows");
+      }
+      _close = new CloseState{local_workers + remote_workers, _options.http.has_value()};
       try {
-        _transport = make_io_uring_transport(_options, on_cuda_fault, _close);
+        if (_options.enable_local) {
+          _local_transport = make_io_uring_transport(_options, on_cuda_fault, _close);
+          _close->attach_local_transport(*_local_transport);
+        }
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+        if (_options.http.has_value()) {
+          if (has_non_empty_host_staging(_options.http->host_staging)) {
+            throw NotImplementedError(
+              "kvikio: HttpOptions::host_staging (HTTP device staging) is not implemented yet");
+          }
+          _remote_transport = make_http_transport(
+            *_options.http, *http_placement, _close, _close->close_stop_token());
+          _close->attach_remote_transport(*_remote_transport);
+        }
+#endif
       } catch (...) {
+        // Atomic rollback: stop, join, and destroy every already-started transport BEFORE
+        // releasing `CloseState` so no worker thread can observe a dangling listener pointer.
+        if (_remote_transport != nullptr) {
+          _remote_transport->request_stop();
+          _remote_transport->join();
+          _remote_transport.reset();
+        }
+        if (_local_transport != nullptr) {
+          _local_transport->request_stop();
+          _local_transport->join();
+          _local_transport.reset();
+        }
         _close->release();
+        _close = nullptr;
         throw;
       }
-      _close->attach_transport(*_transport);
-#else
-      throw std::system_error(ENOTSUP,
-                              std::generic_category(),
-                              "kvikio: built without io_uring support (KvikIO_IO_URING_SUPPORT)");
 #endif
       break;
     }
@@ -449,9 +548,17 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
 
 IoContextImpl::~IoContextImpl()
 {
-  if (_transport == nullptr) return;
+  if (_local_transport == nullptr && _remote_transport == nullptr) {
+    if (_close != nullptr) {
+      _close->release();
+      _close = nullptr;
+    }
+    return;
+  }
   _close->mark_closed();
-  if (_transport->on_worker_thread()) {
+  bool const on_worker = (_local_transport != nullptr && _local_transport->on_worker_thread()) ||
+                         (_remote_transport != nullptr && _remote_transport->on_worker_thread());
+  if (on_worker) {
     // Contract violation: a reactor worker cannot join itself. Fail fast in debug builds; in
     // release builds log an error and hand the join to a detached helper thread rather than
     // self-joining (deadlock) or calling std::terminate() inside an embedded host process. A
@@ -464,17 +571,24 @@ IoContextImpl::~IoContextImpl()
     } catch (...) {
     }
     assert(false && "IoContext must not be destroyed on its own reactor worker thread");
-    auto* const raw_transport = _transport.release();
-    auto* const raw_close     = std::exchange(_close, nullptr);
+    auto* const raw_local  = _local_transport.release();
+    auto* const raw_remote = _remote_transport.release();
+    auto* const raw_close  = std::exchange(_close, nullptr);
     try {
-      // Move `_options` (which may retain `host_staging.blocks_owner` / `scheduler`) into the
-      // helper thread so backing staging memory outlives `transport->join()` and destruction.
-      std::thread([raw_transport, raw_close, options = std::move(_options)]() mutable noexcept {
+      // Move `_options` (which may retain `host_staging.blocks_owner` / `scheduler` / `authorizer`)
+      // into the helper thread so backing memory outlives `join()` and destruction.
+      std::thread([raw_local,
+                   raw_remote,
+                   raw_close,
+                   options = std::move(_options)]() mutable noexcept {
         SourceRef const close{raw_close};
-        std::unique_ptr<Transport> transport{raw_transport};
+        std::unique_ptr<Transport> local{raw_local};
+        std::unique_ptr<Transport> remote{raw_remote};
         raw_close->wait_submitters_drained();
-        transport->join();
-        transport.reset();
+        if (remote != nullptr) { remote->join(); }
+        if (local != nullptr) { local->join(); }
+        remote.reset();
+        local.reset();
         (void)options;
       }).detach();
     } catch (...) {
@@ -487,9 +601,12 @@ IoContextImpl::~IoContextImpl()
     assert(SubmitGate::current_thread_gate() != _close &&
            "IoContext must not be destroyed inside an inline completion on the submitting thread");
     _close->wait_submitters_drained();
-    _transport->join();
-    _transport.reset();
+    if (_remote_transport != nullptr) { _remote_transport->join(); }
+    if (_local_transport != nullptr) { _local_transport->join(); }
+    _remote_transport.reset();
+    _local_transport.reset();
     _close->release();
+    _close = nullptr;
   }
 }
 
@@ -500,32 +617,80 @@ void IoContextImpl::check_open() const
   }
 }
 
+bool IoContextImpl::supports(std::string_view path) const noexcept
+{
+  switch (http::classify_uri(path)) {
+    case http::uri_scheme_kind::local: return _local_transport != nullptr;
+    case http::uri_scheme_kind::s3:
+      return _remote_transport != nullptr && _options.http.has_value() &&
+             _options.http->authorizer != nullptr;
+    case http::uri_scheme_kind::http:
+    case http::uri_scheme_kind::https: return _remote_transport != nullptr;
+    case http::uri_scheme_kind::unsupported: return false;
+  }
+  return false;
+}
+
+Transport& IoContextImpl::transport_for(ObjectImpl const& impl) const
+{
+  if (_local_transport != nullptr && _local_transport->accepts(impl)) { return *_local_transport; }
+  if (_remote_transport != nullptr && _remote_transport->accepts(impl)) {
+    return *_remote_transport;
+  }
+  throw_invalid("the IoObject was opened by another transport");
+}
+
 std::shared_ptr<ObjectImpl const> const& IoContextImpl::object_of(IoObject const& object) const
 {
   if (object._impl == nullptr) { throw_invalid("the IoObject is empty"); }
   if (object._owner_id != _id) {
     throw_invalid("the IoObject was opened by a different IoContext");
   }
-  if (!_transport->accepts(*object._impl)) {
-    throw_invalid("the IoObject was opened by another transport");
-  }
+  (void)transport_for(*object._impl);
   return object._impl;
 }
 
 IoObject IoContextImpl::open(std::string_view path, OpenOptions const& options)
 {
-  check_open();
-  if (has_remote_uri_scheme(path)) {
-    throw NotImplementedError(
-      "kvikio: remote object URI schemes are not implemented yet by IoContext");
+  if (_close == nullptr || !_close->try_enter_submit()) {
+    throw std::logic_error("kvikio: the IoContext is closed");
   }
-  if (options.open_hint != OpenHint::NONE || options.known_size.has_value() ||
-      !options.etag.empty() || !options.headers.empty()) {
-    throw_invalid(
-      "remote OpenOptions fields (open_hint, known_size, etag, headers) are not valid for local "
-      "paths");
+  struct GateGuard {
+    CloseState* gate;
+    ~GateGuard() noexcept { gate->leave_submit(); }
+  } const gate_guard{_close};
+
+  switch (http::classify_uri(path)) {
+    case http::uri_scheme_kind::local: {
+      if (_local_transport == nullptr) {
+        throw std::system_error(
+          ENOTSUP,
+          std::generic_category(),
+          "kvikio: local file transport is disabled in this IoContext (enable_local == false)");
+      }
+      if (options.open_hint != OpenHint::NONE || options.known_size.has_value() ||
+          !options.etag.empty() || !options.headers.empty()) {
+        throw_invalid(
+          "remote OpenOptions fields (open_hint, known_size, etag, headers) are not valid for "
+          "local paths");
+      }
+      return IoObject{_local_transport->open(path, options), _id};
+    }
+    case http::uri_scheme_kind::s3:
+    case http::uri_scheme_kind::http:
+    case http::uri_scheme_kind::https: {
+      if (_remote_transport == nullptr) {
+        throw std::system_error(ENOTSUP,
+                                std::generic_category(),
+                                "kvikio: HTTP/S3 transport is not enabled in this IoContext");
+      }
+      return IoObject{_remote_transport->open(path, options), _id};
+    }
+    case http::uri_scheme_kind::unsupported:
+      throw NotImplementedError(
+        "kvikio: remote object URI scheme is not implemented yet by IoContext");
   }
-  return IoObject{_transport->open(path, options), _id};
+  throw NotImplementedError("kvikio: remote object URI scheme is not implemented yet by IoContext");
 }
 
 BytesRequestDesc IoContextImpl::read(IoObject const& object,
@@ -536,7 +701,8 @@ BytesRequestDesc IoContextImpl::read(IoObject const& object,
 {
   check_open();
   auto const& impl = object_of(object);
-  return prepare_read_desc(*_transport,
+  auto& transport  = transport_for(*impl);
+  return prepare_read_desc(transport,
                            _close,
                            impl,
                            slices,
@@ -593,6 +759,21 @@ std::string_view IoObject::path() const noexcept
   return _impl != nullptr ? _impl->path() : std::string_view{};
 }
 
+std::string_view IoObject::etag() const noexcept
+{
+  return _impl != nullptr ? _impl->etag() : std::string_view{};
+}
+
+std::size_t IoObject::retained_bytes() const noexcept
+{
+  return _impl != nullptr ? _impl->retained_bytes() : 0;
+}
+
+bool IoObject::host_read_is_local(std::size_t offset, std::size_t size) const noexcept
+{
+  return _impl != nullptr && _impl->host_read_is_local(offset, size);
+}
+
 // -------------------------------------------------------------------------------------------------
 // IoContext
 
@@ -610,7 +791,7 @@ TransportKind IoContext::transport() const noexcept { return _impl->transport_ki
 std::size_t IoContext::planned_host_staging_bytes(IoContextOptions const& options)
 {
   auto const bytes = detail::compute_planned_host_staging_bytes(options);
-  (void)detail::count_total_workers(options);
+  (void)detail::count_local_workers(options);
   for (auto const& group : options.reactor_groups) {
     (void)detail::resolve_group_cpus(group.cpus);
   }
@@ -618,6 +799,8 @@ std::size_t IoContext::planned_host_staging_bytes(IoContextOptions const& option
 }
 
 std::size_t IoContext::host_staging_bytes() const noexcept { return _impl->host_staging_bytes(); }
+
+bool IoContext::supports(std::string_view path) const noexcept { return _impl->supports(path); }
 
 IoObject IoContext::open(std::string_view path, OpenOptions const& options)
 {
@@ -651,14 +834,22 @@ BytesSender IoContext::write(IoObject const& object,
                              WriteOptions const&)
 {
   _impl->check_open();
-  (void)_impl->object_of(object);
+  auto const& impl = _impl->object_of(object);
+  if (impl->kind() == detail::ObjectImpl::Kind::REMOTE_OBJECT) {
+    throw std::system_error(
+      ENOTSUP, std::generic_category(), "kvikio: remote objects are read-only");
+  }
   throw NotImplementedError("kvikio: writes of the io_uring transport are not implemented yet");
 }
 
 DoneSender IoContext::flush(IoObject const& object)
 {
   _impl->check_open();
-  (void)_impl->object_of(object);
+  auto const& impl = _impl->object_of(object);
+  if (impl->kind() == detail::ObjectImpl::Kind::REMOTE_OBJECT) {
+    throw std::system_error(
+      ENOTSUP, std::generic_category(), "kvikio: remote objects are read-only");
+  }
   throw NotImplementedError("kvikio: flushes of the io_uring transport are not implemented yet");
 }
 
