@@ -67,16 +67,30 @@ option(KvikIO_BUILD_NSYS_PLUGIN "Configure CMake to build the Nsight Systems NIC
 # warnings from a different compiler. KvikIO's own CI and package builds turn it on explicitly.
 option(KvikIO_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for KvikIO's own targets" OFF)
 # Off by default so that default builds and packages do not pull stdexec or change libkvikio's ABI
-# until portable transports are ready. Enabling KvikIO_IO_URING_SUPPORT enables experimental I/O
-# automatically via the internal `_kvikio_build_experimental_io` flag without shadowing the cache.
+# until portable transports are ready. Enabling KvikIO_IO_URING_HTTP_SUPPORT cascades to
+# `_kvikio_build_io_uring_support` and `_kvikio_build_experimental_io` (and KvikIO_IO_URING_SUPPORT
+# cascades to `_kvikio_build_experimental_io`) without shadowing the cache.
 option(KvikIO_EXPERIMENTAL_IO "Build the experimental low-level asynchronous I/O API" OFF)
 # Off by default so that projects building KvikIO from source (and the default conda/wheel packages)
 # do not need liburing. KvikIO's io_uring C++ CI job turns it on explicitly.
 option(KvikIO_IO_URING_SUPPORT
        "Build the io_uring transport of the low-level I/O API (requires liburing >= 2.3)" OFF
 )
+option(
+  KvikIO_IO_URING_HTTP_SUPPORT
+  "Build the io_uring HTTP/S3 transport of the low-level I/O API (requires liburing >= 2.3 and OpenSSL >= 3.0)"
+  OFF
+)
+set(_kvikio_build_io_uring_http_support OFF)
+if(KvikIO_IO_URING_HTTP_SUPPORT)
+  set(_kvikio_build_io_uring_http_support ON)
+endif()
+set(_kvikio_build_io_uring_support OFF)
+if(KvikIO_IO_URING_SUPPORT OR _kvikio_build_io_uring_http_support)
+  set(_kvikio_build_io_uring_support ON)
+endif()
 set(_kvikio_build_experimental_io OFF)
-if(KvikIO_EXPERIMENTAL_IO OR KvikIO_IO_URING_SUPPORT)
+if(KvikIO_EXPERIMENTAL_IO OR _kvikio_build_io_uring_support)
   set(_kvikio_build_experimental_io ON)
 endif()
 
@@ -110,14 +124,22 @@ rapids_find_package(
   INSTALL_EXPORT_SET kvikio-exports
 )
 
+if(_kvikio_build_io_uring_http_support)
+  if(KvikIO_USE_STATIC_OPENSSL)
+    include(cmake/thirdparty/get_openssl.cmake)
+  else()
+    find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+  endif()
+endif()
+
 if(KvikIO_REMOTE_SUPPORT)
   include(cmake/thirdparty/get_libcurl.cmake)
   if(TARGET libcurl_static)
     set_target_properties(libcurl_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
   endif()
-  # KvikIO calls libcrypto directly for HMAC-SHA256 and base64. Wheel builds must use the bundled
-  # static OpenSSL, which get_libcurl.cmake has already found.
-  if(NOT KvikIO_USE_STATIC_OPENSSL)
+  # KvikIO calls libcrypto directly for HMAC-SHA256 and base64. Wheel builds use the bundled static
+  # OpenSSL, and HTTP transport builds already resolved OpenSSL >= 3.0 above.
+  if(NOT KvikIO_USE_STATIC_OPENSSL AND NOT _kvikio_build_io_uring_http_support)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
   endif()
 endif()
@@ -197,7 +219,7 @@ if(_kvikio_build_experimental_io)
   include(cmake/thirdparty/get_stdexec.cmake)
 endif()
 
-if(KvikIO_IO_URING_SUPPORT)
+if(_kvikio_build_io_uring_support)
   # Finding liburing requires pkg-config because it ships no CMake package. Version >= 2.3 is
   # required because io_uring_reactor calls io_uring_get_events and io_uring_register_sync_cancel,
   # which were first exported in 2.3.
@@ -270,7 +292,7 @@ if(_kvikio_build_experimental_io)
   set(_experimental_sources "src/experimental/io_context.cpp" "src/experimental/local_file.cpp"
                             "src/experimental/read_request.cpp"
   )
-  if(KvikIO_IO_URING_SUPPORT)
+  if(_kvikio_build_io_uring_support)
     list(
       APPEND
       _experimental_sources
@@ -281,6 +303,19 @@ if(_kvikio_build_experimental_io)
       "src/experimental/io_uring/io_uring_ring.cpp"
       "src/experimental/io_uring/io_uring_transport.cpp"
       "src/experimental/io_uring/worker_cuda_context.cpp"
+    )
+  endif()
+  if(_kvikio_build_io_uring_http_support)
+    list(
+      APPEND
+      _experimental_sources
+      "src/experimental/http/errc.cpp"
+      "src/experimental/http/codec/chunked_decoder.cpp"
+      "src/experimental/http/codec/classify.cpp"
+      "src/experimental/http/codec/content_range.cpp"
+      "src/experimental/http/codec/iovec_sink.cpp"
+      "src/experimental/http/codec/request_head.cpp"
+      "src/experimental/http/codec/response_parser.cpp"
     )
   endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public
@@ -298,15 +333,20 @@ if(_kvikio_build_experimental_io)
             $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
             $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
             KVIKIO_EXPERIMENTAL_IO_FOUND
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:KVIKIO_IO_URING_HTTP_FOUND>
   )
   target_compile_options(
     kvikio_experimental_objects PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>"
   )
   target_link_libraries(
     kvikio_experimental_objects
-    PRIVATE Threads::Threads STDEXEC::stdexec rapids_logger::rapids_logger
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:PkgConfig::liburing>
+    PRIVATE Threads::Threads
+            STDEXEC::stdexec
+            rapids_logger::rapids_logger
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:PkgConfig::liburing>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::SSL>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::Crypto>
   )
   set_target_properties(
     kvikio_experimental_objects
@@ -354,14 +394,22 @@ target_link_libraries(
          ${CMAKE_DL_LIBS}
          $<TARGET_NAME_IF_EXISTS:nvtx3::nvtx3-cpp>
          rapids_logger::rapids_logger
-  PRIVATE $<TARGET_NAME_IF_EXISTS:CURL::libcurl>
-          $<$<BOOL:${KvikIO_REMOTE_SUPPORT}>:OpenSSL::Crypto>
 )
 
-if(KvikIO_IO_URING_SUPPORT)
+if(KvikIO_REMOTE_SUPPORT)
+  target_link_libraries(kvikio PRIVATE $<TARGET_NAME_IF_EXISTS:CURL::libcurl> OpenSSL::Crypto)
+endif()
+
+if(_kvikio_build_io_uring_support)
   # liburing is a link-only dependency of the static library (see the final code block of the
   # package config).
   target_link_libraries(kvikio PRIVATE PkgConfig::liburing)
+endif()
+
+if(_kvikio_build_io_uring_http_support)
+  # OpenSSL::SSL and OpenSSL::Crypto are link-only dependencies of the static library (see the final
+  # code block of the package config).
+  target_link_libraries(kvikio PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 target_compile_definitions(
@@ -370,7 +418,8 @@ target_compile_definitions(
          $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
          $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
          $<$<BOOL:${_kvikio_build_experimental_io}>:KVIKIO_EXPERIMENTAL_IO_FOUND>
-         $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+         $<$<BOOL:${_kvikio_build_io_uring_support}>:KVIKIO_IO_URING_FOUND>
+         $<$<BOOL:${_kvikio_build_io_uring_http_support}>:KVIKIO_IO_URING_HTTP_FOUND>
 )
 
 set_target_properties(
@@ -457,7 +506,8 @@ set(final_code_string
 set(KvikIO_CUFILE_SUPPORT [=[${cuFile_FOUND}]=])
 set(KvikIO_REMOTE_SUPPORT [=[${KvikIO_REMOTE_SUPPORT}]=])
 set(KvikIO_EXPERIMENTAL_IO [=[${_kvikio_build_experimental_io}]=])
-set(KvikIO_IO_URING_SUPPORT [=[${KvikIO_IO_URING_SUPPORT}]=])
+set(KvikIO_IO_URING_SUPPORT [=[${_kvikio_build_io_uring_support}]=])
+set(KvikIO_IO_URING_HTTP_SUPPORT [=[${_kvikio_build_io_uring_http_support}]=])
 set(KvikIO_BUILT_SHARED [=[${BUILD_SHARED_LIBS}]=])
 "
 )
@@ -472,10 +522,28 @@ if(KvikIO_CUFILE_SUPPORT AND NOT TARGET CUDA::cuFile)
   message(FATAL_ERROR "Compiled with cuFile support but cuFile not found")
 endif()
 
-# A static libkvikio with the io_uring transport links liburing into its consumers.
-if(KvikIO_IO_URING_SUPPORT AND NOT KvikIO_BUILT_SHARED AND NOT TARGET PkgConfig::liburing)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing>=2.3)
+if(NOT KvikIO_BUILT_SHARED)
+  # A static libkvikio with the io_uring transport links liburing into its consumers.
+  if(KvikIO_IO_URING_SUPPORT AND NOT TARGET PkgConfig::liburing)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(liburing REQUIRED IMPORTED_TARGET liburing>=2.3)
+  endif()
+
+  # A static libkvikio with the io_uring HTTP transport links OpenSSL >= 3.0 into its consumers.
+  # Always invoke find_package(OpenSSL 3.0 ...) so version >= 3.0 is enforced even if a consumer
+  # already created older OpenSSL::SSL / OpenSSL::Crypto targets.
+  if(KvikIO_IO_URING_HTTP_SUPPORT)
+    find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+  endif()
+
+  if(KvikIO_REMOTE_SUPPORT)
+    if(NOT TARGET OpenSSL::Crypto)
+      find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    endif()
+    if(NOT TARGET CURL::libcurl)
+      find_package(CURL REQUIRED)
+    endif()
+  endif()
 endif()
 ]=]
 )

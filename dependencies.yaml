@@ -583,6 +583,8 @@ dependencies:
       - output_types: conda
         packages:
           - liburing>=2.3
+          - make
+          - perl
           - pkg-config
   io_uring_gpu_runtime:
     common:

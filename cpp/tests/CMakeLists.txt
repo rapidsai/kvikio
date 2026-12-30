@@ -243,7 +243,8 @@ function(kvikio_add_io_whitebox_test)
             $<$<BOOL:${cuFile_FOUND}>:KVIKIO_CUFILE_FOUND>
             $<$<BOOL:${cuFile_VERSION_API_FOUND}>:KVIKIO_CUFILE_VERSION_API_FOUND>
             KVIKIO_EXPERIMENTAL_IO_FOUND
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:KVIKIO_IO_URING_FOUND>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:KVIKIO_IO_URING_HTTP_FOUND>
   )
   target_compile_options(${_KVIKIO_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${KVIKIO_CXX_FLAGS}>")
   target_link_libraries(
@@ -256,7 +257,9 @@ function(kvikio_add_io_whitebox_test)
             GTest::gmock_main
             GTest::gtest
             GTest::gtest_main
-            $<$<BOOL:${KvikIO_IO_URING_SUPPORT}>:PkgConfig::liburing>
+            $<$<BOOL:${_kvikio_build_io_uring_support}>:PkgConfig::liburing>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::SSL>
+            $<$<BOOL:${_kvikio_build_io_uring_http_support}>:OpenSSL::Crypto>
   )
 
   set(_gpu_args "")
@@ -293,7 +296,7 @@ if(_kvikio_build_experimental_io)
   add_dependencies(kvikio_experimental_asan_tests IO_REQUEST_TEST)
   add_dependencies(kvikio_experimental_exp_only_tests IO_REQUEST_TEST)
 
-  if(KvikIO_IO_URING_SUPPORT)
+  if(_kvikio_build_io_uring_support)
     kvikio_add_io_whitebox_test(
       NAME IO_URING_COMPONENTS_TEST NO_GPU SOURCES test_io_uring_components.cpp
     )
@@ -362,6 +365,25 @@ if(_kvikio_build_experimental_io)
     add_dependencies(kvikio_experimental_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
     add_dependencies(kvikio_experimental_asan_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
     add_dependencies(kvikio_experimental_exp_only_tests IO_CONTEXT_WITHOUT_IO_URING_TEST)
+  endif()
+
+  if(_kvikio_build_io_uring_http_support)
+    kvikio_add_io_whitebox_test(
+      NAME
+      HTTP_CODEC_TEST
+      NO_GPU
+      SOURCES
+      http/http_test_support.cpp
+      http/test_http_conformance_vectors.cpp
+      http/test_http_content_range.cpp
+      http/test_http_iovec_sink.cpp
+      http/test_http_request_head.cpp
+      http/test_http_s3_responses.cpp
+      http/test_http_split_fuzz.cpp
+    )
+    set_tests_properties(HTTP_CODEC_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
+    add_dependencies(kvikio_experimental_tests HTTP_CODEC_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_CODEC_TEST)
   endif()
 endif()
 

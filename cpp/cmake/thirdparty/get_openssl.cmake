@@ -7,6 +7,16 @@
 
 # Wheel-only dependency. CPM caches pristine upstream source; all generated files stay in this build
 # tree. Curl probes OpenSSL during configuration, so the libraries must already exist then.
+include_guard(DIRECTORY)
+
+block(SCOPE_FOR VARIABLES PROPAGATE OPENSSL_USE_STATIC_LIBS OPENSSL_INCLUDE_DIR OPENSSL_SSL_LIBRARY
+      OPENSSL_CRYPTO_LIBRARY _kvikio_static_openssl_resolved
+)
+# Ensure CPM downloads the pinned OpenSSL source even under -DCPM_LOCAL_PACKAGES_ONLY=ON or
+# -DCPM_USE_LOCAL_PACKAGES=ON when included directly from cpp/CMakeLists.txt.
+set(CPM_LOCAL_PACKAGES_ONLY OFF)
+set(CPM_USE_LOCAL_PACKAGES OFF)
+
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_CROSSCOMPILING)
   message(FATAL_ERROR "Bundled OpenSSL requires a native Linux build")
 endif()
@@ -114,3 +124,5 @@ set(OPENSSL_INCLUDE_DIR "${openssl_root}/include")
 set(OPENSSL_SSL_LIBRARY "${openssl_root}/lib/libssl.a")
 set(OPENSSL_CRYPTO_LIBRARY "${openssl_root}/lib/libcrypto.a")
 find_package(OpenSSL ${openssl_version} EXACT REQUIRED)
+set(_kvikio_static_openssl_resolved TRUE)
+endblock()
