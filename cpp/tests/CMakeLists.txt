@@ -384,6 +384,14 @@ if(_kvikio_build_experimental_io)
     set_tests_properties(HTTP_CODEC_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 120)
     add_dependencies(kvikio_experimental_tests HTTP_CODEC_TEST)
     add_dependencies(kvikio_experimental_asan_tests HTTP_CODEC_TEST)
+
+    kvikio_add_io_whitebox_test(
+      NAME HTTP_PLACEMENT_TEST NO_GPU SOURCES http/test_http_placement.cpp
+    )
+    target_link_options(HTTP_PLACEMENT_TEST PRIVATE "LINKER:--wrap=io_uring_register_iowq_aff")
+    set_tests_properties(HTTP_PLACEMENT_TEST PROPERTIES LABELS "experimental_io" TIMEOUT 60)
+    add_dependencies(kvikio_experimental_tests HTTP_PLACEMENT_TEST)
+    add_dependencies(kvikio_experimental_asan_tests HTTP_PLACEMENT_TEST)
   endif()
 endif()
 

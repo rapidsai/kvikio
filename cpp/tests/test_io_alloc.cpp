@@ -47,6 +47,9 @@
 #include "experimental/object.hpp"
 #include "experimental/read_request.hpp"
 #include "experimental/transport.hpp"
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+#include "experimental/http/placement/reactor_placement.hpp"
+#endif
 #include "utils/io_test_utils.hpp"
 #include "utils/io_uring_test_utils.hpp"
 #include "utils/utils.hpp"
@@ -79,6 +82,16 @@ struct StartupFault {
   bool hit{false};
 };
 thread_local StartupFault* startup_fault = nullptr;
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+// Per-thread 1-based allocation fault injector supporting single-shot (`sustained == false`)
+// and sustained (`sustained == true`) OOM sweeps.
+struct ThreadAllocFault {
+  std::size_t count{0};
+  std::size_t fail_from{0};
+  bool sustained{false};
+};
+thread_local ThreadAllocFault* thread_alloc_fault = nullptr;
+#endif
 std::atomic<std::thread::id> fail_target_tid{};
 
 #if KVIKIO_ENABLE_ALLOC_HOOK
@@ -94,6 +107,17 @@ void* counted(std::size_t size, std::size_t alignment = 0)
     }
     --startup_fault->skip;
   }
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+  if (thread_alloc_fault != nullptr) {
+    ++thread_alloc_fault->count;
+    if (thread_alloc_fault->fail_from != 0) {
+      bool const should_fail = thread_alloc_fault->sustained
+                                 ? (thread_alloc_fault->count >= thread_alloc_fault->fail_from)
+                                 : (thread_alloc_fault->count == thread_alloc_fault->fail_from);
+      if (should_fail) { throw std::bad_alloc{}; }
+    }
+  }
+#endif
   if (fail_once_armed.load(std::memory_order_acquire) &&
       size >= fail_min_size.load(std::memory_order_relaxed)) {
     auto const target = fail_target_tid.load(std::memory_order_relaxed);
@@ -1214,3 +1238,125 @@ TEST_F(IoAllocTest, slice_device_tracker_and_device_prepare_desc_are_zero_alloca
   ASSERT_TRUE(waiter.value.has_value());
   EXPECT_EQ(*waiter.value, 12288U);
 }
+
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+TEST_F(IoAllocTest, http_placement_and_iowq_result_oom_noexcept)
+{
+  namespace http = kvikio::experimental::detail::http;
+
+  // Enable runtime DEBUG logging so WARN/DEBUG log formatting allocations inside noexcept
+  // placement helpers are also exercised under injected bad_alloc.
+  auto& logger           = kvikio::default_logger();
+  auto const saved_level = logger.level();
+  kvikio::detail::ScopeExit restore_level([&]() noexcept { logger.set_level(saved_level); });
+  logger.set_level(rapids_logger::level_enum::debug);
+
+  auto const mine = http::get_current_thread_affinity();
+  ASSERT_FALSE(mine.empty());
+
+  http::http_pool_plan plan;
+  plan.num_reactors        = 1;
+  plan.pin_cpus            = {mine.front()};
+  auto const expected_iowq = http::compute_iowq_cpus(mine, plan.pin_cpus);
+
+  // 1. apply_reactor_thread_placement under single-shot (fail_at) and sustained (fail_from) OOM.
+  for (bool const sustained : {false, true}) {
+    for (bool const raise : {false, true}) {
+      bool clean                                 = false;
+      [[maybe_unused]] std::size_t injected_runs = 0;
+      for (std::size_t n = 1; n < 1000 && !clean; ++n) {
+        http::reset_placement_warnings_for_testing();
+        http::reactor_placement placed;
+        std::vector<int> before;
+        std::vector<int> after;
+        std::size_t made = 0;
+        std::thread([&] {
+          before = http::get_current_thread_affinity();
+          {
+            ThreadAllocFault fault{0, n, sustained};
+            kvikio::detail::ScopeExit disarm([]() noexcept { thread_alloc_fault = nullptr; });
+            thread_alloc_fault = &fault;
+            placed             = http::apply_reactor_thread_placement(plan, 0, raise);
+            made               = fault.count;
+          }
+          after = http::get_current_thread_affinity();
+        }).join();
+        clean = made < n;
+        if (!clean) { ++injected_runs; }
+        SCOPED_TRACE(::testing::Message()
+                     << "fail " << (sustained ? "from" : "at") << " allocation " << n << " of "
+                     << made << (raise ? ", raise priority" : ""));
+        if (placed.pinned) {
+          EXPECT_EQ(placed.cpu, mine.front());
+          EXPECT_EQ(after, (std::vector<int>{mine.front()}));
+          EXPECT_TRUE(placed.iowq_cpus.empty() || placed.iowq_cpus == expected_iowq);
+          if (placed.priority.achieved == http::reactor_priority::kind::realtime_fifo) {
+            EXPECT_EQ(placed.priority.description,
+                      "SCHED_FIFO " + std::to_string(placed.priority.value));
+          } else if (placed.priority.achieved == http::reactor_priority::kind::nice) {
+            EXPECT_EQ(placed.priority.description, "nice " + std::to_string(placed.priority.value));
+          } else {
+            EXPECT_EQ(placed.priority.value, 0);
+          }
+        } else {
+          EXPECT_EQ(placed.cpu, -1);
+          EXPECT_EQ(after, before);
+          EXPECT_TRUE(placed.iowq_cpus.empty());
+        }
+        if (clean) {
+          EXPECT_TRUE(placed.pinned);
+          EXPECT_EQ(placed.iowq_cpus, expected_iowq);
+          EXPECT_FALSE(placed.priority.description.empty());
+        }
+      }
+      EXPECT_TRUE(clean);
+      EXPECT_GT(injected_runs, 0U);
+    }
+  }
+
+  // 2. handle_iowq_affinity_result under single-shot (fail_at) and sustained (fail_from) OOM.
+  {
+    ThreadAllocFault fault{0, 1, /*sustained=*/true};
+    bool ok = false;
+    {
+      kvikio::detail::ScopeExit disarm([]() noexcept { thread_alloc_fault = nullptr; });
+      thread_alloc_fault = &fault;
+      ok                 = http::handle_iowq_affinity_result(0);
+    }
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(fault.count, 0U);
+  }
+
+  for (int const rc : {-EINVAL, -ENOSYS, -EPERM}) {
+    for (bool const sustained : {false, true}) {
+      bool clean                = false;
+      std::size_t injected_runs = 0;
+      for (std::size_t n = 1; n < 1000 && !clean; ++n) {
+        http::reset_placement_warnings_for_testing();
+        bool ok          = true;
+        std::size_t made = 0;
+        {
+          ThreadAllocFault fault{0, n, sustained};
+          kvikio::detail::ScopeExit disarm([]() noexcept { thread_alloc_fault = nullptr; });
+          thread_alloc_fault = &fault;
+          ok                 = http::handle_iowq_affinity_result(rc);
+          made               = fault.count;
+        }
+        EXPECT_FALSE(ok);
+        clean = made < n;
+        if (!clean) { ++injected_runs; }
+      }
+      EXPECT_TRUE(clean);
+      if (rc == -EINVAL || rc == -ENOSYS) {
+#if KVIKIO_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_WARN
+        EXPECT_GT(injected_runs, 0U);
+#endif
+      } else {
+#if KVIKIO_LOG_ACTIVE_LEVEL <= RAPIDS_LOGGER_LOG_LEVEL_DEBUG
+        EXPECT_GT(injected_runs, 0U);
+#endif
+      }
+    }
+  }
+}
+#endif

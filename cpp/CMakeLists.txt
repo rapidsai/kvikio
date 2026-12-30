@@ -316,6 +316,8 @@ if(_kvikio_build_experimental_io)
       "src/experimental/http/codec/iovec_sink.cpp"
       "src/experimental/http/codec/request_head.cpp"
       "src/experimental/http/codec/response_parser.cpp"
+      "src/experimental/http/placement/net_topology.cpp"
+      "src/experimental/http/placement/reactor_placement.cpp"
     )
   endif()
   # Compile experimental sources with hidden default visibility so only explicitly exported public
