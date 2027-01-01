@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -441,6 +441,7 @@ void partition_slices(std::span<ReadSlice const> slices,
 
 HttpTransport::HttpTransport(HttpOptions options,
                              http::http_pool_placement placement,
+                             std::shared_ptr<HostStagingAllocator> host_staging_allocator,
                              CudaFaultCallback on_cuda_fault,
                              WorkerExitListener* on_exit,
                              std::stop_token close_stop)
@@ -452,14 +453,30 @@ HttpTransport::HttpTransport(HttpOptions options,
   auto const num_reactors = _placement.plan.num_reactors;
   assert(num_reactors > 0);
 
-  // Create per-context pinned host staging pool (empty = 0 CUDA calls) before starting DNS/TLS or
-  // reactor threads so any staging failure rolls back cleanly. Intervals were already validated
-  // across local + remote pools by `validate_external_staging_blocks()`.
-  _staging = HostStagingPool::create(_options.host_staging,
-                                     num_reactors,
-                                     /*device_id=*/-1,
-                                     _placement.plan.pin_cpus,
-                                     /*validate_intervals=*/false);
+  // Create per-context pinned host staging pool or dynamic domain (empty/disabled = 0 CUDA calls)
+  // before starting DNS/TLS or reactor threads so any staging failure rolls back cleanly.
+  if (host_staging_allocator != nullptr) {
+    HostStagingDomainSpec const spec{HostStagingTransportKind::HTTP, -1, num_reactors};
+    auto const plan = host_staging_allocator->plan_domain(spec);
+    if (plan.enabled && !_options.hold_slot_during_copy) {
+      throw std::invalid_argument(
+        "kvikio: host_staging_allocator requires http->hold_slot_during_copy to be true when HTTP "
+        "dynamic staging is enabled");
+    }
+    std::size_t max_single_alloc_blocks = 64U;
+    if (plan.enabled && plan.block_bytes != 0U) {
+      max_single_alloc_blocks = std::max(max_single_alloc_blocks,
+                                         1U + (_options.max_segment_bytes - 1U) / plan.block_bytes);
+    }
+    _dynamic_staging = DynamicStagingDomain::create(
+      std::move(host_staging_allocator), spec, max_single_alloc_blocks);
+  } else {
+    _staging = HostStagingPool::create(_options.host_staging,
+                                       num_reactors,
+                                       /*device_id=*/-1,
+                                       _placement.plan.pin_cpus,
+                                       /*validate_intervals=*/false);
+  }
 
   // Eagerly construct context-wide OpenSSL TLS provider and DNS resolver thread so any trust-store,
   // TLS config, or thread-start failure propagates immediately and rolls back cleanly.
@@ -476,7 +493,9 @@ HttpTransport::HttpTransport(HttpOptions options,
     rcfg.thread_name   = "kvikio-http-" + std::to_string(i);
     rcfg.on_cuda_fault = _on_cuda_fault;
     rcfg.on_exit       = on_exit;
-    if (!_staging.empty()) {
+    if (_dynamic_staging != nullptr) {
+      rcfg.dynamic_staging = &_dynamic_staging->partition(i);
+    } else if (!_staging.empty()) {
       rcfg.staging_blocks      = _staging.blocks_for_reactor(i);
       rcfg.staging_block_bytes = _staging.block_bytes();
     }
@@ -825,11 +844,12 @@ void HttpTransport::submit(RequestCore& owner,
                            bool has_device_target)
 {
   assert(non_empty_slices != 0 && total_bytes != 0);
-  if (has_device_target && _staging.empty()) {
+  if (has_device_target && _staging.empty() && _dynamic_staging == nullptr) {
     throw std::system_error(
       ENOTSUP,
       std::generic_category(),
-      "kvikio: device reads require a host staging pool (configure HttpOptions::host_staging)");
+      "kvikio: device reads require a host staging pool (configure HttpOptions::host_staging or "
+      "IoContextOptions::host_staging_allocator)");
   }
   if (_reactors.empty()) {
     throw std::system_error(
@@ -1737,14 +1757,20 @@ void HttpTransport::resolve_footer_objects(
   if (callback_error != nullptr) { std::rethrow_exception(callback_error); }
 }
 
-std::unique_ptr<Transport> make_http_transport(HttpOptions const& options,
-                                               http::http_pool_placement const& placement,
-                                               CudaFaultCallback on_cuda_fault,
-                                               WorkerExitListener* on_exit,
-                                               std::stop_token close_stop)
+std::unique_ptr<Transport> make_http_transport(
+  HttpOptions const& options,
+  http::http_pool_placement const& placement,
+  std::shared_ptr<HostStagingAllocator> host_staging_allocator,
+  CudaFaultCallback on_cuda_fault,
+  WorkerExitListener* on_exit,
+  std::stop_token close_stop)
 {
-  return std::make_unique<HttpTransport>(
-    options, placement, on_cuda_fault, on_exit, std::move(close_stop));
+  return std::make_unique<HttpTransport>(options,
+                                         placement,
+                                         std::move(host_staging_allocator),
+                                         on_cuda_fault,
+                                         on_exit,
+                                         std::move(close_stop));
 }
 
 }  // namespace kvikio::experimental::detail

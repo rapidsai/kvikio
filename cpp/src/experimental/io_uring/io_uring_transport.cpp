@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -63,47 +63,67 @@ int probe_io_uring() noexcept
 IoUringTransport::IoUringTransport(IoUringOptions const& io_uring,
                                    HostStagingOptions const& host_staging,
                                    std::span<ReactorGroup const> reactor_groups,
+                                   std::shared_ptr<HostStagingAllocator> host_staging_allocator,
                                    CudaFaultCallback on_cuda_fault,
                                    WorkerExitListener* on_exit)
   : _options{io_uring}
 {
   if (reactor_groups.empty()) {
-    _staging_pools.reserve(1);
-    _staging_pools.push_back(HostStagingPool::create(host_staging, io_uring.num_reactors));
-    auto const& pool    = _staging_pools.back();
-    _host_staging_bytes = pool.total_bytes();
+    bool staged                       = false;
+    DynamicStagingDomain* dyn_domain  = nullptr;
+    HostStagingPool const* fixed_pool = nullptr;
+    if (host_staging_allocator != nullptr) {
+      HostStagingDomainSpec const spec{HostStagingTransportKind::LOCAL, -1, io_uring.num_reactors};
+      auto domain =
+        DynamicStagingDomain::create(std::move(host_staging_allocator), spec, std::size_t{64});
+      if (domain != nullptr) {
+        dyn_domain = domain.get();
+        staged     = true;
+        _dynamic_domains.push_back(std::move(domain));
+      }
+    } else {
+      _staging_pools.reserve(1);
+      _staging_pools.push_back(HostStagingPool::create(host_staging, io_uring.num_reactors));
+      fixed_pool          = &_staging_pools.back();
+      _host_staging_bytes = fixed_pool->total_bytes();
+      staged              = !fixed_pool->empty();
+    }
 
     _reactors.reserve(io_uring.num_reactors);
     _all_read_reactors.reserve(io_uring.num_reactors);
-    if (!pool.empty()) { _staged_read_reactors.reserve(io_uring.num_reactors); }
+    if (staged) { _staged_read_reactors.reserve(io_uring.num_reactors); }
     for (std::size_t i = 0; i < io_uring.num_reactors; ++i) {
       ReactorConfig config{
         io_uring.use_direct_io, io_uring.slices_per_pass, io_uring.low_service_interval};
       config.on_cuda_fault = on_cuda_fault;
-      if (!pool.empty()) {
-        config.staging_blocks      = pool.blocks_for_reactor(i);
-        config.staging_block_bytes = pool.block_bytes();
+      if (dyn_domain != nullptr) {
+        config.dynamic_staging = &dyn_domain->partition(i);
+      } else if (fixed_pool != nullptr && !fixed_pool->empty()) {
+        config.staging_blocks      = fixed_pool->blocks_for_reactor(i);
+        config.staging_block_bytes = fixed_pool->block_bytes();
       }
       _reactors.push_back(std::make_unique<IoUringReactor>(
         std::move(config), "kvikio-iour-" + std::to_string(i), on_exit));
       auto* const raw = _reactors.back().get();
       _all_read_reactors.push_back(raw);
-      if (!pool.empty()) { _staged_read_reactors.push_back(raw); }
+      if (staged) { _staged_read_reactors.push_back(raw); }
     }
   } else {
-    if (!host_staging.blocks.empty() || host_staging.blocks_owner != nullptr) {
-      throw_invalid(
-        "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
-        "level");
+    if (host_staging_allocator == nullptr) {
+      if (!host_staging.blocks.empty() || host_staging.blocks_owner != nullptr) {
+        throw_invalid(
+          "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
+          "level");
+      }
+      // Validate cross-group external staging blocks and CPU affinity for every group before
+      // allocating staging pools or starting workers.
+      std::vector<HostStagingOptions const*> group_stagings;
+      group_stagings.reserve(reactor_groups.size());
+      for (auto const& group : reactor_groups) {
+        if (group.host_staging.has_value()) { group_stagings.push_back(&*group.host_staging); }
+      }
+      validate_external_staging_blocks(group_stagings);
     }
-    // Validate cross-group external staging blocks and CPU affinity for every group before
-    // allocating staging pools or starting workers.
-    std::vector<HostStagingOptions const*> group_stagings;
-    group_stagings.reserve(reactor_groups.size());
-    for (auto const& group : reactor_groups) {
-      if (group.host_staging.has_value()) { group_stagings.push_back(&*group.host_staging); }
-    }
-    validate_external_staging_blocks(group_stagings);
 
     std::vector<std::vector<int>> resolved_cpus;
     resolved_cpus.reserve(reactor_groups.size());
@@ -117,32 +137,53 @@ IoUringTransport::IoUringTransport(IoUringOptions const& io_uring,
 
     _num_groups = reactor_groups.size();
     _groups     = std::make_unique<GroupState[]>(_num_groups);
-    _staging_pools.reserve(_num_groups);
+    if (host_staging_allocator != nullptr) {
+      _dynamic_domains.reserve(_num_groups);
+    } else {
+      _staging_pools.reserve(_num_groups);
+    }
     _reactors.reserve(total_reactors);
     _all_read_reactors.reserve(total_readers);
     _staged_read_reactors.reserve(total_readers);
 
     for (std::size_t g = 0; g < _num_groups; ++g) {
-      auto const& group         = reactor_groups[g];
-      auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
-      auto const& effective_staging =
-        group.host_staging.has_value() ? *group.host_staging : host_staging;
-      _staging_pools.push_back(HostStagingPool::create(effective_staging,
-                                                       group_reactors,
-                                                       group.device_id,
-                                                       resolved_cpus[g],
-                                                       /*validate_intervals=*/false));
-      auto const& pool = _staging_pools.back();
-      if (pool.total_bytes() > std::numeric_limits<std::size_t>::max() - _host_staging_bytes) {
-        throw_invalid("host staging size overflows");
+      auto const& group                 = reactor_groups[g];
+      auto const group_reactors         = group.num_read_reactors + group.num_write_reactors;
+      DynamicStagingDomain* dyn_domain  = nullptr;
+      HostStagingPool const* fixed_pool = nullptr;
+      bool group_staged                 = false;
+
+      if (host_staging_allocator != nullptr) {
+        HostStagingDomainSpec const spec{
+          HostStagingTransportKind::LOCAL, group.device_id, group_reactors};
+        auto domain = DynamicStagingDomain::create(host_staging_allocator, spec, std::size_t{64});
+        if (domain != nullptr) {
+          dyn_domain   = domain.get();
+          group_staged = true;
+          _dynamic_domains.push_back(std::move(domain));
+        }
+      } else {
+        auto const& effective_staging =
+          group.host_staging.has_value() ? *group.host_staging : host_staging;
+        _staging_pools.push_back(HostStagingPool::create(effective_staging,
+                                                         group_reactors,
+                                                         group.device_id,
+                                                         resolved_cpus[g],
+                                                         /*validate_intervals=*/false));
+        fixed_pool = &_staging_pools.back();
+        if (fixed_pool->total_bytes() >
+            std::numeric_limits<std::size_t>::max() - _host_staging_bytes) {
+          throw_invalid("host staging size overflows");
+        }
+        _host_staging_bytes += fixed_pool->total_bytes();
+        group_staged = !fixed_pool->empty();
       }
-      _host_staging_bytes += pool.total_bytes();
 
       auto& state       = _groups[g];
       state.device_id   = group.device_id;
       state.read_begin  = _all_read_reactors.size();
       state.read_count  = group.num_read_reactors;
-      state.has_staging = !pool.empty();
+      state.has_staging = group_staged;
 
       auto const prefix     = "kv-g" + std::to_string(group.device_id);
       std::size_t pool_slot = 0;
@@ -152,15 +193,17 @@ IoUringTransport::IoUringTransport(IoUringOptions const& io_uring,
         config.on_cuda_fault = on_cuda_fault;
         config.device_id     = group.device_id;
         config.cpus          = resolved_cpus[g];
-        if (!pool.empty()) {
-          config.staging_blocks      = pool.blocks_for_reactor(pool_slot);
-          config.staging_block_bytes = pool.block_bytes();
+        if (dyn_domain != nullptr) {
+          config.dynamic_staging = &dyn_domain->partition(pool_slot);
+        } else if (fixed_pool != nullptr && !fixed_pool->empty()) {
+          config.staging_blocks      = fixed_pool->blocks_for_reactor(pool_slot);
+          config.staging_block_bytes = fixed_pool->block_bytes();
         }
         _reactors.push_back(std::make_unique<IoUringReactor>(
           std::move(config), prefix + "-r" + std::to_string(r), on_exit));
         auto* const raw = _reactors.back().get();
         _all_read_reactors.push_back(raw);
-        if (!pool.empty()) { _staged_read_reactors.push_back(raw); }
+        if (group_staged) { _staged_read_reactors.push_back(raw); }
       }
       state.write_begin = _reactors.size();
       state.write_count = group.num_write_reactors;
@@ -170,9 +213,11 @@ IoUringTransport::IoUringTransport(IoUringOptions const& io_uring,
         config.on_cuda_fault = on_cuda_fault;
         config.device_id     = group.device_id;
         config.cpus          = resolved_cpus[g];
-        if (!pool.empty()) {
-          config.staging_blocks      = pool.blocks_for_reactor(pool_slot);
-          config.staging_block_bytes = pool.block_bytes();
+        if (dyn_domain != nullptr) {
+          config.dynamic_staging = &dyn_domain->partition(pool_slot);
+        } else if (fixed_pool != nullptr && !fixed_pool->empty()) {
+          config.staging_blocks      = fixed_pool->blocks_for_reactor(pool_slot);
+          config.staging_block_bytes = fixed_pool->block_bytes();
         }
         _reactors.push_back(std::make_unique<IoUringReactor>(
           std::move(config), prefix + "-w" + std::to_string(w), on_exit));
@@ -205,6 +250,18 @@ bool IoUringTransport::accepts(ObjectImpl const& object) const noexcept
 {
   return object.kind() == ObjectImpl::Kind::LOCAL_FILE &&
          dynamic_cast<LocalFile const*>(&object) != nullptr;
+}
+
+std::size_t IoUringTransport::host_staging_bytes() const noexcept
+{
+  if (!_dynamic_domains.empty()) {
+    std::size_t total = 0;
+    for (auto const& domain : _dynamic_domains) {
+      total += domain->held_bytes();
+    }
+    return total;
+  }
+  return _host_staging_bytes;
 }
 
 bool IoUringTransport::supports_device_reads(int device_id) const noexcept
@@ -436,8 +493,12 @@ std::unique_ptr<Transport> make_io_uring_transport(IoContextOptions const& optio
                                                    CudaFaultCallback on_cuda_fault,
                                                    WorkerExitListener* on_exit)
 {
-  return std::make_unique<IoUringTransport>(
-    options.io_uring, options.host_staging, options.reactor_groups, on_cuda_fault, on_exit);
+  return std::make_unique<IoUringTransport>(options.io_uring,
+                                            options.host_staging,
+                                            options.reactor_groups,
+                                            options.host_staging_allocator,
+                                            on_cuda_fault,
+                                            on_exit);
 }
 
 }  // namespace kvikio::experimental::detail

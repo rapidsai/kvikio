@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,10 +8,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #include <kvikio/shim/cuda.hpp>
 
+#include "experimental/io_uring/dynamic_staging.hpp"
 #include "experimental/local_file.hpp"
 
 namespace kvikio::experimental::detail {
@@ -182,6 +184,138 @@ PlanStep plan_staged_device_op(RequestNode& node,
   bool const finished_slice = node.byte_cursor >= slice.range.size;
   if (finished_slice) { node.finish_current_slice(); }
   return {logical_bytes, finished_slice};
+}
+
+DynamicPlanResult plan_staged_device_op_dynamic(RequestNode& node,
+                                                IoUringOp& op,
+                                                GpuSlotState& gpu,
+                                                DynamicStagingPartition& partition,
+                                                std::size_t slot_iov_capacity,
+                                                bool use_direct_io,
+                                                std::size_t backlog,
+                                                CUresult (*bind_cuda_ctx)(void*) noexcept,
+                                                void* bind_ctx_arg) noexcept
+{
+  assert(!node.empty());
+  auto const block_bytes = partition.block_bytes();
+  assert(block_bytes != 0U && slot_iov_capacity != 0U);
+
+  auto const* const file_ptr = dynamic_cast<LocalFile const*>(node.object());
+  if (file_ptr == nullptr) {
+    try {
+      throw std::invalid_argument("io_uring reactor: request holds a foreign object");
+    } catch (...) {
+      return {DynamicPlanStatus::FAILED, {}, std::current_exception()};
+    }
+  }
+  auto const& file       = *file_ptr;
+  auto const slice_index = node.slice_index;
+  auto const& slice      = node.slices()[slice_index];
+  auto const remaining   = slice.range.size - node.byte_cursor;
+  auto const logical_off = slice.range.offset + node.byte_cursor;
+  auto const& alignment  = file.alignment();
+  auto const file_size   = file.size();
+  assert(remaining > 0U && logical_off + remaining <= file_size);
+
+  bool const direct_capable =
+    direct_io_available(use_direct_io, file.direct_io_fd()) && alignment.supported &&
+    alignment.offset_align != 0 && alignment.mem_align != 0 &&
+    alignment.offset_align <= max_dynamic_io_size && (block_bytes % alignment.offset_align == 0U);
+
+  std::size_t usable_blocks = slot_iov_capacity;
+  if (auto const parked_target = partition.reserved_target(); parked_target > 0U) {
+    usable_blocks = std::min(usable_blocks, parked_target);
+  }
+  auto const max_bytes = usable_blocks > (std::numeric_limits<std::size_t>::max() / block_bytes)
+                           ? std::numeric_limits<std::size_t>::max()
+                           : usable_blocks * block_bytes;
+  auto const target  = std::min(dynamic_io_target(backlog, usable_blocks, block_bytes), max_bytes);
+  auto logical_bytes = std::min(remaining, target);
+  ByteRange phys_range{logical_off, logical_bytes};
+  bool can_direct = false;
+  if (direct_capable) {
+    auto const align          = std::size_t{alignment.offset_align};
+    auto const head_pad       = logical_off % align;
+    auto const max_phys_bytes = (std::min(max_bytes, max_dynamic_io_size) / align) * align;
+    if (max_phys_bytes > head_pad) {
+      auto const direct_logical = std::min(logical_bytes, max_phys_bytes - head_pad);
+      auto const candidate =
+        align_to_physical(ByteRange{logical_off, direct_logical}, file_size, align);
+      if (candidate.size != 0U && candidate.size <= max_bytes) {
+        logical_bytes = direct_logical;
+        phys_range    = candidate;
+        can_direct    = true;
+      }
+    }
+  }
+
+  assert(logical_bytes > 0U && phys_range.size > 0U);
+  auto const needed_blocks = 1U + (phys_range.size - 1U) / block_bytes;
+  assert(needed_blocks <= usable_blocks && gpu.staging_block_ptrs.capacity() >= needed_blocks);
+  gpu.staging_block_ptrs.resize(needed_blocks, nullptr);
+  std::exception_ptr alloc_err;
+  auto const outcome =
+    partition.try_allocate(gpu.staging_block_ptrs, alloc_err, bind_cuda_ctx, bind_ctx_arg);
+  if (outcome != DynamicAllocOutcome::OK) {
+    gpu.staging_block_ptrs.clear();
+    if (outcome == DynamicAllocOutcome::PARK) { return {DynamicPlanStatus::PARK, {}, nullptr}; }
+    return {DynamicPlanStatus::FAILED, {}, alloc_err};
+  }
+
+  op.clear();
+  gpu.staging_block_indices.clear();
+
+  op.coordinator    = node.owner;
+  op.file           = &file;
+  op.observer       = node.observer();
+  op.slice          = &slice;
+  op.slice_index    = slice_index;
+  op.io_range       = phys_range;
+  op.expected_bytes = (logical_off - phys_range.offset) + logical_bytes;
+
+  std::size_t fill_remaining = phys_range.size;
+  for (void* const blk : gpu.staging_block_ptrs) {
+    auto const chunk_len = std::min(block_bytes, fill_remaining);
+    op.iovecs.push_back(iovec{blk, chunk_len});
+    fill_remaining -= chunk_len;
+  }
+  assert(fill_remaining == 0U);
+
+  if (can_direct && !is_direct_io_compatible(phys_range, op.iovecs.span(), alignment)) {
+    can_direct            = false;
+    op.io_range           = ByteRange{logical_off, logical_bytes};
+    op.expected_bytes     = logical_bytes;
+    auto const buf_blocks = 1U + (logical_bytes - 1U) / block_bytes;
+    if (gpu.staging_block_ptrs.size() > buf_blocks) {
+      auto const excess = gpu.staging_block_ptrs.size() - buf_blocks;
+      partition.release_unused_blocks(
+        std::span<void* const>{gpu.staging_block_ptrs.data() + buf_blocks, excess});
+      gpu.staging_block_ptrs.resize(buf_blocks);
+    }
+    op.iovecs.clear();
+    std::size_t rem = logical_bytes;
+    for (void* const blk : gpu.staging_block_ptrs) {
+      auto const len = std::min(block_bytes, rem);
+      op.iovecs.push_back(iovec{blk, len});
+      rem -= len;
+    }
+    assert(rem == 0U);
+  }
+
+  op.fd               = can_direct ? file.direct_io_fd() : file.buffered_fd();
+  op.use_direct_io    = can_direct;
+  gpu.logical_range   = ByteRange{logical_off, logical_bytes};
+  gpu.has_host_target = false;
+  gpu.allow_fixed     = false;
+  gpu.used_fixed      = false;
+  gpu.device_settled  = false;
+  configure_slot_device_intersection(gpu, node, slice);
+
+  node.byte_cursor += logical_bytes;
+  node.consume_bytes(logical_bytes);
+  bool const finished_slice = node.byte_cursor >= slice.range.size;
+  if (finished_slice) { node.finish_current_slice(); }
+  return {DynamicPlanStatus::OK, {logical_bytes, finished_slice}, nullptr};
 }
 
 void build_h2d_segments(IoUringOp const& op,

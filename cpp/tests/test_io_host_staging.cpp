@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,14 +9,22 @@
 
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
+#include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,6 +35,7 @@
 #include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
+#include "experimental/io_uring/dynamic_staging.hpp"
 #include "experimental/io_uring/host_staging.hpp"
 #include "utils/cuda_fault_injection.hpp"
 #include "utils/gpu_test_utils.hpp"
@@ -443,4 +452,565 @@ TEST(HostStagingPoolTest, self_allocated_validation_and_cuda_fault_rollback)
     EXPECT_EQ(release.script.total_calls.load(), 1U);
     EXPECT_EQ(current_cuda_context(), other.ctx);
   }
+}
+
+namespace {
+
+class TestDynamicAllocator final : public kx::HostStagingAllocator {
+ public:
+  TestDynamicAllocator(std::size_t total_blocks,
+                       std::size_t block_bytes,
+                       std::size_t initial_per_reactor,
+                       std::chrono::milliseconds timeout = std::chrono::milliseconds{40})
+    : _slab{total_blocks, block_bytes},
+      _block_bytes{block_bytes},
+      _initial_per_reactor{initial_per_reactor},
+      _timeout{timeout}
+  {
+    auto opts = _slab.options();
+    _free.assign(opts.blocks.begin(), opts.blocks.end());
+  }
+
+  [[nodiscard]] kx::HostStagingDomainPlan plan_domain(
+    kx::HostStagingDomainSpec const& /*domain*/) const override
+  {
+    return kx::HostStagingDomainPlan{
+      .enabled                    = true,
+      .block_bytes                = _block_bytes,
+      .initial_blocks_per_reactor = _initial_per_reactor,
+    };
+  }
+
+  [[nodiscard]] kx::HostStagingAllocResult allocate_blocks(
+    kx::HostStagingDomainSpec const& /*domain*/, std::span<void*> out_blocks) noexcept override
+  {
+    alloc_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    if (inject_error != nullptr || inject_empty_error) {
+      inject_empty_error = false;
+      auto err           = inject_error;
+      inject_error       = nullptr;
+      return {kx::HostStagingAllocStatus::ERROR, err};
+    }
+    if (inject_invalid_ptr != nullptr) {
+      for (std::size_t i = 0; i < out_blocks.size(); ++i) {
+        out_blocks[i] = inject_invalid_ptr;
+      }
+      inject_invalid_ptr = nullptr;
+      return {kx::HostStagingAllocStatus::OK, nullptr};
+    }
+    if (_free.size() < out_blocks.size()) {
+      return {kx::HostStagingAllocStatus::POOL_EXHAUSTED, nullptr};
+    }
+    for (std::size_t i = 0; i < out_blocks.size(); ++i) {
+      out_blocks[i] = _free.back();
+      _free.pop_back();
+    }
+    return {kx::HostStagingAllocStatus::OK, nullptr};
+  }
+
+  void return_blocks(kx::HostStagingDomainSpec const& /*domain*/,
+                     std::span<void* const> blocks) noexcept override
+  {
+    return_calls.fetch_add(1U, std::memory_order_relaxed);
+    returned_blocks.fetch_add(blocks.size(), std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    if (ignore_returned_invalid) {
+      ignore_returned_invalid = false;
+      return;
+    }
+    for (void* const ptr : blocks) {
+      _free.push_back(ptr);
+    }
+  }
+
+  [[nodiscard]] std::chrono::milliseconds idle_reclaim_timeout() const noexcept override
+  {
+    return _timeout;
+  }
+
+  [[nodiscard]] std::size_t pool_free_count() const
+  {
+    std::lock_guard lock{_mu};
+    return _free.size();
+  }
+
+  std::atomic<std::size_t> alloc_calls{0};
+  std::atomic<std::size_t> return_calls{0};
+  std::atomic<std::size_t> returned_blocks{0};
+  std::mutex mutable _mu;
+  bool inject_empty_error{false};
+  std::exception_ptr inject_error{};
+  void* inject_invalid_ptr{nullptr};
+  bool ignore_returned_invalid{false};
+
+ private:
+  ExternalStagingSlab _slab;
+  std::size_t _block_bytes;
+  std::size_t _initial_per_reactor;
+  std::chrono::milliseconds _timeout;
+  std::vector<void*> _free;
+};
+
+struct ScopedDynamicHooks {
+  explicit ScopedDynamicHooks(kd::DynamicStagingTestHooks hooks) noexcept
+  {
+    kd::set_dynamic_staging_test_hooks_for_testing(hooks);
+  }
+  ~ScopedDynamicHooks() noexcept { kd::set_dynamic_staging_test_hooks_for_testing({}); }
+};
+
+}  // namespace
+
+TEST(DynamicStagingTest, aba_safe_cross_partition_deficit_steal_and_idle_reclaim)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  // Exact CE-5 64 -> 4 MiB scenario scaled to 64 KiB blocks: 64 blocks on A, 0 on B.
+  auto alloc = std::make_shared<TestDynamicAllocator>(
+    /*total_blocks=*/64U, blk, /*initial_per_reactor=*/0U, std::chrono::milliseconds{25});
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::HTTP, -1, 2U};
+  auto domain = kd::DynamicStagingDomain::create(alloc, spec, 64U);
+  ASSERT_NE(domain, nullptr);
+
+  // Borrow 64 blocks into partition A via normal try_allocate + release so A holds 64 blocks
+  // (1 still in-use, 63 free).
+  auto& part_a = domain->partition(0);
+  auto& part_b = domain->partition(1);
+  part_a.on_worker_start(kd::DynamicStagingPartition::clock::now());
+  part_b.on_worker_start(kd::DynamicStagingPartition::clock::now());
+
+  std::vector<void*> a_all(64U, nullptr);
+  std::exception_ptr err;
+  ASSERT_EQ(part_a.try_allocate(a_all, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->held_bytes(), 64U * blk);
+  EXPECT_EQ(alloc->alloc_calls.load(), 1U);
+  part_a.release_blocks(std::span<void* const>{a_all.data() + 1U, 63U});
+  EXPECT_EQ(part_a.in_use_blocks(), 1U);
+
+  // B is empty and needs 4 blocks -> steals exact 4 from A (59 spliced back to A), 0 upstream!
+  std::array<void*, 4> b_lease1{};
+  ASSERT_EQ(part_b.try_allocate(b_lease1, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->alloc_calls.load(), 1U);
+  EXPECT_EQ(alloc->held_bytes(), 64U * blk);
+
+  // Return 2 blocks to B so B has 2 free locally; next B needs 4 -> steals ONLY deficit = 2 from A!
+  part_b.release_blocks(std::span<void* const>{b_lease1.data(), 2U});
+  std::array<void*, 4> b_lease2{};
+  ASSERT_EQ(part_b.try_allocate(b_lease2, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->alloc_calls.load(), 1U);
+  EXPECT_EQ(alloc->held_bytes(), 64U * blk);
+  // B now holds 6 blocks (2 from lease1 + 4 from lease2), A holds 58 (1 in-use + 57 free).
+
+  // A still has 1 block in-use -> polling idle reclaim must NOT return any blocks!
+  std::this_thread::sleep_for(std::chrono::milliseconds{35});
+  part_a.poll_idle_reclaim(/*has_local_staging_demand=*/false);
+  EXPECT_EQ(alloc->returned_blocks.load(), 0U);
+  EXPECT_EQ(alloc->held_bytes(), 64U * blk);
+
+  // Now A finishes its last in-use block and goes idle -> after timeout, A returns all 58 blocks!
+  part_a.release_blocks(std::span<void* const>{a_all.data(), 1U});
+  part_a.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+  std::this_thread::sleep_for(std::chrono::milliseconds{35});
+  part_a.poll_idle_reclaim(/*has_local_staging_demand=*/false);
+  EXPECT_EQ(alloc->returned_blocks.load(), 58U);
+  EXPECT_EQ(alloc->held_bytes(), 6U * blk);
+  EXPECT_FALSE(part_a.has_pending_reclaim_timer());
+
+  // Release B's 6 blocks and exit both workers -> all 64 blocks returned cleanly to upstream.
+  part_b.release_blocks(std::span<void* const>{b_lease1.data() + 2U, 2U});
+  part_b.release_blocks(b_lease2);
+  part_a.on_worker_exit();
+  part_b.on_worker_exit();
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  EXPECT_EQ(alloc->pool_free_count(), 64U);
+}
+
+namespace {
+
+void check_steal_during_reclaim(bool donor_exits, bool second_stealer = false)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  auto const workers        = second_stealer ? 3U : 2U;
+  auto alloc                = std::make_shared<TestDynamicAllocator>(
+    /*total_blocks=*/workers * 8U, blk, /*initial_per_reactor=*/8U, std::chrono::milliseconds{20});
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::HTTP, -1, workers};
+  auto domain  = kd::DynamicStagingDomain::create(alloc, spec, 64U);
+  auto& part_a = domain->partition(0);
+  auto& part_b = domain->partition(1);
+  part_a.on_worker_start(kd::DynamicStagingPartition::clock::now());
+  part_b.on_worker_start(kd::DynamicStagingPartition::clock::now());
+
+  // Drain B's initial 8 blocks so B must steal from A.
+  std::vector<void*> b_hold(8U, nullptr);
+  std::exception_ptr err;
+  ASSERT_EQ(part_b.try_allocate(b_hold, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+
+  std::array<void*, 8> c_hold{};
+  if (second_stealer) {
+    auto& part_c = domain->partition(2);
+    part_c.on_worker_start(kd::DynamicStagingPartition::clock::now());
+    ASSERT_EQ(part_c.try_allocate(c_hold, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  }
+  auto const calls = alloc->alloc_calls.load();
+  static std::mutex g_mu;
+  static std::condition_variable g_cv;
+  static std::array<bool, 3> g_stealer_paused;
+  static std::array<bool, 3> g_release_stealer;
+  static bool g_saw_pause_hook = false;
+  {
+    std::lock_guard lock{g_mu};
+    g_stealer_paused.fill(false);
+    g_release_stealer.fill(false);
+    g_saw_pause_hook = false;
+  }
+
+  ScopedDynamicHooks hooks{kd::DynamicStagingTestHooks{
+    .after_steal_detach =
+      [](std::size_t donor, std::size_t stealer, bool has_rem) noexcept {
+        if (donor == 0U) {
+          EXPECT_EQ(has_rem, stealer == 1U);
+          std::unique_lock lock{g_mu};
+          g_stealer_paused[stealer] = true;
+          g_cv.notify_all();
+          EXPECT_TRUE(g_cv.wait_for(
+            lock, std::chrono::seconds{5}, [stealer] { return g_release_stealer[stealer]; }));
+        }
+      },
+    .on_reclaim_pause =
+      [](std::size_t part_idx, std::uint64_t state) noexcept {
+        if (part_idx == 0U && (state & kd::DynamicStagingPartition::k_steal_count_mask) == 1U) {
+          std::lock_guard lock{g_mu};
+          g_saw_pause_hook = true;
+        }
+      },
+  }};
+
+  std::array<void*, 2> b_stolen{};
+  std::jthread stealer_thread([&] {
+    std::exception_ptr stealer_err;
+    ASSERT_EQ(part_b.try_allocate(b_stolen, stealer_err, nullptr, nullptr),
+              kd::DynamicAllocOutcome::OK);
+  });
+
+  // Wait for B to detach A's 8-block chain (taking 2, holding 6 remainder before splice-back).
+  {
+    std::unique_lock lock{g_mu};
+    ASSERT_TRUE(g_cv.wait_for(lock, std::chrono::seconds{5}, [] { return g_stealer_paused[1]; }));
+  }
+
+  // C can have registered while B owns the whole chain. C sees an empty
+  // head but finishes last, so it must use the remainder for its own request.
+  std::array<void*, 1> c_stolen{};
+  std::jthread last;
+  if (second_stealer) {
+    last = std::jthread([&] {
+      std::exception_ptr error;
+      EXPECT_EQ(domain->partition(2).try_allocate(c_stolen, error, nullptr, nullptr),
+                kd::DynamicAllocOutcome::OK);
+    });
+    std::unique_lock lock{g_mu};
+    ASSERT_TRUE(g_cv.wait_for(lock, std::chrono::seconds{5}, [] { return g_stealer_paused[2]; }));
+  }
+  if (donor_exits) {
+    // A must finish while B is still holding the remainder.
+    part_a.on_worker_exit();
+  } else {
+    // A queued request cancels the initial timer, then stops while the peer owns the
+    // whole chain. Even a null head must get a new deadline without further submissions.
+    part_a.poll_idle_reclaim(true);
+    EXPECT_FALSE(part_a.has_pending_reclaim_timer());
+    part_a.poll_idle_reclaim(false);
+    EXPECT_TRUE(part_a.has_pending_reclaim_timer());
+    // Let A's idle deadline expire while B is paused mid-steal.
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    auto const before_poll = kd::DynamicStagingPartition::clock::now();
+    part_a.poll_idle_reclaim(/*has_local_staging_demand=*/false);
+    EXPECT_TRUE(g_saw_pause_hook);
+    // A MUST NOT return blocks yet AND must arm a positive recheck deadline (no 0-timeout spin!).
+    EXPECT_EQ(alloc->returned_blocks.load(), 0U);
+    ASSERT_TRUE(part_a.has_pending_reclaim_timer());
+    auto const rem = part_a.time_until_reclaim(before_poll);
+    ASSERT_TRUE(rem.has_value());
+    EXPECT_GE(*rem, kd::DynamicStagingPartition::k_reclaim_recheck_interval);
+  }
+  // B publishes the remainder before dropping the final active reference.
+  {
+    std::lock_guard lock{g_mu};
+    g_release_stealer[1] = true;
+    g_cv.notify_all();
+  }
+  stealer_thread.join();
+
+  if (donor_exits) {
+    if (second_stealer) {
+      {
+        std::lock_guard lock{g_mu};
+        g_release_stealer[2] = true;
+        g_cv.notify_all();
+      }
+      last.join();
+    }
+    // All six blocks must be useful to the last stealer without a refill.
+    EXPECT_EQ(alloc->returned_blocks.load(), 0U);
+    EXPECT_EQ(alloc->held_bytes(), workers * 8U * blk);
+    auto& owner = domain->partition(workers - 1U);
+    std::array<void*, 6> remainder{};
+    auto spare         = std::span{remainder}.first(second_stealer ? 5U : 6U);
+    auto const outcome = owner.try_allocate(spare, err, nullptr, nullptr);
+    EXPECT_EQ(outcome, kd::DynamicAllocOutcome::OK);
+    EXPECT_EQ(alloc->alloc_calls.load(), calls);
+    if (outcome == kd::DynamicAllocOutcome::OK) { owner.release_blocks(spare); }
+    if (second_stealer) {
+      if (c_stolen.front() != nullptr) { owner.release_blocks(c_stolen); }
+      owner.release_blocks(c_hold);
+      owner.on_worker_exit();
+    }
+  } else {
+    part_a.poll_idle_reclaim(false);
+    EXPECT_EQ(alloc->returned_blocks.load(), 6U);
+    EXPECT_EQ(alloc->held_bytes(), 10U * blk);
+    part_a.poll_idle_reclaim(false);
+    part_a.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+    EXPECT_FALSE(part_a.has_pending_reclaim_timer());
+    part_a.on_worker_exit();
+  }
+  part_b.release_blocks(b_hold);
+  part_b.release_blocks(b_stolen);
+  part_b.note_staging_idle(kd::DynamicStagingPartition::clock::now() - std::chrono::seconds{1});
+  EXPECT_TRUE(part_b.poll_idle_reclaim(false));
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  EXPECT_EQ(alloc->pool_free_count(), workers * 8U);
+  part_b.on_worker_exit();
+}
+
+}  // namespace
+
+TEST(DynamicStagingTest, reclaim_pause_waits_for_active_stealer_remainder_then_reclaims_all)
+{
+  check_steal_during_reclaim(false);
+}
+
+TEST(DynamicStagingTest, last_stealer_adopts_exited_donor_remainder_without_waiting)
+{
+  check_steal_during_reclaim(true);
+  check_steal_during_reclaim(true, /*second_stealer=*/true);
+}
+
+TEST(DynamicStagingTest, error_classification_park_exhausted_bad_alloc_and_invalid_block_rollback)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  auto alloc                = std::make_shared<TestDynamicAllocator>(
+    /*total_blocks=*/3U, blk, /*initial_per_reactor=*/2U, std::chrono::milliseconds{50});
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::LOCAL, 0, 1U};
+  auto domain = kd::DynamicStagingDomain::create(alloc, spec, 64U);
+  auto& part  = domain->partition(0);
+  part.on_worker_start(kd::DynamicStagingPartition::clock::now());
+
+  std::array<void*, 2> held{};
+  std::exception_ptr err;
+  ASSERT_EQ(part.try_allocate(held, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(part.in_use_blocks(), 2U);
+
+  // 1. Upstream returns non-capacity ERROR (std::bad_alloc) even with in-use leases -> immediate
+  //    FAILED propagating std::bad_alloc; existing leases & held_bytes untouched.
+  {
+    std::lock_guard lock{alloc->_mu};
+    alloc->inject_error = std::make_exception_ptr(std::bad_alloc{});
+  }
+  std::array<void*, 1> bad_req{};
+  EXPECT_EQ(part.try_allocate(bad_req, err, nullptr, nullptr), kd::DynamicAllocOutcome::FAILED);
+  ASSERT_NE(err, nullptr);
+  EXPECT_THROW(std::rethrow_exception(err), std::bad_alloc);
+  EXPECT_FALSE(part.is_parked());
+  EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+
+  alloc->inject_empty_error = true;
+  EXPECT_EQ(part.try_allocate(bad_req, err, nullptr, nullptr), kd::DynamicAllocOutcome::FAILED);
+  ASSERT_NE(err, nullptr);
+  EXPECT_TRUE(kvikio::test::throws_system_error([&] { std::rethrow_exception(err); },
+                                                std::errc::not_enough_memory));
+  EXPECT_FALSE(part.is_parked());
+
+  // 2. Reject the entire invalid batch before adding it to the held count.
+  auto const reject_batch = [&](void* ptr, std::size_t count) {
+    alloc->inject_invalid_ptr      = ptr;
+    alloc->ignore_returned_invalid = true;
+    auto const returned            = alloc->returned_blocks.load();
+    std::array<void*, 2> batch{};
+    EXPECT_EQ(part.try_allocate(std::span{batch}.first(count), err, nullptr, nullptr),
+              kd::DynamicAllocOutcome::FAILED);
+    ASSERT_NE(err, nullptr);
+    EXPECT_THROW(std::rethrow_exception(err), std::invalid_argument);
+    EXPECT_EQ(alloc->returned_blocks.load(), returned + count);
+    EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+  };
+  AlignedBuffer pageable{blk};
+  {
+    ScopedCudaFault<&kvikio::cudaAPI::MemHostGetFlags> flags;
+    reject_batch(static_cast<std::uint8_t*>(pageable.data()) + 1, 1U);
+    reject_batch(pageable.data(), 2U);  // Duplicate addresses.
+    EXPECT_EQ(flags.script.total_calls.load(), 0U);
+  }
+  reject_batch(pageable.data(), 1U);
+  // Register an independent range. A suballocation of portable pinned memory
+  // can still report PORTABLE even if cuMemHostAlloc was called with flags 0.
+  auto& cuda = kvikio::cudaAPI::instance();
+  ASSERT_EQ(cuda.MemHostRegister(pageable.data(), blk, /*flags=*/0), CUDA_SUCCESS);
+  unsigned int registered_flags = 0;
+  EXPECT_EQ(cuda.MemHostGetFlags(&registered_flags, pageable.data()), CUDA_SUCCESS);
+  EXPECT_EQ(registered_flags & CU_MEMHOSTREGISTER_PORTABLE, 0U);
+  reject_batch(pageable.data(), 1U);
+  EXPECT_EQ(cuda.MemHostUnregister(pageable.data()), CUDA_SUCCESS);
+
+  {
+    ScopedCudaFault<&kvikio::cudaAPI::MemHostGetFlags> fault;
+    fault.script.set_error(CUDA_ERROR_ECC_UNCORRECTABLE, 1);
+    EXPECT_EQ(part.try_allocate(bad_req, err, nullptr, nullptr), kd::DynamicAllocOutcome::FAILED);
+    EXPECT_TRUE(kd::fatal_staging_error(err));
+    EXPECT_EQ(alloc->pool_free_count(), 1U);
+    EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+  }
+
+  // 3. Borrow the 3rd (last) block so upstream is now empty.
+  std::array<void*, 1> held3{};
+  ASSERT_EQ(part.try_allocate(held3, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->held_bytes(), 3U * blk);
+
+  // 4. Ask for 4 blocks (> 3 in-use) while upstream is POOL_EXHAUSTED -> EXHAUSTED immediately!
+  std::array<void*, 4> too_big{};
+  EXPECT_EQ(part.try_allocate(too_big, err, nullptr, nullptr), kd::DynamicAllocOutcome::EXHAUSTED);
+  EXPECT_FALSE(part.is_parked());
+
+  ASSERT_NE(err, nullptr);
+  EXPECT_TRUE(kvikio::test::throws_system_error([&] { std::rethrow_exception(err); },
+                                                std::errc::not_enough_memory));
+
+  // 5. Ask for 2 blocks (<= 3 in-use) while upstream is POOL_EXHAUSTED -> PARK!
+  std::array<void*, 2> parked_req{};
+  EXPECT_EQ(part.try_allocate(parked_req, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+  EXPECT_TRUE(part.is_parked_and_waiting());
+
+  // Releasing 2 blocks feeds reservation directly -> unparks with ZERO extra upstream calls!
+  auto const calls_before = alloc->alloc_calls.load();
+  part.release_blocks(held);
+  EXPECT_FALSE(part.is_parked_and_waiting());
+  EXPECT_TRUE(part.reserved_ready());
+  ASSERT_EQ(part.try_allocate(parked_req, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->alloc_calls.load(), calls_before);
+
+  part.release_blocks(held3);
+  part.release_blocks(parked_req);
+  part.on_worker_exit();
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  EXPECT_EQ(alloc->pool_free_count(), 3U);
+}
+
+TEST(DynamicStagingTest, multithreaded_aba_stress)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk      = 4096U;
+  constexpr std::size_t n_parts  = 4U;
+  constexpr std::size_t n_blocks = 64U;
+  auto alloc                     = std::make_shared<TestDynamicAllocator>(
+    n_blocks, blk, /*initial_per_reactor=*/4U, std::chrono::milliseconds{2});
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::HTTP, -1, n_parts};
+  auto domain = kd::DynamicStagingDomain::create(alloc, spec, 16U);
+
+  std::mutex active_mu;
+  std::unordered_set<void*> active_ptrs;
+  std::atomic<bool> dup_detected{false};
+  std::vector<std::thread> threads;
+  threads.reserve(n_parts);
+
+  for (std::size_t p = 0U; p < n_parts; ++p) {
+    threads.emplace_back([&, p] {
+      ScopedPrimaryContext worker_ctx{0};
+      auto& part = domain->partition(p);
+      part.on_worker_start(kd::DynamicStagingPartition::clock::now());
+      std::vector<void*> req;
+      for (std::size_t iter = 0U; iter < 400U; ++iter) {
+        std::size_t const want = (iter % 5U) + 1U;
+        req.assign(want, nullptr);
+        std::exception_ptr err;
+        auto const res = part.try_allocate(req, err, nullptr, nullptr);
+        if (res == kd::DynamicAllocOutcome::OK) {
+          {
+            std::lock_guard lock{active_mu};
+            for (void* ptr : req) {
+              if (!active_ptrs.insert(ptr).second) { dup_detected.store(true); }
+            }
+          }
+          std::this_thread::yield();
+          {
+            std::lock_guard lock{active_mu};
+            for (void* ptr : req) {
+              active_ptrs.erase(ptr);
+            }
+          }
+          part.release_blocks(req);
+          if ((iter % 17U) == 0U) {
+            part.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+            if ((iter % 68U) == 0U) { std::this_thread::sleep_for(std::chrono::milliseconds{3}); }
+            part.poll_idle_reclaim(/*has_local_staging_demand=*/false);
+          }
+        }
+      }
+      part.on_worker_exit();
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_FALSE(dup_detected.load());
+  EXPECT_TRUE(active_ptrs.empty());
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  EXPECT_EQ(alloc->pool_free_count(), n_blocks);
+}
+
+TEST(DynamicStagingTest, staggered_worker_exit_does_not_drain_unstarted_sibling)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  auto alloc                = std::make_shared<TestDynamicAllocator>(
+    /*total_blocks=*/4U, blk, /*initial_per_reactor=*/2U, std::chrono::milliseconds{50});
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::HTTP, -1, 2U};
+  auto domain  = kd::DynamicStagingDomain::create(alloc, spec, 64U);
+  auto& part_a = domain->partition(0);
+  auto& part_b = domain->partition(1);
+
+  EXPECT_EQ(alloc->held_bytes(), 4U * blk);
+  auto const allocs_initial = alloc->alloc_calls.load();
+
+  // Partition 0 starts and exits BEFORE partition 1 even enters `on_worker_start()`.
+  // Domain MUST NOT run `drain_all_stopped()` until every partition in the domain has exited.
+  part_a.on_worker_start(kd::DynamicStagingPartition::clock::now());
+  part_a.on_worker_exit();
+  EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+  EXPECT_EQ(alloc->pool_free_count(), 2U);
+
+  // Partition 1 now starts and consumes its intact initial 2 blocks with zero upstream calls.
+  part_b.on_worker_start(kd::DynamicStagingPartition::clock::now());
+  std::array<void*, 2> b_blocks{};
+  std::exception_ptr err;
+  ASSERT_EQ(part_b.try_allocate(b_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->alloc_calls.load(), allocs_initial);
+  EXPECT_EQ(part_b.in_use_blocks(), 2U);
+
+  part_b.release_blocks(b_blocks);
+  part_b.on_worker_exit();
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  EXPECT_EQ(alloc->pool_free_count(), 4U);
 }

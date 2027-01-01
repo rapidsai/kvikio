@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -41,6 +41,9 @@ class IoContextImpl {
   [[nodiscard]] TransportKind transport_kind() const noexcept { return _transport_kind; }
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept
   {
+    if (_options.host_staging_allocator != nullptr) {
+      return _options.host_staging_allocator->held_bytes();
+    }
     std::size_t total = 0;
     if (_local_transport != nullptr) { total += _local_transport->host_staging_bytes(); }
     if (_remote_transport != nullptr) { total += _remote_transport->host_staging_bytes(); }

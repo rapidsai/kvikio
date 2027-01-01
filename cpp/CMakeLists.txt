@@ -1,6 +1,6 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
@@ -301,6 +301,7 @@ if(_kvikio_build_experimental_io)
     list(
       APPEND
       _experimental_sources
+      "src/experimental/io_uring/dynamic_staging.cpp"
       "src/experimental/io_uring/gpu_staging_planner.cpp"
       "src/experimental/io_uring/host_staging.cpp"
       "src/experimental/io_uring/io_uring_planner.cpp"

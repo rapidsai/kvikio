@@ -1,13 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
 
 #include <sys/types.h>
 
+#include <atomic>
+#include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,6 +31,12 @@
  */
 
 namespace kvikio::experimental {
+
+namespace detail {
+class DynamicStagingDomain;
+class DynamicStagingPartition;
+class IoContextImpl;
+}  // namespace detail
 
 using kvikio::MemoryKind;
 
@@ -111,7 +121,9 @@ struct IoUringOptions {
   /// Max physical operations submitted per request per reactor pass (0 = unlimited).
   std::size_t slices_per_pass{4};
   /// Productive high-priority turns before granting service to the first runnable low-priority
-  /// request (0 = strict priority). A grant stays with its owner across staging stalls. Other
+  /// request (0 = strict priority). A grant stays with its owner across staging stalls. If an
+  /// older low-priority request holds the ready dynamic reservation blocking the owner, it
+  /// can spend that reservation on one physical operation before the owner resumes. Other
   /// low-priority requests may bypass a stalled owner only when no high-priority work can run.
   std::size_t low_service_interval{4};
   /// Use `O_DIRECT` when a transfer satisfies the file's alignment; fall back to page cache.
@@ -147,6 +159,133 @@ struct HostStagingOptions {
   std::size_t block_bytes{std::size_t{1} << 20};  ///< staging block size (non-zero 4 KiB multiple)
   std::vector<void*> blocks{};                    ///< caller-supplied pinned blocks (optional)
   std::shared_ptr<void const> blocks_owner{};     ///< keeps `blocks` alive while the context lives
+};
+
+/**
+ * @brief Transport domain requesting dynamic host staging blocks from a `HostStagingAllocator`.
+ */
+enum class HostStagingTransportKind : std::uint8_t {
+  LOCAL,
+  HTTP,
+};
+
+/**
+ * @brief Identifies one homogeneous reactor domain within an `IoContext`.
+ *
+ * All reactors in a single domain share the same transport, target GPU group (`device_id`, or
+ * `-1` for ungrouped/HTTP), block size, alignment, placement, and upstream source pool, so idle
+ * blocks may be transferred across reactors within the same domain.
+ */
+struct HostStagingDomainSpec {
+  HostStagingTransportKind transport{HostStagingTransportKind::LOCAL};
+  int device_id{-1};
+  std::size_t num_reactors{0};
+};
+
+/**
+ * @brief Static staging plan returned by `HostStagingAllocator::plan_domain()`.
+ */
+struct HostStagingDomainPlan {
+  bool enabled{false};                        ///< true if this domain supports GPU device reads
+  std::size_t block_bytes{0};                 ///< block size (non-zero 4 KiB multiple if enabled)
+  std::size_t initial_blocks_per_reactor{0};  ///< blocks borrowed per reactor at context init
+};
+
+/**
+ * @brief Outcome of a synchronous batch block borrow from
+ * `HostStagingAllocator::allocate_blocks()`.
+ */
+enum class HostStagingAllocStatus : std::uint8_t {
+  OK,              ///< full requested batch populated in `out_blocks`
+  POOL_EXHAUSTED,  ///< upstream capacity temporarily exhausted (retryable when local leases return)
+  ERROR,           ///< non-capacity failure (e.g. std::bad_alloc / fatal error); fail immediately
+};
+
+/**
+ * @brief Result returned by `HostStagingAllocator::allocate_blocks()`.
+ */
+struct HostStagingAllocResult {
+  HostStagingAllocStatus status{HostStagingAllocStatus::OK};
+  std::exception_ptr error{};  ///< original exception when `status != OK` (may be null)
+};
+
+/**
+ * @brief Caller-injected dynamic pinned host staging allocator bound exclusively to one
+ * `IoContext`.
+ *
+ * Supplies portable CUDA page-locked, 4 KiB-aligned host blocks in batches on context creation and
+ * on slow-path deficits, and accepts full batches back on per-reactor idle reclaim or context
+ * teardown. A failed construction rolls back the binding. After a successful construction,
+ * reusing the instance for another context throws `std::invalid_argument`, even after close.
+ *
+ * Calls can overlap across reactors and domains. Implementations must be thread-safe and
+ * supply exclusive, non-overlapping writable blocks until returned. A return can combine or
+ * split batches within a domain. Keep blocks registered and at stable addresses throughout.
+ * KvikIO checks each new batch for overlap and checks both endpoints for portable registration.
+ * The allocator must cover each entire interval and keep live batches disjoint.
+ */
+class KVIKIO_EXPORT HostStagingAllocator {
+ public:
+  HostStagingAllocator() noexcept = default;
+  virtual ~HostStagingAllocator() noexcept;
+  HostStagingAllocator(HostStagingAllocator const&)            = delete;
+  HostStagingAllocator& operator=(HostStagingAllocator const&) = delete;
+  HostStagingAllocator(HostStagingAllocator&&)                 = delete;
+  HostStagingAllocator& operator=(HostStagingAllocator&&)      = delete;
+
+  /// Pure, side-effect-free staging plan for @p domain (0 CUDA calls, 0 block borrows).
+  [[nodiscard]] virtual HostStagingDomainPlan plan_domain(
+    HostStagingDomainSpec const& domain) const = 0;
+
+  /// Synchronously borrow `out_blocks.size()` portable CUDA page-locked blocks for @p domain.
+  /// Must not throw directly; classify failures into `HostStagingAllocResult` and roll back any
+  /// partial acquisition before returning non-`OK`.
+  [[nodiscard]] virtual HostStagingAllocResult allocate_blocks(
+    HostStagingDomainSpec const& domain, std::span<void*> out_blocks) noexcept = 0;
+
+  /// Return previously borrowed blocks for @p domain back to the upstream pool (allocation-free,
+  /// `noexcept`). Invoked only after all kernel I/O, retries, and CUDA DMA have finished and
+  /// KvikIO has atomically decremented `held_bytes()` at the ownership-transfer boundary.
+  /// Batches rejected by validation are returned immediately without ever entering the count.
+  virtual void return_blocks(HostStagingDomainSpec const& domain,
+                             std::span<void* const> blocks) noexcept = 0;
+
+  /// Per-reactor idle reclaim timeout (default 10 s; overridable by tests).
+  [[nodiscard]] virtual std::chrono::milliseconds idle_reclaim_timeout() const noexcept
+  {
+    return std::chrono::seconds{10};
+  }
+
+  /// Current total pinned host staging bytes held by the bound `IoContext` across all domains
+  /// (single atomic read; 0 before initial borrow and after full reclaim/teardown).
+  [[nodiscard]] std::size_t held_bytes() const noexcept
+  {
+    return _held_bytes.load(std::memory_order_acquire);
+  }
+
+ private:
+  friend class detail::DynamicStagingDomain;
+  friend class detail::DynamicStagingPartition;
+  friend class detail::IoContextImpl;
+
+  [[nodiscard]] bool try_bind() noexcept
+  {
+    return !_bound.exchange(true, std::memory_order_acq_rel);
+  }
+  void unbind_on_rollback() noexcept { _bound.store(false, std::memory_order_release); }
+  void add_held_bytes(std::size_t bytes) noexcept
+  {
+    _held_bytes.fetch_add(bytes, std::memory_order_acq_rel);
+  }
+  void sub_held_bytes(std::size_t bytes) noexcept
+  {
+    auto const prev = _held_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+    assert(prev >= bytes);
+    (void)prev;
+  }
+
+  std::atomic<bool> _bound{false};
+  std::atomic<std::size_t> _held_bytes{0};
 };
 
 /**

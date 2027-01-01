@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -137,6 +137,10 @@ struct IoContextOptions {
   TransportPolicy transport{TransportPolicy::PREFER_IO_URING};  ///< transport selection policy
   IoUringOptions io_uring{};                                    ///< local io_uring settings
   HostStagingOptions host_staging{};                            ///< default host staging settings
+  /// Optional caller-injected dynamic pinned host staging allocator bound exclusively to this
+  /// `IoContext` (mutually exclusive with non-empty `host_staging`, `ReactorGroup::host_staging`,
+  /// and `http->host_staging`).
+  std::shared_ptr<HostStagingAllocator> host_staging_allocator{};
   /// Reactors per GPU; empty: `io_uring.num_reactors` reactors shared by all I/O.
   std::vector<ReactorGroup> reactor_groups{};
   /// Where blocking I/O runs; KvikIO's default I/O scheduler when unset.
@@ -318,7 +322,9 @@ class KVIKIO_EXPORT IoContext {
   [[nodiscard]] TransportKind transport() const noexcept;
 
   /**
-   * @brief Exact total pinned host staging bytes that constructing `IoContext(options)` would hold.
+   * @brief Planned initial pinned host staging bytes across all enabled transports.
+   *
+   * With a dynamic allocator, usage can grow or fall to zero after workers start.
    *
    * Validates transport, staging, and reactor-group configuration without making any CUDA calls
    * or allocating any host staging memory.

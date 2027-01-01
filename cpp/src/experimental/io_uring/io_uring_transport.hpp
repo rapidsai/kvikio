@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -16,6 +16,7 @@
 
 #include <kvikio/experimental/io_types.hpp>
 
+#include "experimental/io_uring/dynamic_staging.hpp"
 #include "experimental/io_uring/host_staging.hpp"
 #include "experimental/request.hpp"
 #include "experimental/transport.hpp"
@@ -36,6 +37,7 @@ class IoUringTransport final : public Transport {
   IoUringTransport(IoUringOptions const& io_uring,
                    HostStagingOptions const& host_staging,
                    std::span<ReactorGroup const> reactor_groups,
+                   std::shared_ptr<HostStagingAllocator> host_staging_allocator,
                    CudaFaultCallback on_cuda_fault,
                    WorkerExitListener* on_exit);
   ~IoUringTransport() override;
@@ -44,10 +46,7 @@ class IoUringTransport final : public Transport {
   IoUringTransport& operator=(IoUringTransport const&) = delete;
 
   [[nodiscard]] bool accepts(ObjectImpl const& object) const noexcept override;
-  [[nodiscard]] std::size_t host_staging_bytes() const noexcept override
-  {
-    return _host_staging_bytes;
-  }
+  [[nodiscard]] std::size_t host_staging_bytes() const noexcept override;
   [[nodiscard]] bool supports_reads() const noexcept override
   {
     return !_all_read_reactors.empty();
@@ -91,8 +90,9 @@ class IoUringTransport final : public Transport {
 
   IoUringOptions _options;
   // Destruction order invariant: `_reactors` are stopped, joined, and destroyed before
-  // `_staging_pools` (CUDA host registrations & owners).
+  // `_staging_pools` and `_dynamic_domains` (CUDA host registrations & allocators).
   std::vector<HostStagingPool> _staging_pools;
+  std::vector<std::unique_ptr<DynamicStagingDomain>> _dynamic_domains;
   std::unique_ptr<GroupState[]> _groups;
   std::size_t _num_groups{0};
   std::vector<std::unique_ptr<IoUringReactor>> _reactors;

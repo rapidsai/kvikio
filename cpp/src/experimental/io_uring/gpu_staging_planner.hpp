@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <vector>
 
@@ -21,11 +22,22 @@ class cudaAPI;
 
 namespace kvikio::experimental::detail {
 
+class DynamicStagingPartition;
+
 enum class CopyPollMode : std::uint8_t { NONE, EVENT_QUERY, RECHECK_EVENT, STREAM_QUERY };
+
+enum class DynamicPlanStatus : std::uint8_t { OK, PARK, FAILED };
+
+struct DynamicPlanResult {
+  DynamicPlanStatus status{DynamicPlanStatus::OK};
+  PlanStep step{};
+  std::exception_ptr error{};
+};
 
 /// Per-slot staging and async H2D state composed inside the reactor's `IoSlot`.
 struct GpuSlotState {
   std::vector<int> staging_block_indices;
+  std::vector<void*> staging_block_ptrs;
   ByteRange logical_range{};
   ByteRange device_copy_range{};
   CUcontext copy_ctx{nullptr};
@@ -43,12 +55,17 @@ struct GpuSlotState {
   bool used_fixed{false};
   bool device_settled{false};
 
-  [[nodiscard]] bool is_staged() const noexcept { return !staging_block_indices.empty(); }
+  [[nodiscard]] bool is_staged() const noexcept
+  {
+    return !staging_block_indices.empty() || !staging_block_ptrs.empty();
+  }
 
   void reset() noexcept
   {
-    assert(staging_block_indices.empty() && copy_event == nullptr && !owns_primary_ctx);
+    assert(staging_block_indices.empty() && staging_block_ptrs.empty() && copy_event == nullptr &&
+           !owns_primary_ctx);
     staging_block_indices.clear();
+    staging_block_ptrs.clear();
     logical_range     = {};
     device_copy_range = {};
     copy_ctx          = nullptr;
@@ -89,6 +106,19 @@ void configure_slot_device_intersection(GpuSlotState& gpu,
                                              GpuSlotState& gpu,
                                              StagingPoolView& staging,
                                              std::size_t backlog);
+
+/// Plan one dynamically staged physical read op for a pure-device slice (`READ`/`READV` only,
+/// never `READ_FIXED`; zero hot-path heap allocations).
+[[nodiscard]] DynamicPlanResult plan_staged_device_op_dynamic(
+  RequestNode& node,
+  IoUringOp& op,
+  GpuSlotState& gpu,
+  DynamicStagingPartition& partition,
+  std::size_t slot_iov_capacity,
+  bool use_direct_io,
+  std::size_t backlog,
+  CUresult (*bind_cuda_ctx)(void*) noexcept,
+  void* bind_ctx_arg) noexcept;
 
 /// Populate H2D segment spans for `gpu.device_copy_range` from `op.iovecs` (zero allocations).
 void build_h2d_segments(IoUringOp const& op,

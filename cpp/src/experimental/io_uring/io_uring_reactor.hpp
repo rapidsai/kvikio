@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -25,6 +25,8 @@
 #include "experimental/transport.hpp"
 
 namespace kvikio::experimental::detail {
+
+class DynamicStagingPartition;
 
 /// Matches the reactor's default in-flight slot cap (64).
 inline constexpr std::size_t max_slices_per_pass = 64;
@@ -111,10 +113,12 @@ struct ReactorConfig {
   int device_id{-1};
   /// Validated CPU IDs to pin the worker thread to on startup (empty = inherit).
   std::vector<int> cpus{};
-  /// Disjoint pinned host staging blocks assigned to this reactor (empty = host-only).
+  /// Disjoint pinned host staging blocks assigned to this reactor (empty = host-only or dynamic).
   std::span<void* const> staging_blocks{};
   /// Size of each staging block in bytes (0 when `staging_blocks` is empty).
   std::size_t staging_block_bytes{0};
+  /// Optional dynamic staging partition (mutually exclusive with `staging_blocks`).
+  DynamicStagingPartition* dynamic_staging{nullptr};
   CudaFaultCallback on_cuda_fault{};
 };
 

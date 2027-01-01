@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -2680,6 +2680,384 @@ TEST_F(HttpGpuReadTest, real_s3_gpu_read_if_configured)
     ASSERT_TRUE(out.succeeded()) << out.what();
     EXPECT_EQ(std::vector<std::uint8_t>(host.data(), host.data() + read_len), ref_host);
     EXPECT_EQ(kt::copy_device_elsewhere(dev.data(), read_len), ref_host);
+  }
+}
+
+namespace {
+
+class HttpTestDynamicAllocator final : public kx::HostStagingAllocator {
+ public:
+  HttpTestDynamicAllocator(std::size_t total_blocks,
+                           std::size_t block_bytes,
+                           std::size_t initial_per_reactor,
+                           std::chrono::milliseconds timeout = std::chrono::milliseconds{100})
+    : _slab{total_blocks, block_bytes},
+      _block_bytes{block_bytes},
+      _initial_per_reactor{initial_per_reactor},
+      _timeout{timeout},
+      _cap{total_blocks}
+  {
+    auto opts = _slab.options();
+    _free.assign(opts.blocks.begin(), opts.blocks.end());
+  }
+
+  [[nodiscard]] kx::HostStagingDomainPlan plan_domain(
+    kx::HostStagingDomainSpec const& /*domain*/) const override
+  {
+    return kx::HostStagingDomainPlan{
+      .enabled                    = true,
+      .block_bytes                = _block_bytes,
+      .initial_blocks_per_reactor = _initial_per_reactor,
+    };
+  }
+
+  [[nodiscard]] kx::HostStagingAllocResult allocate_blocks(
+    kx::HostStagingDomainSpec const& /*domain*/, std::span<void*> out_blocks) noexcept override
+  {
+    alloc_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    if (inject_error != nullptr) {
+      auto err     = inject_error;
+      inject_error = nullptr;
+      return {kx::HostStagingAllocStatus::ERROR, err};
+    }
+    if (_borrowed + out_blocks.size() > _cap || _free.size() < out_blocks.size()) {
+      return {kx::HostStagingAllocStatus::POOL_EXHAUSTED, nullptr};
+    }
+    for (std::size_t i = 0; i < out_blocks.size(); ++i) {
+      out_blocks[i] = _free.back();
+      _free.pop_back();
+    }
+    _borrowed += out_blocks.size();
+    return {kx::HostStagingAllocStatus::OK, nullptr};
+  }
+
+  void return_blocks(kx::HostStagingDomainSpec const& /*domain*/,
+                     std::span<void* const> blocks) noexcept override
+  {
+    return_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    for (void* const ptr : blocks) {
+      _free.push_back(ptr);
+    }
+    _borrowed -= blocks.size();
+  }
+
+  [[nodiscard]] std::chrono::milliseconds idle_reclaim_timeout() const noexcept override
+  {
+    return _timeout;
+  }
+
+  void set_cap(std::size_t cap)
+  {
+    std::lock_guard lock{_mu};
+    _cap = cap;
+  }
+
+  [[nodiscard]] std::size_t borrowed_count() const
+  {
+    std::lock_guard lock{_mu};
+    return _borrowed;
+  }
+
+  std::atomic<std::size_t> alloc_calls{0};
+  std::atomic<std::size_t> return_calls{0};
+  mutable std::mutex _mu;
+  std::exception_ptr inject_error{};
+
+ private:
+  kt::ExternalStagingSlab _slab;
+  std::size_t _block_bytes;
+  std::size_t _initial_per_reactor;
+  std::chrono::milliseconds _timeout;
+  std::size_t _cap;
+  std::size_t _borrowed{0};
+  std::vector<void*> _free;
+};
+
+}  // namespace
+
+TEST_F(HttpGpuReadTest, dynamic_staging_grow_65_concurrent_hold_slot_reclaim_and_errors)
+{
+  constexpr std::size_t k_64k = std::size_t{64} << 10;
+  auto const payload          = make_pattern(k_64k * 4U, 0x33U);
+  kt::loopback_range_server server{payload};
+
+  // 1. T3-6 + R3-1: 65 concurrent 64 KiB pure-device GETs with `hold_slot_during_copy = true`,
+  //    65 connection slots, only 2 initial blocks -> grows dynamically to 65 blocks with ZERO
+  //    staging_waits while StreamGate holds all 65 H2D DMAs, then reclaims to 0 while keeping
+  //    HTTP keep-alive connections open!
+  {
+    auto alloc = std::make_shared<HttpTestDynamicAllocator>(
+      /*total_blocks=*/68U, k_64k, /*initial_per_reactor=*/2U, std::chrono::milliseconds{100});
+    kx::IoContextOptions opts{};
+    opts.enable_local           = false;
+    opts.host_staging_allocator = alloc;
+    opts.http.emplace();
+    opts.http->num_reactors          = 1U;
+    opts.http->max_connections       = 65U;
+    opts.http->queue_depth           = 132U;
+    opts.http->min_segment_bytes     = k_64k;
+    opts.http->max_segment_bytes     = k_64k;
+    opts.http->hold_slot_during_copy = true;
+    opts.http->copy_poll_interval    = std::chrono::microseconds{250};
+
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 2U * k_64k);
+    kx::IoContext ctx{opts};
+    EXPECT_EQ(ctx.host_staging_bytes(), 2U * k_64k);
+    auto const obj = ctx.open(obj_url(server, "/dyn-65.bin"));
+
+    kt::ScopedStream stream;
+    kt::ScopedDeviceBuffer devs{65U * k_64k};
+    auto dev_at = [&](std::size_t i) {
+      return static_cast<std::uint8_t*>(devs.data()) + i * k_64k;
+    };
+
+    kt::StreamGate gate;
+    gate.enqueue_on(stream.stream);
+    ASSERT_TRUE(gate.wait_entered());
+
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    kt::ScopedCudaFault<&kvikio::cudaAPI::EventRecord> recorded;
+    using StartedOp =
+      decltype(kt::start(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev_at(0)}, ropts)));
+    std::vector<std::optional<StartedOp>> ops(65U);
+    GateGuard guard{gate};
+    for (std::size_t i = 0; i < 65U; ++i) {
+      std::size_t const off = (i % 4U) * k_64k;
+      ops[i].emplace(
+        kt::start(ctx.read(obj, kx::ReadSlice{{off, k_64k}, nullptr, {}, dev_at(i)}, ropts)));
+    }
+
+    ASSERT_TRUE(kt::wait_until([&] { return recorded.script.total_calls.load() >= 65U; }, 5s));
+    EXPECT_EQ(ctx.host_staging_bytes(), 65U * k_64k);
+    EXPECT_EQ(ctx.http_stats().staging_waits, 0U);
+    for (auto const& op : ops) {
+      EXPECT_FALSE(op->done());
+    }
+
+    gate.release();
+    for (std::size_t i = 0; i < 65U; ++i) {
+      auto const out = ops[i]->wait(5s);
+      ASSERT_TRUE(out.succeeded()) << out.what();
+      EXPECT_EQ(*out.value, k_64k);
+      std::size_t const off = (i % 4U) * k_64k;
+      EXPECT_EQ(kt::copy_device_elsewhere(dev_at(i), k_64k),
+                std::vector<std::uint8_t>(payload.begin() + off, payload.begin() + off + k_64k));
+    }
+
+    // Idle reclaim returns ALL 65 blocks to 0 while keeping keep-alive connections open!
+    auto const conns_before_reclaim = server.accepted_connection_count();
+    ASSERT_TRUE(kt::wait_until([&] { return ctx.host_staging_bytes() == 0U; }, 3s));
+    ASSERT_TRUE(kt::wait_until([&] { return alloc->borrowed_count() == 0U; }, 3s));
+
+    // Subsequent pure-device read re-borrows and reuses an existing keep-alive connection.
+    auto const after_reclaim =
+      kt::wait_for(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev_at(0)}, ropts));
+    ASSERT_TRUE(after_reclaim.succeeded()) << after_reclaim.what();
+    EXPECT_EQ(server.accepted_connection_count(), conns_before_reclaim);
+    EXPECT_EQ(kt::copy_device_elsewhere(dev_at(0), k_64k),
+              std::vector<std::uint8_t>(payload.begin(), payload.begin() + k_64k));
+    ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+  }
+
+  // 2. POOL_EXHAUSTED parking (zero repeated upstream calls during HOST bypass!) vs ERROR
+  //    (std::bad_alloc fails immediately while preserving in-flight DMA leases).
+  {
+    auto alloc = std::make_shared<HttpTestDynamicAllocator>(
+      /*total_blocks=*/4U, k_64k, /*initial_per_reactor=*/2U, std::chrono::milliseconds{500});
+    alloc->set_cap(2U);
+
+    kx::IoContextOptions opts{};
+    opts.enable_local           = false;
+    opts.host_staging_allocator = alloc;
+    opts.http.emplace();
+    opts.http->num_reactors          = 1U;
+    opts.http->max_connections       = 8U;
+    opts.http->min_segment_bytes     = 4U * k_64k;
+    opts.http->max_segment_bytes     = 4U * k_64k;
+    opts.http->hold_slot_during_copy = true;
+    opts.http->copy_poll_interval    = std::chrono::microseconds{250};
+
+    kx::IoContext ctx{opts};
+    auto const obj = ctx.open(obj_url(server, "/dyn-oom.bin"));
+
+    kt::ScopedStream stream;
+    kt::ScopedDeviceBuffer dev1{k_64k};
+    kt::ScopedDeviceBuffer dev2{k_64k};
+    kt::ScopedDeviceBuffer dev3{k_64k};
+    kt::ScopedDeviceBuffer dev4{k_64k};
+
+    kt::ScopedDeviceBuffer large{4U * k_64k};
+    kt::StreamGate gate;
+    gate.enqueue_on(stream.stream);
+    ASSERT_TRUE(gate.wait_entered());
+    kt::ScopedCudaFault<&kvikio::cudaAPI::EventRecord> rec_probe;
+
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    // Hold one block and then both available blocks behind StreamGate.
+    auto hold1 =
+      kt::start(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev1.data()}, ropts));
+    GateGuard guard1{gate};
+    ASSERT_TRUE(kt::wait_until([&] { return rec_probe.script.total_calls.load() >= 1U; }, 5s));
+
+    // One cached block and one outstanding DMA cannot satisfy a four-block GET.
+    // No parking, segment splitting or second upstream attempt is possible here.
+    auto const calls   = alloc->alloc_calls.load();
+    auto const too_big = kt::wait_for(
+      ctx.read(obj, kx::ReadSlice{{0U, 4U * k_64k}, nullptr, {}, large.data()}, ropts));
+    ASSERT_NE(too_big.error, nullptr);
+    EXPECT_TRUE(kt::throws_system_error([&] { std::rethrow_exception(too_big.error); },
+                                        std::errc::not_enough_memory));
+    EXPECT_EQ(alloc->alloc_calls.load(), calls + 1U);
+    EXPECT_EQ(ctx.http_stats().staging_waits, 0U);
+    EXPECT_FALSE(hold1.done());
+
+    auto hold2 =
+      kt::start(ctx.read(obj, kx::ReadSlice{{k_64k, k_64k}, nullptr, {}, dev2.data()}, ropts));
+    GateGuard guard{gate};
+    ASSERT_TRUE(kt::wait_until([&] { return rec_probe.script.total_calls.load() >= 2U; }, 5s));
+
+    // 3rd pure-device read hits POOL_EXHAUSTED -> parks after EXACTLY ONE upstream call!
+    auto const allocs_before_3rd = alloc->alloc_calls.load();
+    auto parked =
+      kt::start(ctx.read(obj, kx::ReadSlice{{2U * k_64k, k_64k}, nullptr, {}, dev3.data()}, ropts));
+    GateGuard guard_parked{gate};
+    ASSERT_TRUE(kt::wait_until([&] { return ctx.http_stats().staging_waits >= 1U; }, 5s));
+    EXPECT_EQ(alloc->alloc_calls.load(), allocs_before_3rd + 1U);
+
+    // 4 unrelated HOST reads bypass cleanly and MUST NOT re-call upstream allocate_blocks()!
+    std::vector<std::uint8_t> hbuf(k_64k, 0U);
+    for (int i = 0; i < 4; ++i) {
+      auto const hr = kt::wait_for(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, hbuf.data()}));
+      ASSERT_TRUE(hr.succeeded()) << hr.what();
+      EXPECT_EQ(hbuf, std::vector<std::uint8_t>(payload.begin(), payload.begin() + k_64k));
+    }
+    EXPECT_EQ(alloc->alloc_calls.load(), allocs_before_3rd + 1U);
+    EXPECT_FALSE(parked.done());
+
+    // Release StreamGate -> hold1/hold2 feed reservation directly, parked succeeds with 0 extra
+    // upstream calls!
+    gate.release();
+    ASSERT_TRUE(hold1.wait(5s).succeeded());
+    ASSERT_TRUE(hold2.wait(5s).succeeded());
+    ASSERT_TRUE(parked.wait(5s).succeeded());
+    EXPECT_EQ(alloc->alloc_calls.load(), allocs_before_3rd + 1U);
+    EXPECT_EQ(
+      kt::copy_device_elsewhere(dev3.data(), k_64k),
+      std::vector<std::uint8_t>(payload.begin() + 2U * k_64k, payload.begin() + 3U * k_64k));
+
+    // Inject non-capacity ERROR (std::bad_alloc) while 2 blocks are active behind a new StreamGate:
+    // 3rd read MUST fail immediately with std::bad_alloc while active leases stay healthy!
+    alloc->set_cap(4U);
+    kt::StreamGate gate2;
+    gate2.enqueue_on(stream.stream);
+    ASSERT_TRUE(gate2.wait_entered());
+    auto const rec_before_gate2 = rec_probe.script.total_calls.load();
+
+    auto active1 =
+      kt::start(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev1.data()}, ropts));
+    auto active2 =
+      kt::start(ctx.read(obj, kx::ReadSlice{{k_64k, k_64k}, nullptr, {}, dev2.data()}, ropts));
+    GateGuard guard2{gate2};
+    ASSERT_TRUE(kt::wait_until(
+      [&] { return rec_probe.script.total_calls.load() >= rec_before_gate2 + 2U; }, 5s));
+
+    {
+      std::lock_guard lock{alloc->_mu};
+      alloc->inject_error = std::make_exception_ptr(std::bad_alloc{});
+    }
+    auto const err_out =
+      kt::wait_for(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev4.data()}, ropts));
+    EXPECT_EQ(err_out.how, kt::Outcome<std::size_t>::Kind::ERROR);
+    EXPECT_TRUE(has_exception<std::bad_alloc>(err_out.error));
+    EXPECT_FALSE(active1.done());
+    EXPECT_FALSE(active2.done());
+
+    // Remove the parked head before either DMA completes. No subsequent submission
+    // should be needed to reclaim its reservation.
+    alloc->set_cap(2U);
+    auto const waits = ctx.http_stats().staging_waits;
+    stdexec::inplace_stop_source stop;
+    auto canceled = kt::start_with_stop(
+      ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev4.data()}, ropts), stop.get_token());
+    GateGuard cancel_guard{gate2};
+    ASSERT_TRUE(kt::wait_until([&] { return ctx.http_stats().staging_waits > waits; }, 5s));
+    stop.request_stop();
+    ASSERT_TRUE(canceled.wait(5s).stopped());
+    EXPECT_EQ(ctx.host_staging_bytes(), 2U * k_64k);
+
+    gate2.release();
+    ASSERT_TRUE(active1.wait(5s).succeeded());
+    ASSERT_TRUE(active2.wait(5s).succeeded());
+    ASSERT_TRUE(kt::wait_until(
+      [&] { return ctx.host_staging_bytes() == 0U && alloc->borrowed_count() == 0U; }, 3s));
+    ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+  }
+
+  // 3. Expired idle-reclaim timer with queued pure-device work in `staging_wait` while all slots
+  //    are occupied by a blocked HOST read must cancel the timer instead of spinning
+  //    `wait_for_events`.
+  {
+    auto body_ctl = std::make_shared<kt::range_response_control>();
+    kt::range_fault_policy fault{};
+    fault.body.control          = body_ctl;
+    fault.body.chunk_bytes      = 1024U;
+    fault.body.hold_after_bytes = 1024U;
+    kt::loopback_range_server held_server{payload, fault};
+
+    auto alloc = std::make_shared<HttpTestDynamicAllocator>(
+      /*total_blocks=*/4U, k_64k, /*initial_per_reactor=*/1U, std::chrono::milliseconds{30});
+    kx::IoContextOptions opts{};
+    opts.enable_local           = false;
+    opts.host_staging_allocator = alloc;
+    opts.http.emplace();
+    opts.http->num_reactors          = 1U;
+    opts.http->max_connections       = 1U;
+    opts.http->queue_depth           = 16U;
+    opts.http->min_segment_bytes     = k_64k;
+    opts.http->max_segment_bytes     = k_64k;
+    opts.http->hold_slot_during_copy = true;
+    opts.http->copy_poll_interval    = std::chrono::microseconds{250};
+
+    kx::IoContext ctx{opts};
+    auto const obj = ctx.open(obj_url(held_server, "/dyn-no-spin.bin"));
+
+    std::vector<std::uint8_t> hbuf(4096U, 0U);
+    auto host_op = kt::start(ctx.read(obj, kx::ReadSlice{{0U, 4096U}, hbuf.data()}));
+    kt::response_release_guard release_host{body_ctl};
+    ASSERT_TRUE(body_ctl->wait_for_holds(1U, 5s));
+
+    // Enqueue a pure-device read while the single slot is held by the HOST op, then sleep well
+    // past the 30 ms idle-reclaim deadline and verify the reactor does NOT busy-spin.
+    kt::ScopedStream stream;
+    kt::ScopedDeviceBuffer dev{k_64k};
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+    auto dev_op =
+      kt::start(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev.data()}, ropts));
+
+    auto const passes_before = ctx.http_stats().passes;
+    std::this_thread::sleep_for(std::chrono::milliseconds{120});
+    auto const passes_after = ctx.http_stats().passes;
+    EXPECT_LT(passes_after - passes_before, 64U);
+
+    body_ctl->release_all();
+    ASSERT_TRUE(host_op.wait(5s).succeeded());
+    ASSERT_TRUE(dev_op.wait(5s).succeeded());
+    EXPECT_EQ(kt::copy_device_elsewhere(dev.data(), k_64k),
+              std::vector<std::uint8_t>(payload.begin(), payload.begin() + k_64k));
+    ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    EXPECT_EQ(alloc->held_bytes(), 0U);
   }
 }
 

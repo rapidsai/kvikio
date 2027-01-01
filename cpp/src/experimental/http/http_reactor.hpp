@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -31,6 +31,10 @@
 #include "experimental/http/placement/reactor_placement.hpp"
 #include "experimental/request.hpp"
 #include "experimental/transport.hpp"
+
+namespace kvikio::experimental::detail {
+class DynamicStagingPartition;
+}  // namespace kvikio::experimental::detail
 
 namespace kvikio::experimental::detail::http {
 
@@ -102,6 +106,7 @@ struct HttpReactorConfig {
   WorkerExitListener* on_exit{nullptr};
   std::span<void* const> staging_blocks{};
   std::size_t staging_block_bytes{0};
+  DynamicStagingPartition* dynamic_staging{nullptr};
 };
 
 /**

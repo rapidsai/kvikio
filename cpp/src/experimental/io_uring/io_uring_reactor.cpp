@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -37,6 +37,7 @@
 #include <kvikio/shim/cuda.hpp>
 
 #include "experimental/async_utils.hpp"
+#include "experimental/io_uring/dynamic_staging.hpp"
 #include "experimental/io_uring/gpu_staging_planner.hpp"
 #include "experimental/io_uring/io_uring_reactor.hpp"
 #include "experimental/io_uring/io_uring_ring.hpp"
@@ -378,20 +379,24 @@ class IoUringReactor::Worker {
     : _reactor{reactor},
       _stop_token{stop_token},
       _ring{static_cast<unsigned>(2 * default_num_slots)},
-      _cuda_ctx_cache{reactor._config.staging_blocks.empty() ? -1 : reactor._config.device_id,
-                      /*enable_cache=*/!reactor._config.staging_blocks.empty()},
-      _event_pool{
-        reactor._config.staging_blocks.empty()
-          ? std::size_t{0}
-          : (reactor._config.device_id >= 0 ? std::size_t{1} : max_direct_cached_devices)},
-      _slice_device_pool{reactor._config.staging_blocks.empty() ? std::size_t{0}
-                                                                : default_num_slots * 4},
+      _staged_enabled{!reactor._config.staging_blocks.empty() ||
+                      reactor._config.dynamic_staging != nullptr},
+      _dynamic_partition{reactor._config.dynamic_staging},
+      _cuda_ctx_cache{_staged_enabled ? reactor._config.device_id : -1,
+                      /*enable_cache=*/_staged_enabled},
+      _event_pool{!_staged_enabled ? std::size_t{0}
+                                   : (reactor._config.device_id >= 0 ? std::size_t{1}
+                                                                     : max_direct_cached_devices)},
+      _slice_device_pool{!_staged_enabled ? std::size_t{0} : default_num_slots * 4},
       _staging_blocks{reactor._config.staging_blocks},
-      _staging_block_bytes{reactor._config.staging_block_bytes},
+      _staging_block_bytes{reactor._config.dynamic_staging != nullptr
+                             ? reactor._config.dynamic_staging->block_bytes()
+                             : reactor._config.staging_block_bytes},
       _available_slots{default_num_slots},
       _low_service_interval{reactor._config.low_service_interval},
       _low_preempt_tracker{reactor._config.initial_low_preempt_epoch}
   {
+    assert(_staging_blocks.empty() || _dynamic_partition == nullptr);
     if (auto const error = _ring.probe_enter(); error != 0) {
       throw std::system_error(
         error,
@@ -399,9 +404,9 @@ class IoUringReactor::Worker {
         IoUringRing::init_error_hint(error, "io_uring reactor: io_uring_enter failed"));
     }
 
-    // Host-only workers (`staging_blocks.empty()`) perform 0 CUDA calls and allocate 0 event
+    // Host-only workers (`!_staged_enabled`) perform 0 CUDA calls and allocate 0 event
     // buckets regardless of `device_id`. Only staged grouped workers bind eagerly at startup.
-    if (!_staging_blocks.empty()) {
+    if (_staged_enabled) {
       if (reactor._config.device_id >= 0) {
         if (auto const bind_res = _cuda_ctx_cache.bind_primary(reactor._config.device_id);
             bind_res.rc != CUDA_SUCCESS) {
@@ -410,19 +415,24 @@ class IoUringReactor::Worker {
         }
       }
 
-      _slot_iov_capacity =
-        std::min(wide_iovec_capacity, std::max<std::size_t>(64, _staging_blocks.size()));
-      _staging_free.reserve(_staging_blocks.size());
-      for (std::size_t i = _staging_blocks.size(); i > 0; --i) {
-        _staging_free.push_back(static_cast<int>(i - 1));
-      }
+      if (_dynamic_partition != nullptr) {
+        _slot_iov_capacity        = std::min(wide_iovec_capacity, std::size_t{64});
+        _fixed_buffers_registered = false;
+      } else {
+        _slot_iov_capacity =
+          std::min(wide_iovec_capacity, std::max<std::size_t>(64, _staging_blocks.size()));
+        _staging_free.reserve(_staging_blocks.size());
+        for (std::size_t i = _staging_blocks.size(); i > 0; --i) {
+          _staging_free.push_back(static_cast<int>(i - 1));
+        }
 
-      std::vector<::iovec> reg_iovs;
-      reg_iovs.reserve(_staging_blocks.size());
-      for (void* block : _staging_blocks) {
-        reg_iovs.push_back(::iovec{block, _staging_block_bytes});
+        std::vector<::iovec> reg_iovs;
+        reg_iovs.reserve(_staging_blocks.size());
+        for (void* block : _staging_blocks) {
+          reg_iovs.push_back(::iovec{block, _staging_block_bytes});
+        }
+        _fixed_buffers_registered = _ring.register_buffers(reg_iovs);
       }
-      _fixed_buffers_registered = _ring.register_buffers(reg_iovs);
 
       // Pre-allocate H2D copy and ready-notification scratch buffers so hot-path GPU reads
       // perform 0 heap allocations.
@@ -437,21 +447,28 @@ class IoUringReactor::Worker {
     _slots.reserve(default_num_slots);
     for (std::size_t index = 0; index < default_num_slots; ++index) {
       auto& slot = _slots.emplace_back(static_cast<int>(index));
-      if (!_staging_blocks.empty()) {
+      if (_staged_enabled) {
         slot.op.iovecs.reserve(_slot_iov_capacity);
         slot.resume_iovecs.reserve(_slot_iov_capacity);
-        slot.gpu.staging_block_indices.reserve(_slot_iov_capacity);
+        if (_dynamic_partition != nullptr) {
+          slot.gpu.staging_block_ptrs.reserve(_slot_iov_capacity);
+        } else {
+          slot.gpu.staging_block_indices.reserve(_slot_iov_capacity);
+        }
       }
     }
     _incomplete.reserve(default_num_slots);
     _prepared.reserve(default_num_slots);
-    if (!_staging_blocks.empty()) { _pending_copies.reserve(default_num_slots); }
+    if (_staged_enabled) { _pending_copies.reserve(default_num_slots); }
   }
 
   ~Worker() noexcept = default;
 
   void run()
   {
+    if (_dynamic_partition != nullptr) {
+      _dynamic_partition->on_worker_start(DynamicStagingPartition::clock::now());
+    }
     std::exception_ptr fatal_error;
     try {
       while (!_stop_token.stop_requested()) {
@@ -469,6 +486,7 @@ class IoUringReactor::Worker {
 
         // A stopped submit may have left SQEs behind. Never let a regular wait flush them.
         if (_stop_token.stop_requested()) break;
+        maybe_reclaim_idle_staging();
         publish_gauges();
         if (!wait_for_events()) break;
       }
@@ -509,6 +527,7 @@ class IoUringReactor::Worker {
 
   void enqueue_local(RequestNode* node) noexcept
   {
+    if (needs_dynamic_staging(*node)) { ++_queued_staged; }
     if (node->priority() == IoPriority::LOW) {
       _local_low.push_back(node);
     } else {
@@ -544,8 +563,34 @@ class IoUringReactor::Worker {
     if (--node->worker_credits == 0) { node->device_tracker.release_all(&_slice_device_pool); }
   }
 
+  [[nodiscard]] bool needs_dynamic_staging(RequestNode const& node) const noexcept
+  {
+    if (_dynamic_partition == nullptr || node.empty()) { return false; }
+    auto const& slice = node.slices()[node.slice_index];
+    return slice.device_buffer != nullptr && slice.host_buffer == nullptr &&
+           slice.host_chunks.empty();
+  }
+
+  void maybe_reclaim_idle_staging() noexcept
+  {
+    if (_dynamic_partition == nullptr) { return; }
+    if (_dynamic_partition->poll_idle_reclaim(_queued_staged != 0U)) {
+      _cuda_ctx_cache.mark_user_callback_ran();
+    }
+  }
+
   void release_staging_blocks(IoSlot& slot) noexcept
   {
+    if (_dynamic_partition != nullptr) {
+      if (slot.gpu.staging_block_ptrs.empty()) { return; }
+      _dynamic_partition->release_blocks(slot.gpu.staging_block_ptrs);
+      slot.gpu.staging_block_ptrs.clear();
+      if (!_dynamic_partition->is_parked_and_waiting()) {
+        _stalled_on_staging = false;
+        _may_expand         = true;
+      }
+      return;
+    }
     if (slot.gpu.staging_block_indices.empty()) { return; }
     for (int const blk_idx : slot.gpu.staging_block_indices) {
       assert(blk_idx >= 0 && static_cast<std::size_t>(blk_idx) < _staging_blocks.size());
@@ -998,7 +1043,7 @@ class IoUringReactor::Worker {
     _pending_copies.resize(write_idx);
   }
 
-  void cancel_node(RequestNode* node, ErrorType const& error) noexcept
+  void cancel_node(RequestNode* node, ErrorType const& error, bool fatal = false) noexcept
   {
     auto const bytes  = node->remaining_bytes();
     auto* const owner = node->owner;
@@ -1023,10 +1068,15 @@ class IoUringReactor::Worker {
       }
     }
 
+    if (_dynamic_partition != nullptr && node == _dynamic_wait_node) {
+      _dynamic_wait_node = nullptr;
+      _dynamic_partition->cancel_parked_head();
+    }
+
     release_node_worker_credit(node);
     // Settling the node's single credit may destroy `Operation` immediately; touch nothing on
     // `node` afterwards.
-    owner->report_error(error);
+    owner->report_error(error, fatal);
     _cuda_ctx_cache.mark_user_callback_ran();
   }
 
@@ -1044,9 +1094,23 @@ class IoUringReactor::Worker {
     _high_turns_over_low = 0;
   }
 
+  [[nodiscard]] bool staging_available_now() const noexcept
+  {
+    if (_dynamic_partition != nullptr) { return !_dynamic_partition->is_parked_and_waiting(); }
+    return !_staging_free.empty();
+  }
+
   [[nodiscard]] bool node_is_runnable_now(RequestNode const& node) const noexcept
   {
-    if (!_staging_free.empty() || _staging_blocks.empty() || node.empty()) { return true; }
+    if (!_staged_enabled || node.empty()) { return true; }
+    if (_dynamic_partition != nullptr) {
+      if (!_dynamic_partition->is_parked_and_waiting() &&
+          (_dynamic_wait_node == nullptr || _dynamic_wait_node == &node)) {
+        return true;
+      }
+    } else if (!_staging_free.empty()) {
+      return true;
+    }
     auto const& cur_slice = node.slices()[node.slice_index];
     bool const has_host_target =
       (cur_slice.host_buffer != nullptr || !cur_slice.host_chunks.empty());
@@ -1066,6 +1130,7 @@ class IoUringReactor::Worker {
     bool any_runnable_low_left  = false;
     bool removed_grant_owner    = false;
     bool removed_low_blocker    = false;
+    bool removed_dynamic_wait   = false;
 
     auto const stopped = [](RequestNode const& node) noexcept {
       return !node.owner->should_continue();
@@ -1079,6 +1144,8 @@ class IoUringReactor::Worker {
         return false;
       },
       [&](RequestNode* node) noexcept {
+        if (needs_dynamic_staging(*node)) { --_queued_staged; }
+        if (node == _dynamic_wait_node) { removed_dynamic_wait = true; }
         if (!removed_runnable_high && node_is_runnable_now(*node)) { removed_runnable_high = true; }
         cancel_node(node, canceled_error());
       });
@@ -1091,6 +1158,8 @@ class IoUringReactor::Worker {
       [&](RequestNode* node) noexcept {
         // Compare tracked pointers and clear preemption marks before `cancel_node` may destroy
         // `node`.
+        if (needs_dynamic_staging(*node)) { --_queued_staged; }
+        if (node == _dynamic_wait_node) { removed_dynamic_wait = true; }
         if (node == _low_grant_node) {
           removed_grant_owner = true;
           clear_low_grant();
@@ -1103,6 +1172,16 @@ class IoUringReactor::Worker {
         cancel_node(node, canceled_error());
       });
     if (_local_low.empty()) { clear_low_queue_state(); }
+
+    if (removed_dynamic_wait && _dynamic_partition != nullptr) {
+      if (_queued_staged == 0U) {
+        _dynamic_partition->flush_unused_reservation();
+      } else {
+        // Only a queued staging successor gained a new chance to run.
+        _may_expand         = true;
+        _stalled_on_staging = false;
+      }
+    }
 
     bool const no_runnable_high_left = !any_runnable_high_left;
     bool const low_runnable_now =
@@ -1302,15 +1381,22 @@ class IoUringReactor::Worker {
       bool const has_host_target =
         (cur_slice.host_buffer != nullptr || !cur_slice.host_chunks.empty());
       bool const has_device_target = (cur_slice.device_buffer != nullptr);
-      if (has_device_target && (_staging_blocks.empty() || _staging_block_bytes == 0)) {
+      if (has_device_target && (!_staged_enabled || _staging_block_bytes == 0)) {
         cancel_node(node, std::make_error_code(std::errc::operation_not_supported));
         return {false, ops_done, false};
       }
       bool const is_pure_device = (!has_host_target && has_device_target);
-      if (is_pure_device && _staging_free.empty()) {
-        // Backpressure: all staging blocks are held by in-flight reads/H2D copies; yield so
-        // host-only / dual-target requests can still make progress while copies drain.
-        return {true, ops_done, true};
+      if (is_pure_device) {
+        if (_dynamic_partition != nullptr) {
+          if (_dynamic_partition->is_parked_and_waiting() ||
+              (_dynamic_wait_node != nullptr && _dynamic_wait_node != node)) {
+            return {true, ops_done, true};
+          }
+        } else if (_staging_free.empty()) {
+          // Backpressure: all staging blocks are held by in-flight reads/H2D copies; yield so
+          // host-only / dual-target requests can still make progress while copies drain.
+          return {true, ops_done, true};
+        }
       }
 
       int const slot_idx = _available_slots.try_acquire();
@@ -1322,16 +1408,61 @@ class IoUringReactor::Worker {
         std::max(_reactor._queued_bytes.load(std::memory_order_relaxed), node->remaining_bytes());
       PlanStep step{};
       if (is_pure_device) {
-        auto staging = staging_pool_view();
-        try {
-          step = plan_staged_device_op(*node, slot.op, slot.gpu, staging, backlog);
-        } catch (...) {
-          release_staging_blocks(slot);
-          slot.gpu.reset();
-          slot.op.clear();
-          _available_slots.release(slot_idx);
-          cancel_node(node, std::current_exception());
-          return {false, ops_done, false};
+        if (_dynamic_partition != nullptr) {
+          struct BindArg {
+            WorkerCudaContextCache* cache;
+            int device_id;
+          } bind_arg{&_cuda_ctx_cache,
+                     _reactor._config.device_id >= 0
+                       ? _reactor._config.device_id
+                       : ((node->device_id() >= 0 &&
+                           node->device_id() < static_cast<int>(max_direct_cached_devices))
+                            ? node->device_id()
+                            : 0)};
+          auto const bind_fn = [](void* raw) noexcept -> CUresult {
+            auto* const arg = static_cast<BindArg*>(raw);
+            return arg->cache->bind_primary(arg->device_id, /*verify_current=*/true).rc;
+          };
+          auto const dyn = plan_staged_device_op_dynamic(*node,
+                                                         slot.op,
+                                                         slot.gpu,
+                                                         *_dynamic_partition,
+                                                         _slot_iov_capacity,
+                                                         _reactor._config.use_direct_io,
+                                                         backlog,
+                                                         bind_fn,
+                                                         &bind_arg);
+          if (dyn.status == DynamicPlanStatus::PARK) {
+            // allocate_blocks ran without the successful refill's context rebind.
+            _cuda_ctx_cache.mark_user_callback_ran();
+            _dynamic_wait_node = node;
+            slot.gpu.reset();
+            slot.op.clear();
+            _available_slots.release(slot_idx);
+            return {true, ops_done, true};
+          }
+          if (dyn.status == DynamicPlanStatus::FAILED) {
+            if (_dynamic_wait_node == node) { _dynamic_wait_node = nullptr; }
+            slot.gpu.reset();
+            slot.op.clear();
+            _available_slots.release(slot_idx);
+            cancel_node(node, dyn.error, fatal_staging_error(dyn.error));
+            return {false, ops_done, false};
+          }
+          if (_dynamic_wait_node == node) { _dynamic_wait_node = nullptr; }
+          step = dyn.step;
+        } else {
+          auto staging = staging_pool_view();
+          try {
+            step = plan_staged_device_op(*node, slot.op, slot.gpu, staging, backlog);
+          } catch (...) {
+            release_staging_blocks(slot);
+            slot.gpu.reset();
+            slot.op.clear();
+            _available_slots.release(slot_idx);
+            cancel_node(node, std::current_exception());
+            return {false, ops_done, false};
+          }
         }
       } else {
         try {
@@ -1396,8 +1527,8 @@ class IoUringReactor::Worker {
     // Visit each distinct queued HIGH request at most once per pass so concurrent HIGH requests
     // fill free slots and rotate after `_rotation_quantum`. LOW requests drain strictly FIFO at
     // `_local_low.front()` unless staging blocks progress. A due grant promotes the first
-    // runnable LOW to the front. While that owner is stalled, at most one other LOW may run
-    // per pass, and only if there is no runnable HIGH.
+    // runnable LOW to the front. A stalled owner can depend on an older LOW spending a ready
+    // reservation. Otherwise at most one LOW can bypass per pass, only without runnable HIGH.
     IntrusiveNodeList deferred_high;
     IntrusiveNodeList rotated_high;
     IntrusiveNodeList deferred_low;
@@ -1406,8 +1537,12 @@ class IoUringReactor::Worker {
     bool any_expanded              = false;
     bool any_stalled_on_staging    = false;
     bool any_high_runnable_left    = false;
+    bool retry_low                 = false;
 
     while (!_available_slots.empty() && !_stop_token.stop_requested()) {
+      // Restore the whole deferred FIFO in O(1) only when a slot is available.
+      // Retrying just its head would move it behind its peers if it parks again.
+      if (retry_low) { _local_low.prepend(deferred_low); }
       bool const any_high = !_local_high.empty() || !deferred_high.empty() || !rotated_high.empty();
       bool const any_low  = !_local_low.empty() || !deferred_low.empty();
       if (!any_high && !any_low) {
@@ -1429,6 +1564,13 @@ class IoUringReactor::Worker {
         if (continuing_grant) {
           if (!low_head_ran && !_local_low.empty() && _local_low.front() == _low_grant_node) {
             serving_grant_owner = true;
+          } else if (any_low_stalled_this_pass && _dynamic_wait_node != nullptr &&
+                     _local_low.front() == _dynamic_wait_node &&
+                     _dynamic_partition->reserved_ready()) {
+            // A mixed LOW may hold a grant after its HOST slice bypassed an older
+            // parked LOW. Spend the older reservation once so the grant can resume
+            // even under continuous HIGH HOST traffic. Preserve the owner's credit.
+            staging_bypass = true;
           } else if (!_local_high.empty()) {
             // Grant owner already tried/stalled this pass; let runnable HIGH go first.
             serve_low = false;
@@ -1482,14 +1624,28 @@ class IoUringReactor::Worker {
       // may destroy `node` before returning; never read or compare `node` when `!result.kept`.
       bool const was_grant_owner    = (node == _low_grant_node);
       bool const was_preempt_marked = serve_low && _low_preempt_tracker.is_marked(*node);
-      bool const had_staging        = !_staging_free.empty();
-      auto const result             = expand_node_pass(node, limit);
+      bool const had_staging        = staging_available_now();
+      if (needs_dynamic_staging(*node)) { --_queued_staged; }
+      bool const was_waiter = node == _dynamic_wait_node;
+      if (was_waiter && _queued_staged != 0U) {
+        // Spend this reservation, then let the scheduler choose the next waiter.
+        // Re-parking in the same pass would defeat rotation and protected LOW grants.
+        limit = 1U;
+      }
+      auto const result = expand_node_pass(node, limit);
+      if (result.kept && needs_dynamic_staging(*node)) { ++_queued_staged; }
       if (result.ops_done > 0) { any_expanded = true; }
       if (result.stalled_on_staging) { any_stalled_on_staging = true; }
 
+      // The due LOW may already have been deferred behind this reservation.
+      // Give it first chance at the next one before another HIGH device parks.
+      retry_low = was_waiter && _dynamic_wait_node == nullptr && !was_grant_owner &&
+                  any_low_stalled_this_pass && !deferred_low.empty() &&
+                  (continuing_grant || (trigger_grant && !serve_low));
+
       // A later op can take the last block after an earlier node reached its pass limit.
       // Recheck only on that transition. Every node deferred before it used at least one slot.
-      if (had_staging && _staging_free.empty() && !_local_low.empty()) {
+      if (had_staging && !staging_available_now() && !_local_low.empty()) {
         if (_low_pass_blocker != nullptr && !node_is_runnable_now(*_low_pass_blocker)) {
           _low_pass_blocker         = nullptr;
           any_low_stalled_this_pass = true;
@@ -1548,7 +1704,8 @@ class IoUringReactor::Worker {
           deferred_low.push_back(node);
         }
         // Reaching the op limit can hide a staging stall at the very next slice.
-        if (result.stalled_on_staging || (!_local_low.empty() && !node_is_runnable_now(*node))) {
+        if (retry_low || result.stalled_on_staging ||
+            (!_local_low.empty() && !node_is_runnable_now(*node))) {
           any_low_stalled_this_pass = true;
         } else {
           _low_pass_blocker = node;
@@ -1576,7 +1733,11 @@ class IoUringReactor::Worker {
     _local_high.prepend(deferred_high);
     _local_high.append(rotated_high);
     _local_low.prepend(deferred_low);
+    assert(_low_grant_node == nullptr || _local_low.front() == _low_grant_node);
     if (_local_low.empty()) { clear_low_queue_state(); }
+    if (_dynamic_partition != nullptr && _queued_staged == 0U) {
+      _dynamic_partition->flush_unused_reservation();
+    }
     _stalled_on_staging = any_stalled_on_staging && !any_expanded;
   }
 
@@ -1584,7 +1745,7 @@ class IoUringReactor::Worker {
   {
     if (_local_high.empty() && _local_low.empty()) { return false; }
     if (_available_slots.empty()) { return false; }
-    return !_stalled_on_staging || !_staging_free.empty();
+    return !_stalled_on_staging || staging_available_now();
   }
 
   bool wait_for_events()
@@ -1615,6 +1776,7 @@ class IoUringReactor::Worker {
       poll_copy_completions();
       drain_incoming();
       cancel_stopped_work();
+      maybe_reclaim_idle_staging();
       if (_stop_token.stop_requested() || !_reactor._incoming.is_open()) { return false; }
 
       // Flush pending DEFER_TASKRUN taskwork / CQ overflow with zero submission before any early
@@ -1688,15 +1850,30 @@ class IoUringReactor::Worker {
         return false;
       }
 
+      std::optional<std::chrono::nanoseconds> wait_timeout;
+      if (!_pending_copies.empty()) { wait_timeout = copy_poll_interval; }
+      if (_dynamic_partition != nullptr && _dynamic_partition->has_pending_reclaim_timer()) {
+        auto const rem =
+          _dynamic_partition->time_until_reclaim(DynamicStagingPartition::clock::now());
+        if (rem.has_value()) {
+          if (*rem <= std::chrono::nanoseconds{0}) {
+            _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
+            maybe_reclaim_idle_staging();
+            continue;
+          }
+          wait_timeout = wait_timeout.has_value() ? std::min(*wait_timeout, *rem) : *rem;
+        }
+      }
+
       int error = 0;
-      if (_pending_copies.empty()) {
+      if (!wait_timeout.has_value()) {
         error = _ring.wait_cqe(_reactor._wake_fd.get(), wake_user_data, _wake_armed);
       } else {
-        // Pending CUDA copies must make independent progress even when disk `_inflight == 0` and
-        // no new requests arrive; bound the ring wait with `copy_poll_interval` while keeping
-        // `wake_fd` armed for immediate wakeup on new requests or shutdown.
+        // Bound the single ring wait with the earliest pending deadline (CUDA copy poll interval
+        // and/or dynamic staging idle-reclaim deadline) while keeping `wake_fd` armed for
+        // immediate wakeup on new requests or shutdown (CE-4: zero extra epoll/timerfd).
         error = _ring.wait_cqe_timeout(
-          _reactor._wake_fd.get(), wake_user_data, _wake_armed, copy_poll_interval);
+          _reactor._wake_fd.get(), wake_user_data, _wake_armed, *wait_timeout);
       }
       _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
       if (error != 0) {
@@ -1704,6 +1881,7 @@ class IoUringReactor::Worker {
           error, std::generic_category(), "io_uring reactor: io_uring_submit_and_wait");
       }
       reap_completions();
+      maybe_reclaim_idle_staging();
       if (_pending_copies.empty() || _may_expand || !_incomplete.empty()) { return true; }
     }
   }
@@ -1841,7 +2019,13 @@ class IoUringReactor::Worker {
     }
 
     assert(_inflight == 0 && _pending_copies.empty());
-    assert(_staging_free.size() == _staging_blocks.size());
+    if (_dynamic_partition != nullptr) {
+      _dynamic_wait_node = nullptr;
+      _dynamic_partition->on_worker_exit();
+      _cuda_ctx_cache.mark_user_callback_ran();
+    } else {
+      assert(_staging_free.size() == _staging_blocks.size());
+    }
     assert(_slice_device_pool.free_count() == _slice_device_pool.capacity());
 
     _event_pool.destroy_all(_cuda_ctx_cache);
@@ -1854,6 +2038,11 @@ class IoUringReactor::Worker {
   IoUringReactor& _reactor;
   std::stop_token const& _stop_token;
   IoUringRing _ring;
+  bool const _staged_enabled{false};
+  DynamicStagingPartition* _dynamic_partition{nullptr};
+  RequestNode* _dynamic_wait_node{nullptr};
+  // Count queued cursors needing a lease so polling does not rescan a HOST backlog.
+  std::size_t _queued_staged{0};
   WorkerCudaContextCache _cuda_ctx_cache;
   WorkerEventPool _event_pool;
   SliceDeviceStatePool _slice_device_pool;

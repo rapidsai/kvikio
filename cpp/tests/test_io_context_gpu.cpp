@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -1094,5 +1094,483 @@ TEST_F(IoContextGpuTest, dso_public_api_http_gpu_pure_device_and_dual_target_rea
 
   auto const closed = wait_for(ctx.close());
   ASSERT_TRUE(closed.succeeded()) << closed.what();
+}
+
+namespace {
+
+class PublicTestDynamicAllocator final : public kx::HostStagingAllocator {
+ public:
+  PublicTestDynamicAllocator(std::size_t total_blocks,
+                             std::size_t block_bytes,
+                             std::size_t initial_local,
+                             std::size_t initial_http,
+                             std::chrono::milliseconds timeout = std::chrono::milliseconds{80},
+                             bool enable_http                  = true)
+    : _slab{total_blocks, block_bytes},
+      _block_bytes{block_bytes},
+      _initial_local{initial_local},
+      _initial_http{initial_http},
+      _timeout{timeout},
+      _enable_http{enable_http}
+  {
+    auto opts = _slab.options();
+    _free.assign(opts.blocks.begin(), opts.blocks.end());
+  }
+
+  [[nodiscard]] kx::HostStagingDomainPlan plan_domain(
+    kx::HostStagingDomainSpec const& domain) const override
+  {
+    if (domain.transport == kx::HostStagingTransportKind::HTTP && !_enable_http) {
+      return kx::HostStagingDomainPlan{.enabled = false};
+    }
+    std::size_t const init =
+      domain.transport == kx::HostStagingTransportKind::HTTP ? _initial_http : _initial_local;
+    return kx::HostStagingDomainPlan{
+      .enabled                    = true,
+      .block_bytes                = _block_bytes,
+      .initial_blocks_per_reactor = init,
+    };
+  }
+
+  [[nodiscard]] kx::HostStagingAllocResult allocate_blocks(
+    kx::HostStagingDomainSpec const& /*domain*/, std::span<void*> out_blocks) noexcept override
+  {
+    alloc_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    if (_free.size() < out_blocks.size()) {
+      if (clear_current) { (void)kvikio::cudaAPI::instance().CtxSetCurrent(nullptr); }
+      return {kx::HostStagingAllocStatus::POOL_EXHAUSTED, nullptr};
+    }
+    for (std::size_t i = 0; i < out_blocks.size(); ++i) {
+      out_blocks[i] = _free.back();
+      _free.pop_back();
+    }
+    return {kx::HostStagingAllocStatus::OK, nullptr};
+  }
+
+  void return_blocks(kx::HostStagingDomainSpec const& /*domain*/,
+                     std::span<void* const> blocks) noexcept override
+  {
+    return_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::lock_guard lock{_mu};
+    for (void* const ptr : blocks) {
+      _free.push_back(ptr);
+    }
+  }
+
+  [[nodiscard]] std::chrono::milliseconds idle_reclaim_timeout() const noexcept override
+  {
+    return _timeout;
+  }
+
+  [[nodiscard]] std::size_t pool_free_count() const
+  {
+    std::lock_guard lock{_mu};
+    return _free.size();
+  }
+
+  bool clear_current{false};
+  std::atomic<std::size_t> alloc_calls{0};
+  std::atomic<std::size_t> return_calls{0};
+
+ private:
+  ExternalStagingSlab _slab;
+  std::size_t _block_bytes;
+  std::size_t _initial_local;
+  std::size_t _initial_http;
+  std::chrono::milliseconds _timeout;
+  bool _enable_http{true};
+  mutable std::mutex _mu;
+  std::vector<void*> _free;
+};
+
+}  // namespace
+
+TEST_F(IoContextGpuTest, dynamic_staging_one_block_park_preserves_context_and_rotation)
+{
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  constexpr std::size_t n   = 16U;
+  PatternFile file{blk};
+  ScopedDeviceBuffer dev{(n + 1U) * blk};
+  auto alloc =
+    std::make_shared<PublicTestDynamicAllocator>(1U, blk, 1U, 0U, std::chrono::seconds{10});
+  alloc->clear_current = true;
+  kx::IoContextOptions opts;
+  opts.host_staging_allocator = alloc;
+  opts.reactor_groups.resize(1);
+  opts.reactor_groups.front().device_id = 0;
+  opts.io_uring.low_service_interval    = 1U;
+  opts.io_uring.slices_per_pass         = 4U;
+  kx::IoContext ctx{opts};
+  auto const obj = ctx.open(file.path());
+  ScopedStream stream;
+  kx::ReadOptions ropts;
+  ropts.device_id = 0;
+  ropts.stream    = stream.stream;
+  std::array<kx::ReadSlice, n + 1U> slices{};
+  for (std::size_t i = 0; i < slices.size(); ++i) {
+    slices[i] =
+      kx::ReadSlice{{0U, blk}, nullptr, {}, static_cast<std::uint8_t*>(dev.data()) + i * blk, i};
+  }
+  ReadyCollector ready;
+  StreamGate gate;
+  gate.enqueue_on(stream.stream);
+  ASSERT_TRUE(gate.wait_entered());
+  auto first =
+    kvikio::test::start(ctx.batch_read(obj, std::span{slices}.first(n), ropts, ready.callback()));
+  struct GateGuard {
+    StreamGate& gate;
+    ~GateGuard() { gate.release(); }
+  } first_guard{gate};
+  ASSERT_TRUE(wait_until([&] { return alloc->alloc_calls.load() >= 2U; }));
+  auto other =
+    kvikio::test::start(ctx.batch_read(obj, std::span{slices}.last(1), ropts, ready.callback()));
+  GateGuard other_guard{gate};
+  // HOST bypass on this same worker confirms both device requests have reached the queue.
+  AlignedBuffer buf{blk};
+  ASSERT_TRUE(wait_for(ctx.read(obj, kx::ReadSlice{{0, blk}, buf.data()})).succeeded());
+  EXPECT_FALSE(first.done());
+  EXPECT_FALSE(other.done());
+  gate.release();
+  auto const a = first.wait();
+  auto const b = other.wait();
+  ASSERT_TRUE(a.succeeded()) << a.what();
+  ASSERT_TRUE(b.succeeded()) << b.what();
+  ASSERT_EQ(ready.chunks.size(), n + 1U);
+  EXPECT_EQ(ready.chunks.front().id, 0U);
+  EXPECT_NE(ready.chunks.back().id, n);
+  // An older LOW owns the reservation. A younger mixed LOW gets a grant for
+  // its HOST slice, but cannot spend the rest until the older device read runs.
+  for (auto const fill : {1U, 63U}) {
+    SCOPED_TRACE(fill);
+    ScopedCudaFault<&kvikio::cudaAPI::EventRecord> recorded;
+    StreamGate initial;
+    StreamGate hold;
+    StreamGate copies;
+    initial.enqueue_on(stream.stream);
+    ASSERT_TRUE(initial.wait_entered());
+    auto const calls = alloc->alloc_calls.load();
+    auto first_read  = kvikio::test::start(ctx.read(obj, slices[0], ropts));
+    GateGuard first_read_guard{initial};
+    ASSERT_TRUE(wait_until([&] { return recorded.script.total_calls.load() == 1U; }));
+    auto held = kvikio::test::start(ctx.read(obj, slices[6], ropts));
+    GateGuard held_guard{initial};
+    ASSERT_TRUE(wait_until([&] { return alloc->alloc_calls.load() > calls; }));
+    auto low     = ropts;
+    low.priority = kx::IoPriority::LOW;
+    ReadyCollector order;
+    std::array<kx::ReadSlice, 2> const older{slices[1], slices[5]};
+    auto head = kvikio::test::start(ctx.batch_read(obj, older, low, order.callback()));
+    // A HIGH already holds the reservation. Both LOWs stall behind it. When
+    // the first LOW retries and parks, it must remain ahead of the second.
+    auto follower = kvikio::test::start(ctx.read(obj, slices[7], low));
+    GateGuard head_guard{initial};
+    ASSERT_TRUE(wait_for(ctx.read(obj, kx::ReadSlice{{0, blk}, buf.data()})).succeeded());
+    hold.enqueue_on(stream.stream);
+    initial.release();
+    GateGuard hold_guard{hold};
+    ASSERT_TRUE(first_read.wait().succeeded());
+    ASSERT_TRUE(wait_until([&] {
+      return recorded.script.total_calls.load() == 2U && alloc->alloc_calls.load() >= calls + 2U;
+    }));
+    std::array<kx::ReadSlice, 2> const mixed{kx::ReadSlice{{0, 4096U}, buf.data()}, slices[2]};
+    auto granted = kvikio::test::start(ctx.batch_read(obj, mixed, low, order.callback()));
+    GateGuard granted_guard{hold};
+    ASSERT_TRUE(wait_until([&] { return order.count(kx::MemoryKind::HOST) == 1U; }));
+    // Later HIGH device requests must not keep claiming the next reservation
+    // ahead of the stalled grant owner.
+    auto d1 = kvikio::test::start(
+      ctx.batch_read(obj, std::span{slices}.subspan(3, 1), ropts, order.callback()));
+    auto d2 = kvikio::test::start(
+      ctx.batch_read(obj, std::span{slices}.subspan(4, 1), ropts, order.callback()));
+    GateGuard devices_guard{hold};
+    ASSERT_TRUE(wait_for(ctx.read(obj, kx::ReadSlice{{0, blk}, buf.data()})).succeeded());
+    // Keep HIGH HOST work runnable across many passes. It must not starve the
+    // ready reservation that is blocking both the grant and later device work.
+    constexpr std::size_t page = 4096U;
+    // Dual targets take slots but no staging. With 63 held, consuming the
+    // reservation uses the last slot while the older LOW still has another slice.
+    copies.enqueue_on(stream.stream);
+    ScopedPinnedBuffer pinned{page * fill};
+    ScopedDeviceBuffer device{page * fill};
+    std::vector<kx::ReadSlice> dual(fill);
+    for (std::size_t i = 0; i < fill; ++i) {
+      dual[i] = kx::ReadSlice{{0U, page},
+                              static_cast<std::uint8_t*>(pinned.data()) + i * page,
+                              {},
+                              static_cast<std::uint8_t*>(device.data()) + i * page,
+                              i};
+    }
+    auto busy = kvikio::test::start(ctx.batch_read(obj, dual, ropts));
+    GateGuard copies_guard{copies};
+    GateGuard release_held{hold};
+    ASSERT_TRUE(wait_until([&] { return recorded.script.total_calls.load() == fill + 2U; }));
+    std::vector<kx::ReadSlice> host(4096U);
+    AlignedBuffer dst{page * host.size()};
+    for (std::size_t i = 0; i < host.size(); ++i) {
+      host[i] = kx::ReadSlice{{0U, page}, static_cast<std::uint8_t*>(dst.data()) + i * page};
+    }
+    auto high = kvikio::test::start(ctx.batch_read(obj, host, {}, order.callback()));
+    GateGuard high_guard{copies};
+    hold.release();
+    if (fill == 63U) {
+      EXPECT_TRUE(wait_until([&] { return recorded.script.total_calls.load() == fill + 3U; }));
+    }
+    copies.release();
+    ASSERT_TRUE(busy.wait().succeeded());
+    ASSERT_TRUE(held.wait().succeeded());
+    ASSERT_TRUE(head.wait().succeeded());
+    ASSERT_TRUE(granted.wait().succeeded());
+    ASSERT_TRUE(follower.wait().succeeded());
+    ASSERT_TRUE(d1.wait().succeeded());
+    ASSERT_TRUE(d2.wait().succeeded());
+    ASSERT_TRUE(high.wait().succeeded());
+    ASSERT_EQ(order.chunks.size(), host.size() + 6U);
+    std::vector<std::size_t> ids;
+    for (auto const& c : order.chunks) {
+      if (c.memory_kind == kx::MemoryKind::DEVICE) { ids.push_back(c.id); }
+    }
+    ASSERT_EQ(ids.size(), 5U);
+    EXPECT_EQ(ids[0], 1U);
+    EXPECT_EQ(ids[1], 2U);
+    EXPECT_NE(std::find(ids.begin() + 2, ids.end(), 5U), ids.end());
+    EXPECT_EQ(order.chunks.back().memory_kind, kx::MemoryKind::HOST);
+  }
+  ASSERT_TRUE(wait_for(ctx.close()).succeeded());
+  EXPECT_EQ(alloc->pool_free_count(), 1U);
+}
+
+TEST_F(IoContextGpuTest, dynamic_staging_validation_ownership_and_local_reclaim_reborrow)
+{
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  PatternFile file{4U * blk};
+
+  // 1. Mutual-exclusion validation in BOTH planned_host_staging_bytes() and constructor.
+  {
+    auto alloc = std::make_shared<PublicTestDynamicAllocator>(4U, blk, 1U, 1U);
+
+    kx::IoContextOptions bad_top;
+    bad_top.host_staging_allocator    = alloc;
+    bad_top.host_staging.budget_bytes = blk;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_top), std::invalid_argument);
+    EXPECT_THROW((void)kx::IoContext{bad_top}, std::invalid_argument);
+
+    kx::IoContextOptions bad_http_staging;
+    bad_http_staging.enable_local           = false;
+    bad_http_staging.host_staging_allocator = alloc;
+    bad_http_staging.http.emplace();
+    bad_http_staging.http->host_staging.budget_bytes = blk;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_http_staging),
+                 std::invalid_argument);
+    EXPECT_THROW((void)kx::IoContext{bad_http_staging}, std::invalid_argument);
+
+    // CE-3: dynamic HTTP with hold_slot_during_copy == false rejected when HTTP domain is enabled,
+    //       and accepted when HTTP domain is disabled (host-only HTTP).
+    kx::IoContextOptions bad_hold;
+    bad_hold.enable_local           = false;
+    bad_hold.host_staging_allocator = alloc;
+    bad_hold.http.emplace();
+    bad_hold.http->hold_slot_during_copy = false;
+    EXPECT_THROW((void)kx::IoContext::planned_host_staging_bytes(bad_hold), std::invalid_argument);
+    EXPECT_THROW((void)kx::IoContext{bad_hold}, std::invalid_argument);
+
+    auto host_only_http_alloc = std::make_shared<PublicTestDynamicAllocator>(
+      4U, blk, 1U, 0U, std::chrono::seconds{10}, /*enable_http=*/false);
+    kx::IoContextOptions ok_host_only_http;
+    ok_host_only_http.enable_local           = true;
+    ok_host_only_http.io_uring.num_reactors  = 1U;
+    ok_host_only_http.host_staging_allocator = host_only_http_alloc;
+    ok_host_only_http.http.emplace();
+    ok_host_only_http.http->num_reactors          = 1U;
+    ok_host_only_http.http->hold_slot_during_copy = false;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(ok_host_only_http), blk);
+    {
+      kx::IoContext host_http_ctx{ok_host_only_http};
+      EXPECT_EQ(host_http_ctx.host_staging_bytes(), blk);
+      ASSERT_TRUE(wait_for(host_http_ctx.close()).succeeded());
+    }
+
+    // Reusing an already-bound allocator throws std::invalid_argument.
+    kx::IoContextOptions ok_opts;
+    ok_opts.io_uring.num_reactors  = 1U;
+    ok_opts.host_staging_allocator = alloc;
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(ok_opts), blk);
+    kx::IoContext ctx1{ok_opts};
+    EXPECT_THROW((void)kx::IoContext{ok_opts}, std::invalid_argument);
+    ASSERT_TRUE(wait_for(ctx1.close()).succeeded());
+  }
+
+  // The second domain cannot borrow its initial batch. The first domain must release
+  // its blocks and the constructor must undo the binding before a retry.
+  {
+    auto alloc =
+      std::make_shared<PublicTestDynamicAllocator>(1U, blk, 1U, 0U, std::chrono::seconds{10});
+    kx::IoContextOptions opts;
+    opts.host_staging_allocator = alloc;
+    opts.reactor_groups.resize(2);
+    opts.reactor_groups[0].device_id = 0;
+    opts.reactor_groups[1].device_id = 1;
+    EXPECT_TRUE(
+      throws_system_error([&] { (void)kx::IoContext{opts}; }, std::errc::not_enough_memory));
+    EXPECT_EQ(alloc->alloc_calls.load(), 2U);
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+    EXPECT_EQ(alloc->pool_free_count(), 1U);
+    opts.reactor_groups.resize(1);
+    kx::IoContext retry{opts};
+    EXPECT_EQ(retry.host_staging_bytes(), blk);
+    ASSERT_TRUE(wait_for(retry.close()).succeeded());
+    EXPECT_EQ(alloc->pool_free_count(), 1U);
+  }
+
+  // A smaller read could fit, but the planned read has no source of local returns.
+  // Fail after one growth attempt and leave the cached prefix usable.
+  {
+    auto alloc =
+      std::make_shared<PublicTestDynamicAllocator>(2U, blk, 1U, 0U, std::chrono::seconds{10});
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors  = 1U;
+    opts.host_staging_allocator = alloc;
+    kx::IoContext ctx{opts};
+    auto const obj = ctx.open(file.path());
+    ScopedDeviceBuffer dev{4U * blk};
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    auto const out =
+      wait_for(ctx.read(obj, kx::ReadSlice{{0U, 4U * blk}, nullptr, {}, dev.data()}, ropts));
+    ASSERT_NE(out.error, nullptr);
+    EXPECT_TRUE(throws_system_error([&] { std::rethrow_exception(out.error); },
+                                    std::errc::not_enough_memory));
+    EXPECT_EQ(alloc->alloc_calls.load(), 2U);
+    EXPECT_EQ(ctx.host_staging_bytes(), blk);
+    auto const small =
+      wait_for(ctx.read(obj, kx::ReadSlice{{0U, blk}, nullptr, {}, dev.data()}, ropts));
+    ASSERT_TRUE(small.succeeded()) << small.what();
+    EXPECT_EQ(alloc->alloc_calls.load(), 2U);
+    ASSERT_TRUE(wait_for(ctx.close()).succeeded());
+    EXPECT_EQ(alloc->pool_free_count(), 2U);
+  }
+
+  // 2. Non-zero initial borrow with NO device reads (only continuous HOST reads) reclaims to 0
+  //    without waiting for any subsequent submission, then re-borrows and grows on demand!
+  {
+    auto alloc =
+      std::make_shared<PublicTestDynamicAllocator>(8U, blk, 2U, 0U, std::chrono::milliseconds{60});
+    kx::IoContextOptions opts;
+    opts.io_uring.num_reactors  = 1U;
+    opts.host_staging_allocator = alloc;
+    kx::IoContext ctx{opts};
+    EXPECT_EQ(ctx.host_staging_bytes(), 2U * blk);
+    auto const obj = ctx.open(file.path());
+
+    // Continuous HOST reads must NOT reset or starve the initial idle-reclaim deadline.
+    AlignedBuffer host_buf{blk};
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (ctx.host_staging_bytes() != 0U && std::chrono::steady_clock::now() < deadline) {
+      auto const r = wait_for(ctx.read(obj, kx::ReadSlice{{0U, blk}, host_buf.data()}));
+      ASSERT_TRUE(r.succeeded()) << r.what();
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    EXPECT_EQ(ctx.host_staging_bytes(), 0U);
+    ASSERT_TRUE(wait_until([&] { return alloc->pool_free_count() == 8U; }));
+
+    // Dual-target pinned read borrows 0 staging blocks.
+    ScopedStream stream;
+    ScopedPinnedBuffer dual_host{blk, 0x11U};
+    ScopedDeviceBuffer dual_dev{blk};
+    auto const allocs_before_dual = alloc->alloc_calls.load();
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+    auto const dual = wait_for(
+      ctx.read(obj, kx::ReadSlice{{0U, blk}, dual_host.data(), {}, dual_dev.data()}, ropts));
+    ASSERT_TRUE(dual.succeeded()) << dual.what();
+    EXPECT_EQ(alloc->alloc_calls.load(), allocs_before_dual);
+    EXPECT_EQ(ctx.host_staging_bytes(), 0U);
+
+    // Pure-device 4-block read after reclaiming to 0 grows beyond initial 2 blocks and verifies
+    // byte-for-byte, then reclaims back to 0 automatically with no further submissions!
+    ScopedDeviceBuffer dev{4U * blk};
+    fill_device_sync(dev.data(), 4U * blk, 0xAAU);
+    auto const dev_res =
+      wait_for(ctx.read(obj, kx::ReadSlice{{0U, 4U * blk}, nullptr, {}, dev.data()}, ropts));
+    ASSERT_TRUE(dev_res.succeeded()) << dev_res.what();
+    EXPECT_EQ(*dev_res.value, 4U * blk);
+    auto const got = copy_device_elsewhere(dev.data(), 4U * blk);
+    EXPECT_TRUE(holds_pattern(got.data(), 0U, 4U * blk));
+    EXPECT_GT(ctx.host_staging_bytes(), 0U);
+
+    ASSERT_TRUE(
+      wait_until([&] { return ctx.host_staging_bytes() == 0U; }, std::chrono::seconds{3}));
+    ASSERT_TRUE(wait_until([&] { return alloc->pool_free_count() == 8U; }));
+    ASSERT_TRUE(wait_for(ctx.close()).succeeded());
+  }
+
+  // 3. Mixed local + HTTP context: single atomic held_bytes() across both domains.
+  {
+    std::vector<std::uint8_t> payload(2U * blk);
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+      payload[i] = static_cast<std::uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+    MiniHttpRangeServer server{payload};
+
+    auto alloc =
+      std::make_shared<PublicTestDynamicAllocator>(8U, blk, 1U, 1U, std::chrono::milliseconds{60});
+    kx::IoContextOptions opts;
+    opts.enable_local           = true;
+    opts.io_uring.num_reactors  = 1U;
+    opts.host_staging_allocator = alloc;
+    opts.http.emplace();
+    opts.http->num_reactors      = 1U;
+    opts.http->max_connections   = 2U;
+    opts.http->min_segment_bytes = blk;
+    opts.http->max_segment_bytes = blk;
+
+    EXPECT_EQ(kx::IoContext::planned_host_staging_bytes(opts), 2U * blk);
+    kx::IoContext ctx{opts};
+    // Local startup precedes HTTP initialization, so its first idle timer may
+    // have expired already. Verify the exact sum below while both DMAs are held.
+    EXPECT_EQ(alloc->alloc_calls.load(), 2U);
+    EXPECT_LE(ctx.host_staging_bytes(), 2U * blk);
+
+    auto const local_obj = ctx.open(file.path());
+    auto const http_obj =
+      ctx.open("http://127.0.0.1:" + std::to_string(server.port()) + "/mixed.bin");
+
+    ScopedStream stream;
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    ScopedDeviceBuffer dev_local{blk};
+    ScopedDeviceBuffer dev_http{2U * blk};
+    StreamGate gate;
+    gate.enqueue_on(stream.stream);
+    ASSERT_TRUE(gate.wait_entered());
+    ScopedCudaFault<&kvikio::cudaAPI::EventRecord> recorded;
+    auto local = kvikio::test::start(
+      ctx.read(local_obj, kx::ReadSlice{{0U, blk}, nullptr, {}, dev_local.data()}, ropts));
+    auto remote = kvikio::test::start(
+      ctx.read(http_obj, kx::ReadSlice{{0U, 2U * blk}, nullptr, {}, dev_http.data()}, ropts));
+    struct GateGuard {
+      StreamGate& gate;
+      ~GateGuard() { gate.release(); }
+    } gate_guard{gate};
+    ASSERT_TRUE(wait_until([&] { return recorded.script.total_calls.load() >= 3U; }));
+    EXPECT_EQ(ctx.host_staging_bytes(), 3U * blk);
+    EXPECT_EQ(alloc->held_bytes(), 3U * blk);
+    gate.release();
+    ASSERT_TRUE(local.wait().succeeded());
+    ASSERT_TRUE(remote.wait().succeeded());
+    EXPECT_EQ(copy_device_elsewhere(dev_http.data(), 2U * blk), payload);
+
+    // Both domains reclaim automatically to 0 without double-counting.
+    ASSERT_TRUE(
+      wait_until([&] { return ctx.host_staging_bytes() == 0U; }, std::chrono::seconds{3}));
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+    ASSERT_TRUE(wait_until([&] { return alloc->pool_free_count() == 8U; }));
+    ASSERT_TRUE(wait_for(ctx.close()).succeeded());
+  }
 }
 #endif

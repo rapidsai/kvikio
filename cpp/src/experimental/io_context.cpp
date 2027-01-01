@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +46,34 @@
 namespace kvikio::experimental {
 
 namespace detail {
+
+[[nodiscard]] std::size_t validate_dynamic_domain_plan(HostStagingDomainSpec const& spec,
+                                                       HostStagingDomainPlan const& plan)
+{
+  constexpr std::uint64_t k_max_steal_reactors = (std::uint64_t{1} << 63) - 1U;
+  if (spec.num_reactors == 0U) { throw_invalid("host staging requires at least one reactor"); }
+  if (spec.num_reactors > k_max_steal_reactors) {
+    throw_invalid("host staging reactor count exceeds stealer counter capacity");
+  }
+  if (!plan.enabled) {
+    if (plan.initial_blocks_per_reactor != 0U) {
+      throw_invalid("disabled dynamic host staging domain cannot request initial blocks");
+    }
+    return 0U;
+  }
+  if (plan.block_bytes == 0U || plan.block_bytes % staging_block_alignment != 0U) {
+    throw_invalid("the host staging block size must be a non-zero multiple of 4 KiB");
+  }
+  if (plan.initial_blocks_per_reactor >
+      std::numeric_limits<std::size_t>::max() / spec.num_reactors) {
+    throw_invalid("host staging block count overflows");
+  }
+  auto const total_blocks = plan.initial_blocks_per_reactor * spec.num_reactors;
+  if (total_blocks > std::numeric_limits<std::size_t>::max() / plan.block_bytes) {
+    throw_invalid("host staging size overflows");
+  }
+  return total_blocks * plan.block_bytes;
+}
 
 namespace {
 
@@ -118,17 +147,33 @@ void validate_transport_and_groups(IoContextOptions const& options)
     throw_invalid("IoContext must enable at least one transport (enable_local or http)");
   }
 
+  bool const has_dynamic = options.host_staging_allocator != nullptr;
+  if (has_dynamic) {
+    if (has_non_empty_host_staging(options.host_staging)) {
+      throw_invalid("host_staging_allocator cannot be combined with top-level host_staging");
+    }
+    if (options.http.has_value() && has_non_empty_host_staging(options.http->host_staging)) {
+      throw_invalid("host_staging_allocator cannot be combined with http->host_staging");
+    }
+    if (options.host_staging_allocator->idle_reclaim_timeout() <= std::chrono::milliseconds{0}) {
+      throw_invalid("host staging idle_reclaim_timeout must be positive");
+    }
+  }
+
   std::vector<HostStagingOptions const*> all_external_stagings;
   if (options.enable_local) {
-    validate_host_staging(options.host_staging);
+    if (!has_dynamic) { validate_host_staging(options.host_staging); }
     if (!options.reactor_groups.empty()) {
-      if (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr) {
+      if (!has_dynamic &&
+          (!options.host_staging.blocks.empty() || options.host_staging.blocks_owner != nullptr)) {
         throw_invalid(
           "caller-provided host staging blocks must be configured per ReactorGroup, not at top "
           "level");
       }
-      all_external_stagings.reserve(options.reactor_groups.size() +
-                                    (options.http.has_value() ? 1U : 0U));
+      if (!has_dynamic) {
+        all_external_stagings.reserve(options.reactor_groups.size() +
+                                      (options.http.has_value() ? 1U : 0U));
+      }
       for (std::size_t i = 0; i < options.reactor_groups.size(); ++i) {
         auto const& group = options.reactor_groups[i];
         if (group.device_id < 0) { throw_invalid("ReactorGroup device_id must be non-negative"); }
@@ -150,15 +195,20 @@ void validate_transport_and_groups(IoContextOptions const& options)
           }
         }
         if (group.host_staging.has_value()) {
+          if (has_dynamic) {
+            throw_invalid("host_staging_allocator cannot be combined with per-group host_staging");
+          }
           validate_host_staging(*group.host_staging);
           all_external_stagings.push_back(&*group.host_staging);
         }
       }
-    } else if (options.http.has_value()) {
-      all_external_stagings.push_back(&options.host_staging);
-    } else {
-      HostStagingOptions const* const top_staging = &options.host_staging;
-      validate_external_staging_blocks(std::span{&top_staging, 1U});
+    } else if (!has_dynamic) {
+      if (options.http.has_value()) {
+        all_external_stagings.push_back(&options.host_staging);
+      } else {
+        HostStagingOptions const* const top_staging = &options.host_staging;
+        validate_external_staging_blocks(std::span{&top_staging, 1U});
+      }
     }
   } else {
     if (has_non_empty_host_staging(options.host_staging)) {
@@ -173,8 +223,10 @@ void validate_transport_and_groups(IoContextOptions const& options)
 
   if (options.http.has_value()) {
     options.http->validate();
-    validate_host_staging(options.http->host_staging);
-    all_external_stagings.push_back(&options.http->host_staging);
+    if (!has_dynamic) {
+      validate_host_staging(options.http->host_staging);
+      all_external_stagings.push_back(&options.http->host_staging);
+    }
   }
   if (!all_external_stagings.empty()) { validate_external_staging_blocks(all_external_stagings); }
 
@@ -191,7 +243,51 @@ void validate_transport_and_groups(IoContextOptions const& options)
 [[nodiscard]] std::size_t compute_planned_host_staging_bytes(IoContextOptions const& options)
 {
   validate_transport_and_groups(options);
-  std::size_t total = 0;
+  std::size_t total      = 0;
+  auto const add_checked = [&total](std::size_t bytes) {
+    if (bytes > std::numeric_limits<std::size_t>::max() - total) {
+      throw_invalid("planned host staging size overflows");
+    }
+    total += bytes;
+  };
+  if (options.host_staging_allocator != nullptr) {
+    auto const& alloc = *options.host_staging_allocator;
+    if (options.enable_local) {
+      if (options.reactor_groups.empty()) {
+        HostStagingDomainSpec const spec{
+          HostStagingTransportKind::LOCAL, -1, options.io_uring.num_reactors};
+        add_checked(validate_dynamic_domain_plan(spec, alloc.plan_domain(spec)));
+      } else {
+        for (auto const& group : options.reactor_groups) {
+          HostStagingDomainSpec const spec{HostStagingTransportKind::LOCAL,
+                                           group.device_id,
+                                           group.num_read_reactors + group.num_write_reactors};
+          add_checked(validate_dynamic_domain_plan(spec, alloc.plan_domain(spec)));
+        }
+      }
+    }
+    if (options.http.has_value()) {
+#ifdef KVIKIO_IO_URING_HTTP_FOUND
+      http::http_placement_config const place_cfg{*options.http};
+      auto const http_reactors = http::discover_and_plan_http_reactors(place_cfg).plan.num_reactors;
+      HostStagingDomainSpec const spec{HostStagingTransportKind::HTTP, -1, http_reactors};
+      auto const plan = alloc.plan_domain(spec);
+      if (plan.enabled && !options.http->hold_slot_during_copy) {
+        throw_invalid(
+          "host_staging_allocator requires http->hold_slot_during_copy to be true when HTTP "
+          "dynamic staging is enabled");
+      }
+      add_checked(validate_dynamic_domain_plan(spec, plan));
+#else
+      throw std::system_error(
+        ENOTSUP,
+        std::generic_category(),
+        "kvikio: built without io_uring HTTP support (KvikIO_IO_URING_HTTP_SUPPORT)");
+#endif
+    }
+    return total;
+  }
+
   if (options.enable_local) {
     if (options.reactor_groups.empty()) {
       total = planned_pool_staging_bytes(options.host_staging, options.io_uring.num_reactors);
@@ -200,11 +296,7 @@ void validate_transport_and_groups(IoContextOptions const& options)
         auto const group_reactors = group.num_read_reactors + group.num_write_reactors;
         auto const& effective_staging =
           group.host_staging.has_value() ? *group.host_staging : options.host_staging;
-        auto const group_bytes = planned_pool_staging_bytes(effective_staging, group_reactors);
-        if (group_bytes > std::numeric_limits<std::size_t>::max() - total) {
-          throw_invalid("planned host staging size overflows");
-        }
-        total += group_bytes;
+        add_checked(planned_pool_staging_bytes(effective_staging, group_reactors));
       }
     }
   }
@@ -213,11 +305,7 @@ void validate_transport_and_groups(IoContextOptions const& options)
     if (has_non_empty_host_staging(options.http->host_staging) || !options.http->cpus.empty()) {
       http::http_placement_config const place_cfg{*options.http};
       auto const http_reactors = http::discover_and_plan_http_reactors(place_cfg).plan.num_reactors;
-      auto const http_bytes = planned_pool_staging_bytes(options.http->host_staging, http_reactors);
-      if (http_bytes > std::numeric_limits<std::size_t>::max() - total) {
-        throw_invalid("planned host staging size overflows");
-      }
-      total += http_bytes;
+      add_checked(planned_pool_staging_bytes(options.http->host_staging, http_reactors));
     }
 #else
     throw std::system_error(
@@ -514,22 +602,34 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
       if (remote_workers > std::numeric_limits<std::size_t>::max() - local_workers) {
         throw_invalid("total reactor count overflows");
       }
-      _close = new CloseState{local_workers + remote_workers, _options.http.has_value()};
+      bool allocator_bound = false;
+      if (_options.host_staging_allocator != nullptr) {
+        if (!_options.host_staging_allocator->try_bind()) {
+          throw_invalid("HostStagingAllocator instance is already bound to another IoContext");
+        }
+        allocator_bound = true;
+      }
       try {
+        _close = new CloseState{local_workers + remote_workers, _options.http.has_value()};
         if (_options.enable_local) {
           _local_transport = make_io_uring_transport(_options, on_cuda_fault, _close);
           _close->attach_local_transport(*_local_transport);
         }
 #ifdef KVIKIO_IO_URING_HTTP_FOUND
         if (_options.http.has_value()) {
-          _remote_transport = make_http_transport(
-            *_options.http, *http_placement, on_cuda_fault, _close, _close->close_stop_token());
+          _remote_transport = make_http_transport(*_options.http,
+                                                  *http_placement,
+                                                  _options.host_staging_allocator,
+                                                  on_cuda_fault,
+                                                  _close,
+                                                  _close->close_stop_token());
           _close->attach_remote_transport(*_remote_transport);
         }
 #endif
       } catch (...) {
         // Atomic rollback: stop, join, and destroy every already-started transport BEFORE
-        // releasing `CloseState` so no worker thread can observe a dangling listener pointer.
+        // releasing `CloseState` and unbinding the allocator so no worker thread can observe
+        // dangling state or leave borrowed blocks behind.
         if (_remote_transport != nullptr) {
           _remote_transport->request_stop();
           _remote_transport->join();
@@ -540,8 +640,11 @@ IoContextImpl::IoContextImpl(IoContextOptions options,
           _local_transport->join();
           _local_transport.reset();
         }
-        _close->release();
-        _close = nullptr;
+        if (_close != nullptr) {
+          _close->release();
+          _close = nullptr;
+        }
+        if (allocator_bound) { _options.host_staging_allocator->unbind_on_rollback(); }
         throw;
       }
 #endif
@@ -903,6 +1006,11 @@ HttpTransportStats IoContextImpl::http_stats() const noexcept
 IoContextImpl& IoContextAccess::impl(IoContext& context) { return *context._impl; }
 
 }  // namespace detail
+
+// -------------------------------------------------------------------------------------------------
+// HostStagingAllocator
+
+HostStagingAllocator::~HostStagingAllocator() noexcept = default;
 
 // -------------------------------------------------------------------------------------------------
 // CudaError

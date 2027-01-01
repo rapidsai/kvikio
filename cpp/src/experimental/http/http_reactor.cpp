@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -52,6 +52,7 @@
 #include "experimental/http/net/uring_transport.hpp"
 #include "experimental/http/placement/reactor_placement.hpp"
 #include "experimental/http/uri_parser.hpp"
+#include "experimental/io_uring/dynamic_staging.hpp"
 #include "experimental/io_uring/gpu_staging_planner.hpp"
 #include "experimental/io_uring/worker_cuda_context.hpp"
 #include "experimental/transport.hpp"
@@ -438,6 +439,7 @@ struct HttpDataOp {
   std::size_t last_chunk{0};
   std::vector<iovec> iovecs{};
   std::vector<int> staging_block_indices{};
+  std::vector<void*> staging_block_ptrs{};
   std::shared_ptr<HttpSliceProgress> progress{};
   std::size_t logical_bytes{0};
   std::size_t total_attempts{0};
@@ -680,6 +682,7 @@ struct HttpReactor::WorkerState {
   HttpReactor& reactor;
   HttpOptions const& cfg;
   bool uring_wait{false};
+  DynamicStagingPartition* dynamic_partition{nullptr};
   bool const staged_enabled{false};
   std::span<void* const> staging_blocks{};
   std::size_t staging_block_bytes{0};
@@ -722,13 +725,19 @@ struct HttpReactor::WorkerState {
     : reactor{r},
       cfg{*r._config.options},
       uring_wait{cfg.wait_mode == HttpWaitMode::URING},
-      staged_enabled{!r._config.staging_blocks.empty()},
+      dynamic_partition{r._config.dynamic_staging},
+      staged_enabled{!r._config.staging_blocks.empty() || r._config.dynamic_staging != nullptr},
       staging_blocks{r._config.staging_blocks},
-      staging_block_bytes{r._config.staging_block_bytes},
-      staging_pool_bytes{r._config.staging_blocks.size() * r._config.staging_block_bytes},
-      cuda_ctx_cache{/*grouped_device_id=*/-1, /*enable_cache=*/!r._config.staging_blocks.empty()},
-      event_pool{!r._config.staging_blocks.empty() ? max_direct_cached_devices : 0U}
+      staging_block_bytes{r._config.dynamic_staging != nullptr
+                            ? r._config.dynamic_staging->block_bytes()
+                            : r._config.staging_block_bytes},
+      staging_pool_bytes{r._config.dynamic_staging != nullptr
+                           ? cfg.max_segment_bytes
+                           : (r._config.staging_blocks.size() * r._config.staging_block_bytes)},
+      cuda_ctx_cache{/*grouped_device_id=*/-1, /*enable_cache=*/staged_enabled},
+      event_pool{staged_enabled ? max_direct_cached_devices : 0U}
   {
+    assert(staging_blocks.empty() || dynamic_partition == nullptr);
     net::transport_options topts{};
     topts.max_connections         = cfg.max_connections;
     topts.queue_depth             = cfg.queue_depth;
@@ -775,16 +784,24 @@ struct HttpReactor::WorkerState {
     retry_heap.reserve(cfg.max_connections);
     ready_scratch.reserve(33U);
     if (staged_enabled) {
-      staging_free.reserve(staging_blocks.size());
-      for (std::size_t i = staging_blocks.size(); i > 0U; --i) {
-        staging_free.push_back(static_cast<int>(i - 1U));
+      if (dynamic_partition == nullptr) {
+        staging_free.reserve(staging_blocks.size());
+        for (std::size_t i = staging_blocks.size(); i > 0U; --i) {
+          staging_free.push_back(static_cast<int>(i - 1U));
+        }
       }
+      auto const scratch_cap =
+        dynamic_partition != nullptr
+          ? std::max({blocks_needed(cfg.max_segment_bytes, staging_block_bytes),
+                      dynamic_partition->initial_blocks_per_reactor(),
+                      std::size_t{64U}})
+          : staging_blocks.size();
       copying.reserve(cfg.max_connections);
-      copy_dsts.reserve(staging_blocks.size());
-      copy_srcs.reserve(staging_blocks.size());
-      copy_sizes.reserve(staging_blocks.size());
-      copy_dst_scratch.resize(staging_blocks.size());
-      copy_src_scratch.resize(staging_blocks.size());
+      copy_dsts.reserve(scratch_cap);
+      copy_srcs.reserve(scratch_cap);
+      copy_sizes.reserve(scratch_cap);
+      copy_dst_scratch.resize(scratch_cap);
+      copy_src_scratch.resize(scratch_cap);
     }
 
     if (!uring_wait) {
@@ -855,8 +872,33 @@ struct HttpReactor::WorkerState {
     slots[idx].ctl.reset();
   }
 
+  [[nodiscard]] bool has_pending_staging_demand() const noexcept
+  {
+    if (!staging_wait.empty()) { return true; }
+    if (next_slice_needs_staging(active_high) || next_slice_needs_staging(active_low)) {
+      return true;
+    }
+    return !private_high.staged.empty() || !private_high.deferred.empty() ||
+           !private_low.staged.empty() || !private_low.deferred.empty();
+  }
+
+  void maybe_reclaim_idle_staging() noexcept
+  {
+    if (dynamic_partition == nullptr) { return; }
+    if (dynamic_partition->poll_idle_reclaim(has_pending_staging_demand())) {
+      cuda_ctx_cache.mark_user_callback_ran();
+    }
+  }
+
   void release_staging(HttpDataOp& op) noexcept
   {
+    if (dynamic_partition != nullptr) {
+      if (op.staging_block_ptrs.empty()) { return; }
+      dynamic_partition->release_blocks(op.staging_block_ptrs);
+      op.staging_block_ptrs.clear();
+      if (op.needs_staging) { op.iovecs.clear(); }
+      return;
+    }
     if (op.staging_block_indices.empty()) { return; }
     for (int const blk_idx : op.staging_block_indices) {
       assert(blk_idx >= 0 && static_cast<std::size_t>(blk_idx) < staging_blocks.size());
@@ -875,6 +917,58 @@ struct HttpReactor::WorkerState {
   [[nodiscard]] StagingAllocResult try_allocate_staging(HttpDataOp& op,
                                                         std::exception_ptr& err_out) noexcept
   {
+    if (dynamic_partition != nullptr) {
+      if (!op.needs_staging || !op.staging_block_ptrs.empty()) { return StagingAllocResult::OK; }
+      auto const needed = blocks_needed(op.io_rng.size, staging_block_bytes);
+      if (!staged_enabled || needed == 0U) {
+        try {
+          err_out = std::make_exception_ptr(std::system_error(
+            ENOMEM, std::generic_category(), "kvikio: HTTP host staging pool cannot fit segment"));
+        } catch (...) {
+          err_out = std::current_exception();
+        }
+        return StagingAllocResult::FAILED;
+      }
+      try {
+        op.staging_block_ptrs.resize(needed, nullptr);
+        op.iovecs.clear();
+        op.iovecs.reserve(needed);
+      } catch (...) {
+        op.staging_block_ptrs.clear();
+        err_out = std::current_exception();
+        return StagingAllocResult::FAILED;
+      }
+      struct BindArg {
+        WorkerCudaContextCache* cache;
+        int device_id;
+      } bind_arg{&cuda_ctx_cache,
+                 // Portable host validation needs only a cached context. An out-of-cache
+                 // ordinal would transfer an extra primary retain to this call.
+                 op.device_id >= 0 && op.device_id < static_cast<int>(max_direct_cached_devices)
+                   ? op.device_id
+                   : 0};
+      auto const bind_fn = [](void* raw) noexcept -> CUresult {
+        auto* const arg = static_cast<BindArg*>(raw);
+        return arg->cache->bind_primary(arg->device_id, /*verify_current=*/true).rc;
+      };
+      auto const outcome =
+        dynamic_partition->try_allocate(op.staging_block_ptrs, err_out, bind_fn, &bind_arg);
+      if (outcome != DynamicAllocOutcome::OK) {
+        cuda_ctx_cache.mark_user_callback_ran();
+        op.staging_block_ptrs.clear();
+        return outcome == DynamicAllocOutcome::PARK ? StagingAllocResult::PARK
+                                                    : StagingAllocResult::FAILED;
+      }
+      std::size_t remaining = op.io_rng.size;
+      for (void* const blk : op.staging_block_ptrs) {
+        auto const len = std::min(staging_block_bytes, remaining);
+        op.iovecs.push_back(iovec{blk, len});
+        remaining -= len;
+      }
+      assert(remaining == 0U);
+      return StagingAllocResult::OK;
+    }
+
     if (!op.needs_staging || !op.staging_block_indices.empty()) { return StagingAllocResult::OK; }
     auto const needed = blocks_needed(op.io_rng.size, staging_block_bytes);
     if (!staged_enabled || needed == 0U || needed > staging_blocks.size()) {
@@ -1093,6 +1187,7 @@ struct HttpReactor::WorkerState {
     if (staging_wait.empty()) { return false; }
     auto const& front = *staging_wait.front();
     if (!front.owner->should_continue()) { return true; }
+    if (dynamic_partition != nullptr) { return !dynamic_partition->is_parked_and_waiting(); }
     auto const needed = blocks_needed(front.io_rng.size, staging_block_bytes);
     if (!staged_enabled || needed == 0U || needed > staging_blocks.size()) { return true; }
     if (staging_free.size() >= needed) { return true; }
@@ -1102,6 +1197,10 @@ struct HttpReactor::WorkerState {
   [[nodiscard]] bool staging_stalled() const noexcept
   {
     if (!staged_enabled) { return false; }
+    if (dynamic_partition != nullptr) {
+      if (!staging_wait.empty()) { return !has_runnable_staging_wait(); }
+      return dynamic_partition->is_parked_and_waiting();
+    }
     if (!staging_wait.empty()) { return !has_runnable_staging_wait(); }
     return staging_free.empty();
   }
@@ -1397,9 +1496,19 @@ struct HttpReactor::WorkerState {
         if (!staging_wait.front()->owner->should_continue()) {
           auto op = std::move(staging_wait.front());
           staging_wait.pop_front();
+          if (dynamic_partition != nullptr && dynamic_partition->is_parked()) {
+            dynamic_partition->cancel_parked_head();
+          }
           reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
           fail_data(op, canceled_error());
           continue;
+        }
+        if (dynamic_partition != nullptr && dynamic_partition->is_parked_and_waiting()) {
+          if (!staging_wait.front()->staging_wait_counted) {
+            staging_wait.front()->staging_wait_counted = true;
+            ++stats.staging_waits;
+          }
+          break;
         }
         std::exception_ptr alloc_err;
         auto const res = try_allocate_staging(*staging_wait.front(), alloc_err);
@@ -1413,7 +1522,7 @@ struct HttpReactor::WorkerState {
           auto op = std::move(staging_wait.front());
           staging_wait.pop_front();
           reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
-          fail_data(op, alloc_err);
+          fail_data(op, alloc_err, fatal_staging_error(alloc_err));
           continue;
         }
         // StagingAllocResult::PARK: head-of-line stalled on staging -> fall through to bypass.
@@ -1422,6 +1531,9 @@ struct HttpReactor::WorkerState {
           ++stats.staging_waits;
         }
         break;
+      }
+      if (staging_wait.empty() && dynamic_partition != nullptr) {
+        dynamic_partition->flush_unused_reservation();
       }
 
       // One priority decision per slice. A failed bypass must not erase the LOW
@@ -1830,6 +1942,10 @@ struct HttpReactor::WorkerState {
           if (out != it) { *out = std::move(*it); }
           ++out;
         } else {
+          // Stop can race this sweep. Unbind only on the decision that removes the head.
+          if (dynamic_partition != nullptr && &queue == &staging_wait && it == queue.begin()) {
+            dynamic_partition->cancel_parked_head();
+          }
           if (counted) {
             reactor._queued_bytes.fetch_sub((*it)->logical_bytes, std::memory_order_relaxed);
           }
@@ -1840,6 +1956,9 @@ struct HttpReactor::WorkerState {
     };
     compact_ops(ready_data, false);
     compact_ops(staging_wait, true);
+    if (dynamic_partition != nullptr && staging_wait.empty()) {
+      dynamic_partition->flush_unused_reservation();
+    }
     compact_ops(pending, true);
 
     if (active_high != nullptr && !active_high->owner->should_continue()) {
@@ -2911,6 +3030,7 @@ struct HttpReactor::WorkerState {
 
   void wait_for_events()
   {
+    maybe_reclaim_idle_staging();
     auto const snapshot      = snapshot_stats();
     bool abort_pending       = false;
     bool should_sleep        = !has_immediate_local_work();
@@ -2974,6 +3094,19 @@ struct HttpReactor::WorkerState {
           ? std::chrono::duration_cast<std::chrono::microseconds>(retry_heap.front().due - now)
           : std::chrono::microseconds{0};
       timeout_us = (timeout_us.count() < 0) ? due : std::min(timeout_us, due);
+    }
+    if (dynamic_partition != nullptr && dynamic_partition->has_pending_reclaim_timer()) {
+      auto const rem = dynamic_partition->time_until_reclaim(clock_type::now());
+      if (rem.has_value()) {
+        if (*rem <= std::chrono::nanoseconds{0}) {
+          clear_sleeping();
+          maybe_reclaim_idle_staging();
+          return;
+        }
+        auto const rem_us = std::max(std::chrono::microseconds{1},
+                                     std::chrono::duration_cast<std::chrono::microseconds>(*rem));
+        timeout_us        = (timeout_us.count() < 0) ? rem_us : std::min(timeout_us, rem_us);
+      }
     }
 
     ++stats.waits;
@@ -3157,6 +3290,7 @@ struct HttpReactor::WorkerState {
     }
     ready_data.clear();
 
+    if (dynamic_partition != nullptr) { dynamic_partition->cancel_parked_head(); }
     for (auto& op : staging_wait) {
       if (op == nullptr) { continue; }
       reactor._queued_bytes.fetch_sub(op->logical_bytes, std::memory_order_relaxed);
@@ -3234,7 +3368,12 @@ struct HttpReactor::WorkerState {
     }
 
     assert(inflight == 0U && copying.empty());
-    assert(staging_free.size() == staging_blocks.size());
+    if (dynamic_partition != nullptr) {
+      dynamic_partition->on_worker_exit();
+      cuda_ctx_cache.mark_user_callback_ran();
+    } else {
+      assert(staging_free.size() == staging_blocks.size());
+    }
     for (auto& s : slots) {
       assert(!s.held);
       s.held = false;
@@ -3246,6 +3385,7 @@ struct HttpReactor::WorkerState {
 
   void run()
   {
+    if (dynamic_partition != nullptr) { dynamic_partition->on_worker_start(clock_type::now()); }
     std::exception_ptr failure;
     try {
       for (;;) {
@@ -3274,6 +3414,7 @@ struct HttpReactor::WorkerState {
         if (!reactor.is_accepting()) { break; }
         maybe_warm();
         maybe_upkeep();
+        maybe_reclaim_idle_staging();
 
         if (transport->ring_faulted()) {
           throw std::system_error(transport->ring_fault_error(),
