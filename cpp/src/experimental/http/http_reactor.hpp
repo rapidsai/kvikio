@@ -146,6 +146,9 @@ class HttpReactor final {
   /// Request asynchronous best-effort warm-up of idle connection slots for @p bucket.
   void warmup(std::string bucket) noexcept;
 
+  /// Request immediate reclaim of idle dynamic staging blocks on this reactor (non-blocking).
+  void request_idle_staging_reclaim() noexcept;
+
   /// Stop accepting new work and wake the worker to cancel and drain all in-flight operations.
   void request_stop() noexcept;
 

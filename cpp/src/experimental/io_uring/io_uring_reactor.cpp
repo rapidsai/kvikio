@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/eventfd.h>
@@ -54,6 +55,7 @@ constexpr std::chrono::microseconds copy_poll_interval{50};
 constexpr std::chrono::milliseconds drain_backoff_initial{1};
 constexpr std::chrono::milliseconds drain_backoff_max{100};
 constexpr std::uint64_t wake_user_data          = LIBURING_UDATA_TIMEOUT - 1;
+constexpr std::uint64_t wake_cancel_user_data   = LIBURING_UDATA_TIMEOUT - 2;
 constexpr std::uint32_t wake_awake              = 0;
 constexpr std::uint32_t wake_sleeping_has_slots = 1;
 constexpr std::uint32_t wake_sleeping_full      = 2;
@@ -1748,6 +1750,32 @@ class IoUringReactor::Worker {
     return !_stalled_on_staging || staging_available_now();
   }
 
+  [[nodiscard]] static int poll_wake_fd(int wake_fd,
+                                        std::optional<std::chrono::nanoseconds> timeout,
+                                        bool& readable) noexcept
+  {
+    readable = false;
+    ::pollfd pfd{};
+    pfd.fd     = wake_fd;
+    pfd.events = POLLIN;
+    ::timespec ts{};
+    ::timespec const* ts_ptr = nullptr;
+    if (timeout.has_value()) {
+      auto const clamped_ns = timeout->count() > 0 ? timeout->count() : 0LL;
+      ts.tv_sec             = static_cast<decltype(ts.tv_sec)>(clamped_ns / 1'000'000'000LL);
+      ts.tv_nsec            = static_cast<decltype(ts.tv_nsec)>(clamped_ns % 1'000'000'000LL);
+      ts_ptr                = &ts;
+    }
+    auto const rc = ::ppoll(&pfd, 1, ts_ptr, nullptr);
+    if (rc < 0) { return errno == EINTR ? 0 : errno; }
+    if (rc == 0) { return 0; }
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      return (pfd.revents & POLLNVAL) != 0 ? EBADF : EIO;
+    }
+    readable = (pfd.revents & POLLIN) != 0;
+    return 0;
+  }
+
   bool wait_for_events()
   {
     if (!_incomplete.empty()) {
@@ -1813,6 +1841,20 @@ class IoUringReactor::Worker {
         continue;
       }
 
+      bool const idle_no_io = (_inflight == 0 && _pending_copies.empty());
+      if (idle_no_io && _wake_armed) {
+        // Disarm any residual `POLL_ADD(wake_fd)` BEFORE publishing sleep state so no subsequent
+        // wakeup can be stolen by the old poll CQE; then re-loop to re-check incoming/stop/epochs.
+        if (auto const disarm_err =
+              _ring.disarm_wake_poll(wake_user_data, wake_cancel_user_data, _wake_armed);
+            disarm_err != 0) {
+          throw std::system_error(
+            disarm_err, std::generic_category(), "io_uring reactor: disarm wake poll");
+        }
+        drain_wake_fd();
+        continue;
+      }
+
       // When all slots are in use (`!has_free_slots`), new requests cannot be submitted until a
       // CQE or H2D copy frees a slot; publish `wake_sleeping_full` so `enqueue()` avoids useless
       // `eventfd` wakeups under saturation while `request_stop()` / `close()` still wakes right
@@ -1823,7 +1865,7 @@ class IoUringReactor::Worker {
         has_free_slots ? wake_sleeping_has_slots : wake_sleeping_full;
 
       // Flush gauges updated by `poll_copy_completions()` / `reap_completions()` /
-      // `cancel_stopped_work()` inside this wait loop before blocking in `io_uring_enter`.
+      // `cancel_stopped_work()` inside this wait loop before blocking.
       publish_gauges();
 
       // Pair the sleep publication and queue/epoch rechecks with producers publishing work or
@@ -1865,13 +1907,30 @@ class IoUringReactor::Worker {
         }
       }
 
+      if (idle_no_io) {
+        // Truly idle (0 disk SQEs in flight, 0 pending H2D copies, wake poll disarmed): block in
+        // `::ppoll` on `_wake_fd` instead of `io_uring_submit_and_wait`. Avoids Linux's
+        // `io_uring` `in_iowait` accounting across all kernels with zero extra fds, zero locks,
+        // and exact nanosecond deadlines.
+        bool wake_readable = false;
+        auto const error   = poll_wake_fd(_reactor._wake_fd.get(), wait_timeout, wake_readable);
+        _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
+        if (error != 0) {
+          throw std::system_error(error, std::generic_category(), "io_uring reactor: ppoll");
+        }
+        if (wake_readable) { drain_wake_fd(); }
+        maybe_reclaim_idle_staging();
+        if (wake_readable) { return true; }
+        continue;
+      }
+
       int error = 0;
       if (!wait_timeout.has_value()) {
         error = _ring.wait_cqe(_reactor._wake_fd.get(), wake_user_data, _wake_armed);
       } else {
-        // Bound the single ring wait with the earliest pending deadline (CUDA copy poll interval
-        // and/or dynamic staging idle-reclaim deadline) while keeping `wake_fd` armed for
-        // immediate wakeup on new requests or shutdown (CE-4: zero extra epoll/timerfd).
+        // Bound the ring wait with the earliest pending deadline (CUDA copy poll interval and/or
+        // dynamic staging idle-reclaim deadline) while keeping `wake_fd` armed for immediate
+        // wakeup on new requests or shutdown (zero extra epoll/timerfd).
         error = _ring.wait_cqe_timeout(
           _reactor._wake_fd.get(), wake_user_data, _wake_armed, *wait_timeout);
       }
@@ -2293,6 +2352,13 @@ void IoUringReactor::shutdown() noexcept
 void IoUringReactor::wake() noexcept
 {
   _stop_epoch.fetch_add(1, std::memory_order_seq_cst);
+  notify_worker_if_sleeping();
+}
+
+void IoUringReactor::request_idle_staging_reclaim() noexcept
+{
+  if (_config.dynamic_staging == nullptr || !_incoming.is_open()) { return; }
+  _config.dynamic_staging->request_immediate_reclaim();
   notify_worker_if_sleeping();
 }
 

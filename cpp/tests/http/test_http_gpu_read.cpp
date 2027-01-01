@@ -2748,6 +2748,19 @@ class HttpTestDynamicAllocator final : public kx::HostStagingAllocator {
     return _timeout;
   }
 
+  [[nodiscard]] std::chrono::milliseconds pressure_idle_reclaim_timeout() const noexcept override
+  {
+    return _pressure_timeout;
+  }
+
+  [[nodiscard]] bool should_reclaim_idle(
+    kx::HostStagingDomainSpec const& /*domain*/) const noexcept override
+  {
+    return under_pressure.load(std::memory_order_acquire);
+  }
+
+  void set_pressure_timeout(std::chrono::milliseconds ms) noexcept { _pressure_timeout = ms; }
+
   void set_cap(std::size_t cap)
   {
     std::lock_guard lock{_mu};
@@ -2762,6 +2775,7 @@ class HttpTestDynamicAllocator final : public kx::HostStagingAllocator {
 
   std::atomic<std::size_t> alloc_calls{0};
   std::atomic<std::size_t> return_calls{0};
+  std::atomic<bool> under_pressure{false};
   mutable std::mutex _mu;
   std::exception_ptr inject_error{};
 
@@ -2770,6 +2784,7 @@ class HttpTestDynamicAllocator final : public kx::HostStagingAllocator {
   std::size_t _block_bytes;
   std::size_t _initial_per_reactor;
   std::chrono::milliseconds _timeout;
+  std::chrono::milliseconds _pressure_timeout{std::chrono::milliseconds{100}};
   std::size_t _cap;
   std::size_t _borrowed{0};
   std::vector<void*> _free;
@@ -3057,6 +3072,65 @@ TEST_F(HttpGpuReadTest, dynamic_staging_grow_65_concurrent_hold_slot_reclaim_and
     EXPECT_EQ(kt::copy_device_elsewhere(dev.data(), k_64k),
               std::vector<std::uint8_t>(payload.begin(), payload.begin() + k_64k));
     ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+  }
+
+  // 4. Explicit `reclaim_idle_staging()` immediately reclaims idle HTTP staging (even with a long
+  //    idle timeout) while preserving warm keep-alive connections and device-read capability.
+  {
+    auto alloc = std::make_shared<HttpTestDynamicAllocator>(
+      /*total_blocks=*/4U, k_64k, /*initial_per_reactor=*/2U, std::chrono::seconds{60});
+    alloc->set_pressure_timeout(std::chrono::seconds{60});
+    kx::IoContextOptions opts{};
+    opts.enable_local           = false;
+    opts.host_staging_allocator = alloc;
+    opts.http.emplace();
+    opts.http->num_reactors          = 1U;
+    opts.http->max_connections       = 4U;
+    opts.http->queue_depth           = 16U;
+    opts.http->min_segment_bytes     = k_64k;
+    opts.http->max_segment_bytes     = k_64k;
+    opts.http->hold_slot_during_copy = true;
+    opts.http->copy_poll_interval    = std::chrono::microseconds{250};
+
+    kx::IoContext ctx{opts};
+    auto const obj = ctx.open(obj_url(server, "/dyn-explicit-reclaim.bin"));
+
+    kt::ScopedStream stream;
+    kt::ScopedDeviceBuffer dev{k_64k};
+    kx::ReadOptions ropts{};
+    ropts.device_id = 0;
+    ropts.stream    = stream.stream;
+
+    ASSERT_TRUE(
+      kt::wait_for(ctx.read(obj, kx::ReadSlice{{0U, k_64k}, nullptr, {}, dev.data()}, ropts))
+        .succeeded());
+    EXPECT_EQ(ctx.host_staging_bytes(), 2U * k_64k);
+
+    ctx.reclaim_idle_staging();
+    ASSERT_TRUE(kt::wait_until(
+      [&] { return !ctx.has_pending_staging_reclaim() && ctx.host_staging_bytes() == 0U; }, 3s));
+    EXPECT_EQ(alloc->borrowed_count(), 0U);
+    auto const st = ctx.host_staging_stats();
+    EXPECT_EQ(st.held_bytes, 0U);
+    EXPECT_EQ(st.peak_held_bytes, 2U * k_64k);
+    EXPECT_GE(st.pressure_reclaim_events, 1U);
+    EXPECT_EQ(st.reclaimed_bytes, 2U * k_64k);
+
+    // Second device read must still reuse the warm HTTP connection and re-borrow exact deficit.
+    auto const reused_before = ctx.http_stats().reused;
+    ASSERT_TRUE(
+      kt::wait_for(ctx.read(obj, kx::ReadSlice{{k_64k, k_64k}, nullptr, {}, dev.data()}, ropts))
+        .succeeded());
+    EXPECT_EQ(kt::copy_device_elsewhere(dev.data(), k_64k),
+              std::vector<std::uint8_t>(payload.begin() + k_64k, payload.begin() + 2U * k_64k));
+    EXPECT_GT(ctx.http_stats().reused, reused_before);
+    EXPECT_EQ(ctx.host_staging_bytes(), k_64k);
+
+    ASSERT_TRUE(kt::wait_for(ctx.close()).succeeded());
+    // Calling reclaim on a closed context is a safe no-op.
+    ctx.reclaim_idle_staging();
+    EXPECT_FALSE(ctx.has_pending_staging_reclaim());
     EXPECT_EQ(alloc->held_bytes(), 0U);
   }
 }

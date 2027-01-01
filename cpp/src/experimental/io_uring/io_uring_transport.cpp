@@ -293,6 +293,22 @@ void IoUringTransport::wake() noexcept
   }
 }
 
+void IoUringTransport::reclaim_idle_staging() noexcept
+{
+  if (_dynamic_domains.empty()) { return; }
+  for (auto& reactor : _reactors) {
+    reactor->request_idle_staging_reclaim();
+  }
+}
+
+bool IoUringTransport::has_pending_staging_reclaim() const noexcept
+{
+  for (auto const& domain : _dynamic_domains) {
+    if (domain != nullptr && domain->has_pending_reclaim_request()) { return true; }
+  }
+  return false;
+}
+
 void IoUringTransport::request_stop() noexcept
 {
   for (auto& reactor : _reactors) {

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -839,6 +839,55 @@ bool uring_transport::established(std::size_t slot) const noexcept
 {
   if (slot >= _slots.size()) { return false; }
   return _slots[slot]->established;
+}
+
+bool uring_transport::connection_aging(std::size_t slot, clock_type::time_point now) const noexcept
+{
+  if (slot >= _slots.size()) { return false; }
+  auto const& c = *_slots[slot];
+  if (!c.established || _opts.conn_max_age.count() <= 0) { return false; }
+  return (now - c.idle_since) >= (_opts.conn_max_age / 2);
+}
+
+bool uring_transport::mtu_in_cooldown(std::string_view origin,
+                                      clock_type::time_point now) const noexcept
+{
+  for (auto const& entry : _mtu_cooldown) {
+    if (!entry.origin.empty() && entry.origin == origin) { return now < entry.until; }
+  }
+  return false;
+}
+
+void uring_transport::note_mtu_fallback(std::string_view origin,
+                                        clock_type::time_point now) noexcept
+{
+  auto const until          = now + k_mtu_fallback_cooldown;
+  mtu_cooldown_entry* reuse = nullptr;
+  for (auto& entry : _mtu_cooldown) {
+    if (!entry.origin.empty() && entry.origin == origin) {
+      entry.until = until;
+      return;
+    }
+    if (reuse == nullptr && (entry.origin.empty() || now >= entry.until)) { reuse = &entry; }
+  }
+  try {
+    auto& slot =
+      reuse != nullptr ? *reuse : _mtu_cooldown[_mtu_cooldown_next++ % k_mtu_cooldown_entries];
+    slot.origin.assign(origin);
+    slot.until = until;
+  } catch (...) {
+  }
+}
+
+void uring_transport::clear_mtu_cooldown(std::string_view origin) noexcept
+{
+  for (auto& entry : _mtu_cooldown) {
+    if (!entry.origin.empty() && entry.origin == origin) {
+      entry.origin.clear();
+      entry.until = {};
+      return;
+    }
+  }
 }
 
 void uring_transport::close_idle(std::size_t slot) noexcept
@@ -1912,15 +1961,24 @@ void uring_transport::on_connected(std::size_t index)
     auto const mss = static_cast<std::uint64_t>(s.mss);
     _ctr.mss_min   = _ctr.mss_min == 0 ? mss : std::min(_ctr.mss_min, mss);
     _ctr.mss_max   = std::max(_ctr.mss_max, mss);
-    if (_opts.min_mtu > 0 && effective_mtu(s) < _opts.min_mtu) {
-      if (c.mtu_rejects < _opts.mtu_reject_max_attempts) {
-        ++c.mtu_rejects;
-        ++_ctr.mtu_rejects;
-        close(index);
-        start_connect(index);
-        return;
+    if (_opts.min_mtu > 0) {
+      auto const now = clock_type::now();
+      if (effective_mtu(s) < _opts.min_mtu) {
+        if (mtu_in_cooldown(c.origin, now)) {
+          ++_ctr.mtu_fallbacks;
+        } else if (c.mtu_rejects < _opts.mtu_reject_max_attempts) {
+          ++c.mtu_rejects;
+          ++_ctr.mtu_rejects;
+          close(index);
+          start_connect(index);
+          return;
+        } else {
+          ++_ctr.mtu_fallbacks;
+          note_mtu_fallback(c.origin, now);
+        }
+      } else {
+        clear_mtu_cooldown(c.origin);
       }
-      ++_ctr.mtu_fallbacks;
     }
   }
   if (!c.remote.tls) {
@@ -2223,8 +2281,9 @@ void uring_transport::receive(std::size_t index)
     c.rxmsg.msg_iovlen = c.rx_iov.size();
     io_uring_prep_recvmsg(entry, c.fd, &c.rxmsg, static_cast<unsigned>(flags));
   }
-  if (c.kind == connection::conn_kind::ktls && _opts.ktls_recv_async &&
-      c.ph == connection::phase::body) {
+  // Software kTLS decrypts in the receiving task: IOSQE_ASYNC moves that work to io-wq for both
+  // head (scratch buffer carrying the first receive_buffer_bytes of body) and body receives.
+  if (c.kind == connection::conn_kind::ktls && _opts.ktls_recv_async) {
     entry->flags |= IOSQE_ASYNC;
   }
 }
@@ -2335,6 +2394,7 @@ void uring_transport::on_receive(std::size_t index, int res)
       return;
     }
     io_uring_prep_recvmsg(entry, c.fd, &c.rxmsg, 0);
+    if (_opts.ktls_recv_async) { entry->flags |= IOSQE_ASYNC; }
     c.cur = op::drain;
     return;
   }

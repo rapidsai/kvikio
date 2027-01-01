@@ -50,7 +50,8 @@ namespace detail {
 [[nodiscard]] std::size_t validate_dynamic_domain_plan(HostStagingDomainSpec const& spec,
                                                        HostStagingDomainPlan const& plan)
 {
-  constexpr std::uint64_t k_max_steal_reactors = (std::uint64_t{1} << 63) - 1U;
+  // Stealer counts occupy the low 62 bits of `_steal_state` (bit 63 = pause, bit 62 = exit).
+  constexpr std::uint64_t k_max_steal_reactors = (std::uint64_t{1} << 62) - 1U;
   if (spec.num_reactors == 0U) { throw_invalid("host staging requires at least one reactor"); }
   if (spec.num_reactors > k_max_steal_reactors) {
     throw_invalid("host staging reactor count exceeds stealer counter capacity");
@@ -157,6 +158,10 @@ void validate_transport_and_groups(IoContextOptions const& options)
     }
     if (options.host_staging_allocator->idle_reclaim_timeout() <= std::chrono::milliseconds{0}) {
       throw_invalid("host staging idle_reclaim_timeout must be positive");
+    }
+    if (options.host_staging_allocator->pressure_idle_reclaim_timeout() <
+        std::chrono::milliseconds{0}) {
+      throw_invalid("host staging pressure_idle_reclaim_timeout must be non-negative");
     }
   }
 
@@ -725,6 +730,28 @@ void IoContextImpl::check_open() const
   }
 }
 
+void IoContextImpl::reclaim_idle_staging() noexcept
+{
+  if (_options.host_staging_allocator == nullptr) { return; }
+  if (_close == nullptr || _close->is_closed()) { return; }
+  if (_options.host_staging_allocator->held_bytes() == 0U) { return; }
+  if (_local_transport != nullptr) { _local_transport->reclaim_idle_staging(); }
+  if (_remote_transport != nullptr) { _remote_transport->reclaim_idle_staging(); }
+}
+
+bool IoContextImpl::has_pending_staging_reclaim() const noexcept
+{
+  if (_options.host_staging_allocator == nullptr) { return false; }
+  if (_close == nullptr || _close->is_closed()) { return false; }
+  if (_local_transport != nullptr && _local_transport->has_pending_staging_reclaim()) {
+    return true;
+  }
+  if (_remote_transport != nullptr && _remote_transport->has_pending_staging_reclaim()) {
+    return true;
+  }
+  return false;
+}
+
 bool IoContextImpl::supports(std::string_view path) const noexcept
 {
   switch (http::classify_uri(path)) {
@@ -1086,6 +1113,18 @@ std::size_t IoContext::planned_host_staging_bytes(IoContextOptions const& option
 }
 
 std::size_t IoContext::host_staging_bytes() const noexcept { return _impl->host_staging_bytes(); }
+
+HostStagingStats IoContext::host_staging_stats() const noexcept
+{
+  return _impl->host_staging_stats();
+}
+
+void IoContext::reclaim_idle_staging() noexcept { _impl->reclaim_idle_staging(); }
+
+bool IoContext::has_pending_staging_reclaim() const noexcept
+{
+  return _impl->has_pending_staging_reclaim();
+}
 
 bool IoContext::supports(std::string_view path) const noexcept { return _impl->supports(path); }
 

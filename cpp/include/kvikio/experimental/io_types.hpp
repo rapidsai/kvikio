@@ -210,6 +210,17 @@ struct HostStagingAllocResult {
 };
 
 /**
+ * @brief Lock-free observability counters for dynamic pinned host staging.
+ */
+struct HostStagingStats {
+  std::size_t held_bytes{0};                 ///< currently held pinned staging bytes
+  std::size_t peak_held_bytes{0};            ///< high-water mark of `held_bytes`
+  std::uint64_t idle_reclaim_events{0};      ///< idle-timeout reclaims that returned > 0 bytes
+  std::uint64_t pressure_reclaim_events{0};  ///< pressure/explicit reclaims returning > 0 bytes
+  std::uint64_t reclaimed_bytes{0};          ///< cumulative bytes returned by idle/pressure reclaim
+};
+
+/**
  * @brief Caller-injected dynamic pinned host staging allocator bound exclusively to one
  * `IoContext`.
  *
@@ -256,11 +267,40 @@ class KVIKIO_EXPORT HostStagingAllocator {
     return std::chrono::seconds{10};
   }
 
+  /// Shortened per-reactor idle grace period used when `should_reclaim_idle()` reports upstream
+  /// memory pressure (default 100 ms; clamped to `<= idle_reclaim_timeout()`, 0 ms = immediate).
+  [[nodiscard]] virtual std::chrono::milliseconds pressure_idle_reclaim_timeout() const noexcept
+  {
+    return std::chrono::milliseconds{100};
+  }
+
+  /// Non-blocking, lock-free, allocation-free upstream pressure probe evaluated at worker safe
+  /// points ONLY while a reactor partition is idle with reclaimable blocks. Returning `true`
+  /// switches that partition from `idle_reclaim_timeout()` to `pressure_idle_reclaim_timeout()`.
+  [[nodiscard]] virtual bool should_reclaim_idle(HostStagingDomainSpec const& domain) const noexcept
+  {
+    (void)domain;
+    return false;
+  }
+
   /// Current total pinned host staging bytes held by the bound `IoContext` across all domains
   /// (single atomic read; 0 before initial borrow and after full reclaim/teardown).
   [[nodiscard]] std::size_t held_bytes() const noexcept
   {
     return _held_bytes.load(std::memory_order_acquire);
+  }
+
+  /// Lock-free, independently sampled counters. The held count drops before ownership transfers
+  /// upstream. Reclaim counters follow the final return callback for the partition.
+  [[nodiscard]] HostStagingStats staging_stats() const noexcept
+  {
+    return HostStagingStats{
+      .held_bytes              = _held_bytes.load(std::memory_order_acquire),
+      .peak_held_bytes         = _peak_held_bytes.load(std::memory_order_relaxed),
+      .idle_reclaim_events     = _idle_reclaim_events.load(std::memory_order_relaxed),
+      .pressure_reclaim_events = _pressure_reclaim_events.load(std::memory_order_relaxed),
+      .reclaimed_bytes         = _reclaimed_bytes.load(std::memory_order_relaxed),
+    };
   }
 
  private:
@@ -272,10 +312,22 @@ class KVIKIO_EXPORT HostStagingAllocator {
   {
     return !_bound.exchange(true, std::memory_order_acq_rel);
   }
-  void unbind_on_rollback() noexcept { _bound.store(false, std::memory_order_release); }
+  void unbind_on_rollback() noexcept
+  {
+    // All workers have joined. A retry must not inherit a failed context's high-water mark.
+    assert(held_bytes() == 0U);
+    _peak_held_bytes.store(0U, std::memory_order_relaxed);
+    _idle_reclaim_events.store(0U, std::memory_order_relaxed);
+    _pressure_reclaim_events.store(0U, std::memory_order_relaxed);
+    _reclaimed_bytes.store(0U, std::memory_order_relaxed);
+    _bound.store(false, std::memory_order_release);
+  }
   void add_held_bytes(std::size_t bytes) noexcept
   {
-    _held_bytes.fetch_add(bytes, std::memory_order_acq_rel);
+    auto const cur = _held_bytes.fetch_add(bytes, std::memory_order_acq_rel) + bytes;
+    auto peak      = _peak_held_bytes.load(std::memory_order_relaxed);
+    while (cur > peak && !_peak_held_bytes.compare_exchange_weak(
+                           peak, cur, std::memory_order_relaxed, std::memory_order_relaxed)) {}
   }
   void sub_held_bytes(std::size_t bytes) noexcept
   {
@@ -283,9 +335,23 @@ class KVIKIO_EXPORT HostStagingAllocator {
     assert(prev >= bytes);
     (void)prev;
   }
+  void record_reclaim(std::size_t bytes, bool pressure) noexcept
+  {
+    if (bytes == 0U) { return; }
+    _reclaimed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    if (pressure) {
+      _pressure_reclaim_events.fetch_add(1U, std::memory_order_relaxed);
+    } else {
+      _idle_reclaim_events.fetch_add(1U, std::memory_order_relaxed);
+    }
+  }
 
   std::atomic<bool> _bound{false};
   std::atomic<std::size_t> _held_bytes{0};
+  std::atomic<std::size_t> _peak_held_bytes{0};
+  std::atomic<std::uint64_t> _idle_reclaim_events{0};
+  std::atomic<std::uint64_t> _pressure_reclaim_events{0};
+  std::atomic<std::uint64_t> _reclaimed_bytes{0};
 };
 
 /**

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -1639,6 +1639,76 @@ TEST_F(HttpControlPlaneTest, warmup_accepts_s3_variants_throttles_and_skips_poli
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(srv3.list_count(), 0U);
     EXPECT_EQ(ctx.http_stats().failures, 0U);
+  }
+
+  // 4. Aging established connections (idle >= conn_max_age / 2) are proactively refreshed with a
+  //    fresh connection during warmup, while freshly established slots (< conn_max_age / 2) are
+  //    left untouched.
+  {
+    std::atomic<bool> hold_list{false};
+    std::atomic<bool> list_blocked{false};
+    kt::range_fault_policy fault;
+    fault.fail_first_gets     = 1;
+    fault.truncate_error_body = true;  // Server closes the connection after the first GET.
+    fault.custom_list_xml     = [&](std::string const&) -> std::string {
+      if (hold_list.load()) {
+        list_blocked.store(true);
+        (void)wait_until([&] { return !hold_list.load(); }, 5s);
+      }
+      return "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    };
+    kt::loopback_range_server srv4{make_pattern(64), fault};
+    auto auth                    = std::make_shared<LoopbackS3Authorizer>(srv4.endpoint());
+    auto http_opts               = make_http_opts(/*num_reactors=*/1);
+    http_opts.max_connections    = 2;
+    http_opts.conn_max_age       = 1s;
+    http_opts.request_timeout_s  = 0;
+    http_opts.max_retry_attempts = 1;
+    http_opts.authorizer         = auth;
+    kx::IoContext ctx{make_remote_only(http_opts)};
+
+    ctx.warmup("s3://aging-bkt-1");
+    ASSERT_TRUE(wait_until([&] {
+      return srv4.list_count() == 2U && ctx.http_stats().warmups == 2U &&
+             ctx.http_stats().connects == 2U;
+    }));
+    auto const connects_after_initial = ctx.http_stats().connects;
+    auto const warmups_after_initial  = ctx.http_stats().warmups;
+    EXPECT_GE(connects_after_initial, 2U);
+
+    // Immediately warming another bucket on the same origin (< conn_max_age / 2 idle) skips the
+    // freshly established slots.
+    ctx.warmup("s3://aging-bkt-fresh");
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(srv4.list_count(), 2U);
+    EXPECT_EQ(ctx.http_stats().warmups, warmups_after_initial);
+    EXPECT_EQ(ctx.http_stats().connects, connects_after_initial);
+
+    // Sleep into [conn_max_age / 2, conn_max_age) (~600ms total idle): connections are still
+    // younger than conn_max_age. A same-bucket warmup refreshes one and keeps one for a read.
+    std::this_thread::sleep_for(550ms);
+    hold_list.store(true);
+    ctx.warmup("s3://aging-bkt-1");
+    ASSERT_TRUE(wait_until([&] { return list_blocked.load(); }, 3s));
+    kx::OpenOptions known;
+    known.known_size = 64U;
+    auto const obj   = ctx.open("s3://aging-bkt-1/item", known);
+    std::array<char, 16> dst{};
+    auto first = kt::start(ctx.read(obj, kx::ReadSlice{{0, dst.size()}, dst.data()}));
+    ASSERT_TRUE(wait_until([&] { return first.done(); }, 2s));
+    EXPECT_NE(first.take().error, nullptr);
+    EXPECT_EQ(ctx.http_stats().connects, connects_after_initial + 1U);
+
+    // With the refresh LIST still stalled and the demand connection now closed, another
+    // bucket's warmup must leave the disconnected slot available for the next GET.
+    ctx.warmup("s3://aging-bkt-other");
+    std::this_thread::sleep_for(100ms);
+    auto second = kt::start(ctx.read(obj, kx::ReadSlice{{0, dst.size()}, dst.data()}));
+    EXPECT_TRUE(wait_until([&] { return second.done(); }, 2s));
+    hold_list.store(false);
+    EXPECT_TRUE(second.take().succeeded());
+    EXPECT_EQ(ctx.http_stats().warmups, warmups_after_initial + 1U);
+    EXPECT_EQ(ctx.http_stats().connects, connects_after_initial + 2U);
   }
 }
 

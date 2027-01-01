@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -1145,6 +1145,230 @@ TEST(HttpNetTransportTest, WarmupAndMtuProbeRejectAndFallback)
     EXPECT_FALSE(res->result.ec) << res->result.ec.message();
     EXPECT_EQ(tr.counters().mtu_rejects, 2u);
     EXPECT_EQ(tr.counters().mtu_fallbacks, 1u);
+
+    // Same origin is now in MTU fallback cooldown: a fresh connection on slot 1 skips repeated
+    // rejects and falls back immediately on its first connect.
+    net::exchange x2{};
+    x2.url    = srv.endpoint() + "/b/obj";
+    x2.target = net::body_target::discard;
+    auto res2 = run_single_exchange(tr, 1, std::move(x2));
+    ASSERT_TRUE(res2.has_value());
+    EXPECT_FALSE(res2->result.ec) << res2->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 2u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 2u);
+
+    // Different origin (distinct port) is unaffected by the first origin's cooldown and probes.
+    kt::loopback_range_server srv_other{object};
+    net::exchange x3{};
+    x3.url    = srv_other.endpoint() + "/b/obj";
+    x3.target = net::body_target::discard;
+    auto res3 = run_single_exchange(tr, 1, std::move(x3));
+    ASSERT_TRUE(res3.has_value());
+    EXPECT_FALSE(res3->result.ec) << res3->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 4u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 3u);
+
+    // A jumbo MTU probe on the first origin clears its cooldown so a later low-MTU connect probes.
+    // (IPv4 + TCP header = 40 B, so mss = 8961 yields effective_mtu = 9001 >= min_mtu.)
+    net::set_mtu_probe_for_testing([](int) noexcept -> net::mtu_sample {
+      return net::mtu_sample{.ok = true, .mss = 8961, .timestamps = false, .ipv6 = false};
+    });
+    net::exchange x4{};
+    x4.url              = srv.endpoint() + "/b/obj";
+    x4.target           = net::body_target::discard;
+    x4.fresh_connection = true;
+    auto res4           = run_single_exchange(tr, 0, std::move(x4));
+    ASSERT_TRUE(res4.has_value());
+    EXPECT_FALSE(res4->result.ec) << res4->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 4u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 3u);
+
+    net::set_mtu_probe_for_testing([](int) noexcept -> net::mtu_sample {
+      return net::mtu_sample{.ok = true, .mss = 1460, .timestamps = false, .ipv6 = false};
+    });
+    net::exchange x5{};
+    x5.url              = srv.endpoint() + "/b/obj";
+    x5.target           = net::body_target::discard;
+    x5.fresh_connection = true;
+    auto res5           = run_single_exchange(tr, 0, std::move(x5));
+    ASSERT_TRUE(res5.has_value());
+    EXPECT_FALSE(res5->result.ec) << res5->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 6u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 4u);
+    tr.shutdown();
+  }
+}
+
+TEST(HttpNetTransportTest, KtlsRecvAsyncSetsIosqeAsyncOnPhaseHeadAndBody)
+{
+  auto const small_obj = make_pattern(4096, 0x33u);
+  auto const large_obj = make_pattern(512 * 1024, 0x44u);
+  kt::tls::ca_file const ca{kt::tls::default_pki()};
+
+  kt::tls::server_ctx_options srv_tls_opts{};
+  srv_tls_opts.min_version = TLS1_2_VERSION;
+  srv_tls_opts.max_version = TLS1_3_VERSION;
+
+  kt::loopback_range_server small_srv{
+    small_obj,
+    {},
+    {},
+    {},
+    kt::loopback_tls{.enabled = true,
+                     .ctx     = kt::tls::make_server_ctx(kt::tls::default_pki(), srv_tls_opts)}};
+  kt::loopback_range_server large_srv{
+    large_obj,
+    {},
+    {},
+    {},
+    kt::loopback_tls{.enabled = true,
+                     .ctx     = kt::tls::make_server_ctx(kt::tls::default_pki(), srv_tls_opts)}};
+
+  struct sqe_probe {
+    static std::size_t& recv_sqes() noexcept
+    {
+      static std::size_t n = 0;
+      return n;
+    }
+    static std::size_t& recvmsg_sqes() noexcept
+    {
+      static std::size_t n = 0;
+      return n;
+    }
+    static std::size_t& async_recv_sqes() noexcept
+    {
+      static std::size_t n = 0;
+      return n;
+    }
+
+    static void reset() noexcept
+    {
+      recv_sqes()       = 0;
+      recvmsg_sqes()    = 0;
+      async_recv_sqes() = 0;
+    }
+
+    static int hook(io_uring* ring, std::size_t, bool) noexcept
+    {
+      for (unsigned idx = ring->sq.sqe_head; idx != ring->sq.sqe_tail; ++idx) {
+        auto const& sqe = ring->sq.sqes[idx & ring->sq.ring_mask];
+        if (sqe.opcode == IORING_OP_RECV || sqe.opcode == IORING_OP_RECVMSG) {
+          ++recv_sqes();
+          if (sqe.opcode == IORING_OP_RECVMSG) { ++recvmsg_sqes(); }
+          if ((sqe.flags & IOSQE_ASYNC) != 0U) { ++async_recv_sqes(); }
+        }
+      }
+      return io_uring_submit(ring);
+    }
+  };
+
+  // 1. ktls_recv_async = true: small (head-only, < 256 KiB scratch) AND large (head + body)
+  //    kTLS receives must BOTH submit every kTLS RECVMSG SQE (and 100% of keep-alive RECV/RECVMSG
+  //    SQEs) with IOSQE_ASYNC.
+  {
+    auto svc             = make_https_services(ca, tls::ktls_mode::prefer, true);
+    auto opts            = make_transport_opts(2);
+    opts.ktls_recv_async = true;
+    net::uring_transport tr{opts, services_of(svc)};
+    tr.set_submit_hook_for_testing(&sqe_probe::hook);
+
+    sqe_probe::reset();
+    std::vector<std::uint8_t> dst_small(small_obj.size());
+    iovec iov_small{dst_small.data(), dst_small.size()};
+    net::exchange x1{};
+    x1.url    = small_srv.endpoint() + "/b/small";
+    x1.target = net::body_target::sink;
+    x1.sink   = {&iov_small, 1};
+    auto res1 = run_single_exchange(tr, 0, std::move(x1));
+    ASSERT_TRUE(res1.has_value());
+    ASSERT_FALSE(res1->result.ec) << res1->result.ec.message();
+    EXPECT_EQ(dst_small, small_obj);
+
+    if (tr.counters().ktls_sessions == 0U) {
+      tr.set_submit_hook_for_testing(nullptr);
+      tr.shutdown();
+      GTEST_SKIP() << "kernel TLS module unavailable on this host";
+    }
+    // Post-handshake kTLS receives for a 4 KiB (head-only) GET must set IOSQE_ASYNC.
+    EXPECT_GT(sqe_probe::async_recv_sqes(), 0U);
+    EXPECT_GE(sqe_probe::async_recv_sqes(), sqe_probe::recvmsg_sqes());
+
+    // Keep-alive reuse (zero handshake): 100% of all RECV/RECVMSG SQEs for head-only GET are async.
+    sqe_probe::reset();
+    std::fill(dst_small.begin(), dst_small.end(), 0u);
+    net::exchange x1_reuse{};
+    x1_reuse.url    = small_srv.endpoint() + "/b/small";
+    x1_reuse.target = net::body_target::sink;
+    x1_reuse.sink   = {&iov_small, 1};
+    auto res1_reuse = run_single_exchange(tr, 0, std::move(x1_reuse));
+    ASSERT_TRUE(res1_reuse.has_value());
+    ASSERT_FALSE(res1_reuse->result.ec) << res1_reuse->result.ec.message();
+    EXPECT_TRUE(res1_reuse->result.reused);
+    EXPECT_EQ(dst_small, small_obj);
+    EXPECT_GT(sqe_probe::recv_sqes(), 0U);
+    EXPECT_EQ(sqe_probe::async_recv_sqes(), sqe_probe::recv_sqes());
+
+    sqe_probe::reset();
+    std::vector<std::uint8_t> dst_large(large_obj.size());
+    // Several windows span multiple buffers even after the initial head receive.
+    std::array<iovec, 8> iov_large{};
+    auto const chunk = dst_large.size() / iov_large.size();
+    for (std::size_t i = 0; i < iov_large.size(); ++i) {
+      iov_large[i] = {dst_large.data() + i * chunk, chunk};
+    }
+    net::exchange x2{};
+    x2.url    = large_srv.endpoint() + "/b/large";
+    x2.target = net::body_target::sink;
+    x2.sink   = iov_large;
+    auto res2 = run_single_exchange(tr, 1, std::move(x2));
+    ASSERT_TRUE(res2.has_value());
+    ASSERT_FALSE(res2->result.ec) << res2->result.ec.message();
+    EXPECT_EQ(dst_large, large_obj);
+    EXPECT_GT(sqe_probe::async_recv_sqes(), 1U);
+
+    // Keep-alive reuse on large GET (head + body): 100% of RECV/RECVMSG SQEs set IOSQE_ASYNC.
+    sqe_probe::reset();
+    std::fill(dst_large.begin(), dst_large.end(), 0u);
+    net::exchange x2_reuse{};
+    x2_reuse.url    = large_srv.endpoint() + "/b/large";
+    x2_reuse.target = net::body_target::sink;
+    x2_reuse.sink   = iov_large;
+    auto res2_reuse = run_single_exchange(tr, 1, std::move(x2_reuse));
+    ASSERT_TRUE(res2_reuse.has_value());
+    ASSERT_FALSE(res2_reuse->result.ec) << res2_reuse->result.ec.message();
+    EXPECT_TRUE(res2_reuse->result.reused);
+    EXPECT_EQ(dst_large, large_obj);
+    EXPECT_GT(sqe_probe::recv_sqes(), 1U);
+    EXPECT_GT(sqe_probe::recvmsg_sqes(), 0U);
+    EXPECT_EQ(sqe_probe::async_recv_sqes(), sqe_probe::recv_sqes());
+
+    tr.set_submit_hook_for_testing(nullptr);
+    tr.shutdown();
+  }
+
+  // 2. ktls_recv_async = false: no RECV/RECVMSG SQE sets IOSQE_ASYNC.
+  {
+    auto svc             = make_https_services(ca, tls::ktls_mode::prefer, true);
+    auto opts            = make_transport_opts(2);
+    opts.ktls_recv_async = false;
+    net::uring_transport tr{opts, services_of(svc)};
+    tr.set_submit_hook_for_testing(&sqe_probe::hook);
+
+    sqe_probe::reset();
+    std::vector<std::uint8_t> dst_small(small_obj.size());
+    iovec iov_small{dst_small.data(), dst_small.size()};
+    net::exchange x1{};
+    x1.url    = small_srv.endpoint() + "/b/small";
+    x1.target = net::body_target::sink;
+    x1.sink   = {&iov_small, 1};
+    auto res1 = run_single_exchange(tr, 0, std::move(x1));
+    ASSERT_TRUE(res1.has_value());
+    ASSERT_FALSE(res1->result.ec) << res1->result.ec.message();
+    EXPECT_EQ(dst_small, small_obj);
+    EXPECT_GT(sqe_probe::recv_sqes(), 0U);
+    EXPECT_EQ(sqe_probe::async_recv_sqes(), 0U);
+
+    tr.set_submit_hook_for_testing(nullptr);
     tr.shutdown();
   }
 }

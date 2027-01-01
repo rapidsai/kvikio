@@ -2932,10 +2932,29 @@ struct HttpReactor::WorkerState {
 
       auto const static_hdrs = merge_headers(cfg.default_headers, {});
 
+      // Keep the most recently used idle connection available for demand. A speculative
+      // LIST can stall indefinitely when control timeouts are disabled.
+      auto const now = clock_type::now();
+      auto reserve   = slots.size();
+      auto available = slots.size();
+      for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (!slots[i].free() || transport->busy(i)) { continue; }
+        available = i;
+        if (transport->established(i) &&
+            (reserve == slots.size() ||
+             transport->idle_since(i) > transport->idle_since(reserve))) {
+          reserve = i;
+        }
+      }
+      // A GET can close the reserved connection while a prior LIST is still in flight.
+      // Preserve a disconnected slot in that case, but allow a full cold-start warmup.
+      if (reserve == slots.size() && active_control_slots() != 0U) { reserve = available; }
       for (std::size_t i = 0; i < slots.size(); ++i) {
         // Signing the previous warmup may itself have enqueued a read.
         if (reactor.queued_bytes() != 0U || !reactor.is_accepting()) { break; }
-        if (!slots[i].free() || transport->busy(i) || transport->established(i)) { continue; }
+        if (i == reserve || !slots[i].free() || transport->busy(i)) { continue; }
+        bool const established = transport->established(i);
+        if (established && !transport->connection_aging(i, now)) { continue; }
         try {
           auto job               = std::make_shared<HttpControlJob>();
           job->kind              = HttpControlJob::Kind::WARM;
@@ -2945,6 +2964,7 @@ struct HttpReactor::WorkerState {
           job->redacted_path     = "s3://" + bucket + "/";
           job->static_headers    = static_hdrs;
           job->capture_full_etag = false;
+          job->fresh_connection  = established;
           if (!start_control(i, std::move(job))) { break; }
           ++stats.warmups;
         } catch (...) {
@@ -2961,7 +2981,8 @@ struct HttpReactor::WorkerState {
     return cfg.upkeep_http1 && cfg.upkeep_interval.count() > 0 && !last_s3_bucket.empty() &&
            cfg.authorizer != nullptr && !has_retry() && !has_runnable_active_data() &&
            private_high.empty() && private_low.empty() && reactor.queued_bytes() == 0U &&
-           reactor.is_accepting();
+           reactor.is_accepting() &&
+           (slots.size() == 1U || active_control_slots() + 1U < slots.size());
   }
 
   void maybe_upkeep() noexcept
@@ -3044,7 +3065,9 @@ struct HttpReactor::WorkerState {
         stopped_before_wait = true;
       } else {
         abort_pending = reactor._abort_requested;
-        if (!should_sleep || abort_pending || reactor._warm_requested) {
+        bool const reclaim_pending =
+          dynamic_partition != nullptr && dynamic_partition->has_unhandled_reclaim_request();
+        if (!should_sleep || abort_pending || reactor._warm_requested || reclaim_pending) {
           should_sleep = false;
         } else if (free_slot &&
                    (!reactor._control_incoming.empty() || has_incoming_data_locked())) {
@@ -3619,6 +3642,15 @@ void HttpReactor::warmup(std::string bucket) noexcept
     _warm_bucket    = std::move(bucket);
     _warm_requested = true;
   }
+  write_wakeup();
+}
+
+void HttpReactor::request_idle_staging_reclaim() noexcept
+{
+  if (_config.dynamic_staging == nullptr || !is_accepting()) { return; }
+  _config.dynamic_staging->request_immediate_reclaim();
+  // Like warmup, signal unconditionally. The nonblocking eventfd outlives the worker and
+  // preserves a request racing sleep publication without taking the intake lock.
   write_wakeup();
 }
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -79,6 +79,13 @@ class IoUringRing {
   /// Ensure a `POLLIN` poll SQE on @p wake_fd is armed (with @p wake_udata) and wait until at
   /// least one CQE is available. Returns 0 on completion/EINTR or errno.
   [[nodiscard]] int wait_cqe(int wake_fd, std::uint64_t wake_udata, bool& wake_armed) noexcept;
+
+  /// Disarm an armed `POLL_ADD` on `wake_fd` (when `_inflight == 0`) by reaping any already-ready
+  /// wake CQE or canceling @p wake_udata with @p cancel_udata and reaping both CQEs. Must be
+  /// called BEFORE publishing sleep state so no subsequent wakeup can be lost. Returns 0 or errno.
+  [[nodiscard]] int disarm_wake_poll(std::uint64_t wake_udata,
+                                     std::uint64_t cancel_udata,
+                                     bool& wake_armed) noexcept;
 
   /// Register fixed buffers with this ring; returns false cleanly without throwing on failure.
   [[nodiscard]] bool register_buffers(std::span<::iovec const> iovs) noexcept;

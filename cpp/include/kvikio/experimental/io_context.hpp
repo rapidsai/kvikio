@@ -337,6 +337,25 @@ class KVIKIO_EXPORT IoContext {
   /// Total pinned host staging bytes currently held by this context (0 for a host-only context).
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept;
 
+  /// Snapshot of pinned host staging usage and idle/pressure reclaim telemetry for this context.
+  /// For fixed staging pools, `held_bytes` and `peak_held_bytes` equal `host_staging_bytes()` and
+  /// reclaim counters are 0.
+  [[nodiscard]] HostStagingStats host_staging_stats() const noexcept;
+
+  /**
+   * @brief Best-effort non-blocking nudge to reclaim idle dynamic staging blocks immediately.
+   *
+   * Wakes sleeping reactors with dynamic staging so any currently idle partition returns its
+   * cached blocks to the `HostStagingAllocator` immediately (bypassing both
+   * `idle_reclaim_timeout()` and `pressure_idle_reclaim_timeout()`) while keeping HTTP/TLS
+   * keep-alive connections and device-read capability intact. No-op for host-only, fixed-staging,
+   * closed, or currently zero-held contexts.
+   */
+  void reclaim_idle_staging() noexcept;
+
+  /// True while an explicit `reclaim_idle_staging()` request is still pending on any worker.
+  [[nodiscard]] bool has_pending_staging_reclaim() const noexcept;
+
   /**
    * @brief Pure, side-effect-free query of whether this context's enabled transports claim @p path.
    *
@@ -419,7 +438,9 @@ class KVIKIO_EXPORT IoContext {
    *
    * Accepts `s3://bucket`, `s3://bucket/`, or `s3://bucket/key` and dispatches non-blocking 0-key
    * `ListObjectsV2` requests across idle HTTP reactor slots, throttled per bucket by
-   * `HttpOptions::conn_max_age` (falling back to 60 s when `conn_max_age == 0`). Silent no-op for
+   * half of `HttpOptions::conn_max_age` (60 s when age expiry is disabled). When enabled,
+   * connections idle for at least half that age can be refreshed. Each reactor keeps its
+   * most recently used idle connection available for demand reads. Silent no-op for
    * non-`s3://` URLs, disabled/unbuilt HTTP transports, or closed contexts; never throws.
    */
   void warmup(std::string_view bucket_url) noexcept;

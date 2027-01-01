@@ -529,6 +529,19 @@ class TestDynamicAllocator final : public kx::HostStagingAllocator {
     return _timeout;
   }
 
+  [[nodiscard]] std::chrono::milliseconds pressure_idle_reclaim_timeout() const noexcept override
+  {
+    return _pressure_timeout;
+  }
+
+  [[nodiscard]] bool should_reclaim_idle(
+    kx::HostStagingDomainSpec const& /*domain*/) const noexcept override
+  {
+    return under_pressure.load(std::memory_order_acquire);
+  }
+
+  void set_pressure_timeout(std::chrono::milliseconds ms) noexcept { _pressure_timeout = ms; }
+
   [[nodiscard]] std::size_t pool_free_count() const
   {
     std::lock_guard lock{_mu};
@@ -538,6 +551,7 @@ class TestDynamicAllocator final : public kx::HostStagingAllocator {
   std::atomic<std::size_t> alloc_calls{0};
   std::atomic<std::size_t> return_calls{0};
   std::atomic<std::size_t> returned_blocks{0};
+  std::atomic<bool> under_pressure{false};
   std::mutex mutable _mu;
   bool inject_empty_error{false};
   std::exception_ptr inject_error{};
@@ -549,6 +563,7 @@ class TestDynamicAllocator final : public kx::HostStagingAllocator {
   std::size_t _block_bytes;
   std::size_t _initial_per_reactor;
   std::chrono::milliseconds _timeout;
+  std::chrono::milliseconds _pressure_timeout{std::chrono::milliseconds{100}};
   std::vector<void*> _free;
 };
 
@@ -1013,4 +1028,216 @@ TEST(DynamicStagingTest, staggered_worker_exit_does_not_drain_unstarted_sibling)
   part_b.on_worker_exit();
   EXPECT_EQ(alloc->held_bytes(), 0U);
   EXPECT_EQ(alloc->pool_free_count(), 4U);
+}
+
+TEST(DynamicStagingTest, rollback_resets_peak_before_allocator_reuse)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t block_bytes = 64UL << 10;
+  auto alloc =
+    std::make_shared<TestDynamicAllocator>(2U, block_bytes, 1U, std::chrono::seconds{10});
+  kx::IoContextOptions opts;
+  opts.host_staging_allocator = alloc;
+  opts.reactor_groups.resize(2);
+  opts.reactor_groups[0].device_id         = 0;
+  opts.reactor_groups[0].num_read_reactors = 2;
+  opts.reactor_groups[1].device_id         = 1;
+  EXPECT_THROW((void)kx::IoContext{opts}, std::system_error);
+  EXPECT_EQ(alloc->alloc_calls.load(), 2U);
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  opts.reactor_groups.resize(1);
+  opts.reactor_groups.front().num_read_reactors = 1;
+  kx::IoContext retry{opts};
+  EXPECT_EQ(retry.host_staging_stats().peak_held_bytes, block_bytes);
+}
+
+TEST(DynamicStagingTest, long_reclaim_timeouts_do_not_wrap)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+  ScopedPrimaryContext primary{0};
+  using namespace std::chrono_literals;
+  constexpr std::size_t block_bytes = 64UL << 10;
+  constexpr auto max_timeout        = std::chrono::milliseconds::max();
+  auto alloc = std::make_shared<TestDynamicAllocator>(2U, block_bytes, 1U, max_timeout);
+  alloc->set_pressure_timeout(max_timeout - 1ms);
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::LOCAL, 0, 1U};
+  auto domain    = kd::DynamicStagingDomain::create(alloc, spec, 16U);
+  auto& part     = domain->partition(0);
+  auto const now = kd::DynamicStagingPartition::clock::now();
+  part.on_worker_start(now);
+  for (bool const pressure : {false, true}) {
+    alloc->under_pressure.store(pressure);
+    EXPECT_GT(part.time_until_reclaim(now).value_or(0ns), 0ns);
+    EXPECT_FALSE(part.poll_idle_reclaim(false));
+    EXPECT_EQ(alloc->held_bytes(), block_bytes);
+  }
+  part.request_immediate_reclaim();
+  EXPECT_TRUE(part.poll_idle_reclaim(false));
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+  std::array<void*, 3> oversized{};
+  std::exception_ptr err;
+  EXPECT_EQ(part.try_allocate(oversized, err, nullptr, nullptr),
+            kd::DynamicAllocOutcome::EXHAUSTED);
+  EXPECT_FALSE(part.poll_idle_reclaim(false));
+  EXPECT_FALSE(part.has_pending_reclaim_timer());
+  part.on_worker_exit();
+}
+
+TEST(DynamicStagingTest, pressure_reclaim_timeout_explicit_nudge_and_staging_stats)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+
+  // Negative pressure_idle_reclaim_timeout must be rejected at validation time.
+  {
+    auto bad_alloc = std::make_shared<TestDynamicAllocator>(
+      /*total_blocks=*/2U, blk, /*initial_per_reactor=*/1U, std::chrono::seconds{10});
+    bad_alloc->set_pressure_timeout(std::chrono::milliseconds{-1});
+    kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::LOCAL, 0, 1U};
+    EXPECT_THROW((void)kd::DynamicStagingDomain::create(bad_alloc, spec, 16U),
+                 std::invalid_argument);
+  }
+
+  // Pressure probe switches an idle partition from 10 s to 15 ms grace period, without reclaiming
+  // prematurely while unpressured or losing stats accounting.
+  {
+    auto alloc = std::make_shared<TestDynamicAllocator>(
+      /*total_blocks=*/4U, blk, /*initial_per_reactor=*/2U, std::chrono::seconds{10});
+    alloc->set_pressure_timeout(std::chrono::milliseconds{15});
+    kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::LOCAL, 0, 1U};
+    auto domain   = kd::DynamicStagingDomain::create(alloc, spec, 16U);
+    auto& part    = domain->partition(0);
+    auto const t0 = kd::DynamicStagingPartition::clock::now();
+    part.on_worker_start(t0);
+
+    // Unpressured after 30 ms (< 10 s): blocks stay cached, and sleep timeout is bounded to <= 100
+    // ms so pressure arising while the reactor is asleep is detected promptly.
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_FALSE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+    EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+    auto const rem_unpressured = part.time_until_reclaim(kd::DynamicStagingPartition::clock::now());
+    ASSERT_TRUE(rem_unpressured.has_value());
+    EXPECT_GT(*rem_unpressured, std::chrono::nanoseconds{0});
+    EXPECT_LE(*rem_unpressured, std::chrono::milliseconds{100});
+
+    // Pressure flips on: elapsed (>= 30 ms) already exceeds 15 ms -> reclaims immediately.
+    alloc->under_pressure.store(true, std::memory_order_release);
+    auto const rem = part.time_until_reclaim(kd::DynamicStagingPartition::clock::now());
+    ASSERT_TRUE(rem.has_value());
+    EXPECT_LE(*rem, std::chrono::nanoseconds{0});
+    EXPECT_TRUE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+    EXPECT_EQ(alloc->pool_free_count(), 4U);
+
+    auto const st = alloc->staging_stats();
+    EXPECT_EQ(st.held_bytes, 0U);
+    EXPECT_EQ(st.peak_held_bytes, 2U * blk);
+    EXPECT_EQ(st.idle_reclaim_events, 0U);
+    EXPECT_EQ(st.pressure_reclaim_events, 1U);
+    EXPECT_EQ(st.reclaimed_bytes, 2U * blk);
+
+    // Re-borrow after pressure reclaim, then trigger explicit immediate reclaim (0 ms grace) while
+    // pressure is OFF and normal timeout is 10 s.
+    alloc->under_pressure.store(false, std::memory_order_release);
+    std::array<void*, 3> leased{};
+    std::exception_ptr err;
+    ASSERT_EQ(part.try_allocate(leased, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+    part.release_blocks(leased);
+    part.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+    EXPECT_EQ(alloc->held_bytes(), 3U * blk);
+
+    part.request_immediate_reclaim();
+    EXPECT_TRUE(part.reclaim_requested());
+    auto const rem_now = part.time_until_reclaim(kd::DynamicStagingPartition::clock::now());
+    ASSERT_TRUE(rem_now.has_value());
+    EXPECT_EQ(*rem_now, std::chrono::nanoseconds{0});
+    EXPECT_TRUE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+    EXPECT_FALSE(part.reclaim_requested());
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+
+    auto const st2 = alloc->staging_stats();
+    EXPECT_EQ(st2.peak_held_bytes, 3U * blk);
+    EXPECT_EQ(st2.idle_reclaim_events, 0U);
+    EXPECT_EQ(st2.pressure_reclaim_events, 2U);
+    EXPECT_EQ(st2.reclaimed_bytes, 5U * blk);
+
+    // Explicit reclaim overlapping with an active peer stealer must arm the positive 250 us
+    // recheck deadline (no 0-ns busy-spin) while keeping `reclaim_requested()` true until drained.
+    {
+      auto alloc2 = std::make_shared<TestDynamicAllocator>(
+        /*total_blocks=*/4U, blk, /*initial_per_reactor=*/2U, std::chrono::seconds{10});
+      kx::HostStagingDomainSpec const spec2{kx::HostStagingTransportKind::LOCAL, 0, 2U};
+      auto domain2  = kd::DynamicStagingDomain::create(alloc2, spec2, 16U);
+      auto& donor   = domain2->partition(0);
+      auto& peer    = domain2->partition(1);
+      auto const s0 = kd::DynamicStagingPartition::clock::now();
+      donor.on_worker_start(s0);
+      peer.on_worker_start(s0);
+
+      // Hold a mid-steal pause on donor via steal hook, trigger explicit reclaim on donor, verify
+      // time_until_reclaim() honors the positive backoff instead of returning 0 ns.
+      static std::mutex g_mu;
+      static std::condition_variable g_cv;
+      static bool g_paused  = false;
+      static bool g_release = false;
+      {
+        std::lock_guard lock{g_mu};
+        g_paused  = false;
+        g_release = false;
+      }
+      ScopedDynamicHooks hooks{kd::DynamicStagingTestHooks{
+        .after_steal_detach =
+          [](std::size_t donor_idx, std::size_t, bool) noexcept {
+            if (donor_idx == 0U) {
+              std::unique_lock lock{g_mu};
+              g_paused = true;
+              g_cv.notify_all();
+              EXPECT_TRUE(g_cv.wait_for(lock, std::chrono::seconds{5}, [] { return g_release; }));
+            }
+          },
+      }};
+
+      std::jthread stealer([&] {
+        std::array<void*, 3> b{};
+        std::exception_ptr e;
+        ASSERT_EQ(peer.try_allocate(b, e, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+        peer.release_blocks(b);
+      });
+      {
+        std::unique_lock lock{g_mu};
+        ASSERT_TRUE(g_cv.wait_for(lock, std::chrono::seconds{5}, [] { return g_paused; }));
+      }
+
+      donor.request_immediate_reclaim();
+      auto const before_poll = kd::DynamicStagingPartition::clock::now();
+      EXPECT_FALSE(donor.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+      EXPECT_TRUE(donor.reclaim_requested());
+      EXPECT_FALSE(donor.has_unhandled_reclaim_request());
+      auto const rem_backoff = donor.time_until_reclaim(before_poll);
+      ASSERT_TRUE(rem_backoff.has_value());
+      EXPECT_GE(*rem_backoff, kd::DynamicStagingPartition::k_reclaim_recheck_interval);
+
+      {
+        std::lock_guard lock{g_mu};
+        g_release = true;
+      }
+      g_cv.notify_all();
+      stealer.join();
+      EXPECT_TRUE(donor.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+      EXPECT_FALSE(donor.reclaim_requested());
+      donor.on_worker_exit();
+      peer.on_worker_exit();
+      EXPECT_EQ(alloc2->held_bytes(), 0U);
+    }
+
+    // Exit clears any late explicit reclaim request cleanly without inflating reclaim counters.
+    part.on_worker_exit();
+    part.request_immediate_reclaim();
+    EXPECT_FALSE(part.reclaim_requested());
+    EXPECT_EQ(alloc->staging_stats().pressure_reclaim_events, 2U);
+    EXPECT_EQ(alloc->staging_stats().idle_reclaim_events, 0U);
+  }
 }

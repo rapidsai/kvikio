@@ -167,6 +167,9 @@ class IoUringReactor {
   /// Wake the worker if it is currently sleeping in the ring wait (e.g. after a request stop).
   void wake() noexcept;
 
+  /// Request immediate reclaim of idle dynamic staging blocks on this reactor (non-blocking).
+  void request_idle_staging_reclaim() noexcept;
+
   /// Approximate bytes not yet expanded into physical operations.
   [[nodiscard]] std::size_t queued_bytes() const noexcept
   {

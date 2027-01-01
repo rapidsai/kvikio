@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -27,8 +27,8 @@ namespace kvikio::experimental::detail::net {
 /// == "Amazon EC2", or `<sysfs>/hypervisor/uuid` starting with "ec2").
 [[nodiscard]] bool ec2_platform(std::string_view sysfs_root = "/sys") noexcept;
 
-/// Whether kTLS body receives should carry `IOSQE_ASYNC` (decryption on io-wq workers):
-/// `iowq` always, `automatic` on EC2, `inline_` never.
+/// Whether kTLS receive SQEs (head, body, and control-record drain after `-EIO`) use `IOSQE_ASYNC`.
+/// Enabled for `iowq` and for `automatic` on EC2. Disabled for `inline_`.
 [[nodiscard]] bool ktls_recv_async(tls::recv_placement placement, bool on_ec2) noexcept;
 
 /// Context-wide services shared by all reactors of one HTTP transport context.

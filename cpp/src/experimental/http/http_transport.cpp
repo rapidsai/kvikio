@@ -976,6 +976,19 @@ void HttpTransport::wake() noexcept
   }
 }
 
+void HttpTransport::reclaim_idle_staging() noexcept
+{
+  if (_dynamic_staging == nullptr) { return; }
+  for (auto& reactor : _reactors) {
+    reactor->request_idle_staging_reclaim();
+  }
+}
+
+bool HttpTransport::has_pending_staging_reclaim() const noexcept
+{
+  return _dynamic_staging != nullptr && _dynamic_staging->has_pending_reclaim_request();
+}
+
 void HttpTransport::request_stop() noexcept
 {
   for (auto& reactor : _reactors) {
@@ -1039,8 +1052,11 @@ void HttpTransport::warmup(std::string_view bucket_url) noexcept
       return;
     }
 
+    // Let a repeated scan of the same bucket reach the idle-slot refresh at half age.
     auto const throttle =
-      (_options.conn_max_age.count() > 0) ? _options.conn_max_age : std::chrono::seconds{60};
+      _options.conn_max_age.count() > 0
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(_options.conn_max_age) / 2
+        : std::chrono::seconds{60};
     {
       std::lock_guard lock{_warm_mtx};
       auto const now = std::chrono::steady_clock::now();
@@ -1049,7 +1065,7 @@ void HttpTransport::warmup(std::string_view bucket_url) noexcept
       if (_last_warm.size() >= 1024U) {
         std::erase_if(_last_warm, [&](auto const& kv) { return (now - kv.second) >= throttle; });
         // Warmup is best effort. Do not evict a live throttle and sign the same
-        // bucket twice within conn_max_age during a burst of distinct buckets.
+        // bucket twice within the throttle interval during a burst of distinct buckets.
         if (_last_warm.size() >= 1024U) { return; }
       }
       _last_warm[bucket] = now;

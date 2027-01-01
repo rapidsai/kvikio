@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -29,11 +29,11 @@ enum class user_space_rx : std::uint8_t {
   library,
 };
 
-/// Where kTLS decryption runs for a body receive.
+/// kTLS decryption for receive SQEs (head, body, and control-record drain after `-EIO`).
 enum class recv_placement : std::uint8_t {
-  automatic,  ///< io-wq on EC2 (DMI vendor), inline elsewhere
-  inline_,    ///< in the reactor's task work
-  iowq,       ///< on io-wq workers (`IOSQE_ASYNC`), capped and affined
+  automatic,  ///< `iowq` on EC2, `inline_` elsewhere
+  inline_,    ///< submit without `IOSQE_ASYNC`
+  iowq,       ///< set `IOSQE_ASYNC` for io-wq
 };
 
 /**

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -199,6 +199,12 @@ class Transport {
 
   /// Wake sleeping worker threads (e.g. so a cancelled queued request is swept promptly).
   virtual void wake() noexcept {}
+
+  /// Best-effort non-blocking nudge asking idle dynamic staging partitions to reclaim immediately.
+  virtual void reclaim_idle_staging() noexcept {}
+
+  /// True while an explicit `reclaim_idle_staging()` request has not yet been processed by workers.
+  [[nodiscard]] virtual bool has_pending_staging_reclaim() const noexcept { return false; }
 
   /// Stop accepting work, cancel unstarted slices, and let in-flight I/O drain without blocking.
   virtual void request_stop() noexcept = 0;

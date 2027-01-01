@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -2084,7 +2084,17 @@ void check_wake_recovery(WakeRecovery scenario)
   ASSERT_EQ(*warmup.value, block);
   ASSERT_GT(worker_tid, 0);
   auto const syscall_path = "/proc/self/task/" + std::to_string(worker_tid) + "/syscall";
-  auto const enter_nr     = std::to_string(__NR_io_uring_enter);
+  auto const ppoll_nr     = std::to_string(__NR_ppoll);
+#ifdef __NR_ppoll_time64
+  auto const ppoll64_nr = std::to_string(__NR_ppoll_time64);
+#endif
+  auto const is_idle_sleep_syscall = [&](std::string const& nr) {
+    if (nr == ppoll_nr) { return true; }
+#ifdef __NR_ppoll_time64
+    if (nr == ppoll64_nr) { return true; }
+#endif
+    return false;
+  };
 
   auto filter =
     make_eventfd_write_filter(wake_fd, pause ? seccomp_ret_user_notif : SECCOMP_RET_ERRNO | EPERM);
@@ -2104,13 +2114,14 @@ void check_wake_recovery(WakeRecovery scenario)
                       TrackedRecv{&settlements1, &outcome1, &bytes1, stop_a.get_token()}});
     }
     // A worker preempted between publishing its sleep state and rechecking the queue can
-    // drain both requests without a signal. Wait until it is actually in io_uring_enter.
+    // drain both requests without a signal. Wait until the idle worker is actually sleeping in
+    // ppoll(wake_fd).
     bool can_observe_worker = true;
     ASSERT_TRUE(eventually([&] {
       std::ifstream in{syscall_path};
       std::string nr;
       can_observe_worker = static_cast<bool>(in >> nr);
-      return !can_observe_worker || nr == enter_nr;
+      return !can_observe_worker || is_idle_sleep_syscall(nr);
     }));
     if (!can_observe_worker) {
       // Restricted procfs. Retain best-effort coverage with the bounded retry below.
@@ -2377,6 +2388,119 @@ TEST_F(IoContextTest, reactor_group_cpu_affinity_respects_inherited_mask_and_rej
     EXPECT_EQ(probe.callbacks.load(), 4);
     EXPECT_FALSE(probe.out_of_mask.load());
   }
+}
+
+TEST_F(IoContextTest, idle_local_worker_sleeps_in_ppoll_not_io_uring_enter)
+{
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors = 1;
+  kx::IoContext context{options};
+  PatternFile const file{65536};
+  auto const object = context.open(file.path());
+
+  // 1. Run a real disk read to obtain the worker TID and exercise the busy io_uring path, then
+  //    verify that once inflight == 0 the worker disarms POLL_ADD and sleeps in ppoll(wake_fd)
+  //    rather than io_uring_enter (preventing Linux false %iowait accounting).
+  AlignedBuffer buf{65536};
+  long worker_tid = 0;
+  auto const res =
+    kvikio::test::wait_for(context.read(object, kx::ReadSlice{{0, buf.size()}, buf.data()}) |
+                           stdexec::then([&](std::size_t n) {
+                             worker_tid = ::syscall(SYS_gettid);
+                             return n;
+                           }));
+  ASSERT_TRUE(res.succeeded()) << res.what();
+  EXPECT_EQ(*res.value, buf.size());
+  ASSERT_GT(worker_tid, 0);
+
+  auto const syscall_path = "/proc/self/task/" + std::to_string(worker_tid) + "/syscall";
+  auto const ppoll_nr     = std::to_string(__NR_ppoll);
+#ifdef __NR_ppoll_time64
+  auto const ppoll64_nr = std::to_string(__NR_ppoll_time64);
+#endif
+  auto const enter_nr = std::to_string(__NR_io_uring_enter);
+
+  std::string observed_nr;
+  bool can_observe = true;
+  ASSERT_TRUE(eventually([&] {
+    std::ifstream in{syscall_path};
+    can_observe = static_cast<bool>(in >> observed_nr);
+    if (!can_observe) { return true; }
+    if (observed_nr == ppoll_nr) { return true; }
+#ifdef __NR_ppoll_time64
+    if (observed_nr == ppoll64_nr) { return true; }
+#endif
+    return false;
+  }));
+  if (can_observe) { EXPECT_NE(observed_nr, enter_nr); }
+
+  // 2. Wake from ppoll with another read, complete, and return cleanly to ppoll.
+  std::fill(buf.data(), buf.data() + buf.size(), std::uint8_t{0});
+  auto const res2 =
+    kvikio::test::wait_for(context.read(object, kx::ReadSlice{{0, buf.size()}, buf.data()}));
+  ASSERT_TRUE(res2.succeeded()) << res2.what();
+  EXPECT_EQ(*res2.value, buf.size());
+  for (std::size_t b = 0; b < buf.size(); ++b) {
+    ASSERT_EQ(buf.data()[b], pattern_byte(b));
+  }
+}
+
+TEST_F(IoContextTest, idle_ppoll_and_busy_uring_transitions_never_lose_wakeups)
+{
+  kx::IoContextOptions options;
+  options.io_uring.num_reactors = 2;
+  kx::IoContext context{options};
+  PatternFile const file{131072};
+  auto const object = context.open(file.path());
+
+  // Drive hundreds of rapid busy <-> idle transitions (repeatedly arming and disarming
+  // POLL_ADD across concurrent submissions and stop_token cancellations) so any lost wakeup
+  // between disarm_wake_poll(), sleep publication, and ppoll() would deadlock immediately.
+  constexpr int k_threads    = 4;
+  constexpr int k_iterations = 150;
+  std::atomic<int> failures{0};
+  std::vector<std::thread> producers;
+  producers.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    producers.emplace_back([&, t] {
+      AlignedBuffer buf{8192};
+      for (int i = 0; i < k_iterations; ++i) {
+        std::size_t const off = static_cast<std::size_t>((t * 17 + i * 31) % 24) * 4096U;
+        if ((i % 7) == 0) {
+          stdexec::inplace_stop_source src;
+          auto sender = context.read(object, kx::ReadSlice{{off, buf.size()}, buf.data()});
+          auto op     = kvikio::test::start_with_stop(std::move(sender), src.get_token());
+          if ((i % 14) == 0) { src.request_stop(); }
+          auto const r = op.wait();
+          if (!r.stopped() && (!r.succeeded() || *r.value != buf.size())) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+        } else {
+          auto const r = kvikio::test::wait_for(
+            context.read(object, kx::ReadSlice{{off, buf.size()}, buf.data()}));
+          if (!r.succeeded() || *r.value != buf.size()) {
+            failures.fetch_add(1, std::memory_order_relaxed);
+            return;
+          }
+          for (std::size_t b = 0; b < buf.size(); b += 512U) {
+            if (buf.data()[b] != pattern_byte(off + b)) {
+              failures.fetch_add(1, std::memory_order_relaxed);
+              return;
+            }
+          }
+        }
+        // Brief staggered gap to encourage frequent busy -> idle disarm -> ppoll transitions.
+        if ((i % 5) == 0) { std::this_thread::sleep_for(std::chrono::microseconds{50}); }
+      }
+    });
+  }
+  for (auto& th : producers) {
+    th.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+  auto const close_res = kvikio::test::wait_for(context.close());
+  EXPECT_TRUE(close_res.succeeded()) << close_res.what();
 }
 
 #ifndef KVIKIO_IO_URING_HTTP_FOUND

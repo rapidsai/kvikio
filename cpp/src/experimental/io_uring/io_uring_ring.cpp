@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -179,6 +179,72 @@ int IoUringRing::cancel_all_sync() noexcept
   cancel.flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
   // A zero timeout lets the worker resume reaping CQEs even if cancellation cannot finish.
   return io_uring_register_sync_cancel(&_ring, &cancel);
+}
+
+int IoUringRing::disarm_wake_poll(std::uint64_t wake_udata,
+                                  std::uint64_t cancel_udata,
+                                  bool& wake_armed) noexcept
+{
+  if (!wake_armed) { return 0; }
+  if (has_pending_taskwork()) {
+    if (auto const err = run_deferred_taskwork(); err != 0) { return err; }
+  }
+  io_uring_cqe* cqe = nullptr;
+  for (;;) {
+    auto const rc = io_uring_peek_cqe(&_ring, &cqe);
+    if (rc == -EAGAIN) { break; }
+    if (rc == -EINTR || rc == -ETIME) { continue; }
+    if (rc < 0) { return -rc; }
+    auto const udata = io_uring_cqe_get_data64(cqe);
+    io_uring_cqe_seen(&_ring, cqe);
+    if (udata == wake_udata) {
+      wake_armed = false;
+      return 0;
+    }
+    assert(udata == LIBURING_UDATA_TIMEOUT);
+  }
+
+  auto* sqe = io_uring_get_sqe(&_ring);
+  if (sqe == nullptr) { return EBUSY; }
+  io_uring_prep_cancel64(sqe, wake_udata, 0);
+  io_uring_sqe_set_data64(sqe, cancel_udata);
+
+  for (;;) {
+    auto const rc = io_uring_submit_and_wait(&_ring, 1);
+    if (rc >= 0) {
+      if (rc == 0 && io_uring_sq_ready(&_ring) != 0) return EIO;
+      break;
+    }
+    if (rc == -EINTR) {
+      if (io_uring_sq_ready(&_ring) != 0) continue;
+      break;
+    }
+    return -rc;
+  }
+
+  bool seen_cancel = false;
+  bool seen_wake   = false;
+  while (!seen_cancel || !seen_wake) {
+    auto const rc = io_uring_wait_cqe(&_ring, &cqe);
+    // Older liburing may consume an internal timeout CQE and return -ETIME here.
+    if (rc == -EINTR || rc == -ETIME) continue;
+    if (rc < 0) return -rc;
+    auto const udata  = io_uring_cqe_get_data64(cqe);
+    auto const result = cqe->res;
+    io_uring_cqe_seen(&_ring, cqe);
+    if (udata == wake_udata) {
+      seen_wake = true;
+    } else if (udata == cancel_udata) {
+      // A rejected cancel can leave the poll armed indefinitely. Producers still see an
+      // awake worker and need not write the eventfd. Only completion races are safe to drain.
+      if (result < 0 && result != -ENOENT && result != -EALREADY) { return -result; }
+      seen_cancel = true;
+    } else {
+      assert(udata == LIBURING_UDATA_TIMEOUT);
+    }
+  }
+  wake_armed = false;
+  return 0;
 }
 
 int IoUringRing::wait_cqe(int wake_fd, std::uint64_t wake_udata, bool& wake_armed) noexcept

@@ -67,6 +67,8 @@ class IoUringTransport final : public Transport {
               CUstream stream        = nullptr,
               bool has_device_target = false) override;
   void wake() noexcept override;
+  void reclaim_idle_staging() noexcept override;
+  [[nodiscard]] bool has_pending_staging_reclaim() const noexcept override;
   void request_stop() noexcept override;
   void join() noexcept override;
   [[nodiscard]] bool on_worker_thread() const noexcept override;

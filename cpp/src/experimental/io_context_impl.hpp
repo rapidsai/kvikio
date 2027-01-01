@@ -49,6 +49,16 @@ class IoContextImpl {
     if (_remote_transport != nullptr) { total += _remote_transport->host_staging_bytes(); }
     return total;
   }
+  [[nodiscard]] HostStagingStats host_staging_stats() const noexcept
+  {
+    if (_options.host_staging_allocator != nullptr) {
+      return _options.host_staging_allocator->staging_stats();
+    }
+    auto const fixed = host_staging_bytes();
+    return HostStagingStats{.held_bytes = fixed, .peak_held_bytes = fixed};
+  }
+  void reclaim_idle_staging() noexcept;
+  [[nodiscard]] bool has_pending_staging_reclaim() const noexcept;
   [[nodiscard]] bool supports(std::string_view path) const noexcept;
   [[nodiscard]] IoObject open(std::string_view path, OpenOptions const& options);
   [[nodiscard]] BytesRequestDesc read(IoObject const& object,

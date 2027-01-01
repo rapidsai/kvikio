@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -78,12 +78,12 @@ enum class HttpTlsUserSpaceRx : std::uint8_t {
 };
 
 /**
- * @brief Where kTLS body-receive decryption executes.
+ * @brief kTLS decryption for receive SQEs (head, body, and control-record drain after `-EIO`).
  */
 enum class HttpRecvPlacement : std::uint8_t {
   AUTOMATIC,  ///< `IOWQ` on EC2 (DMI/hypervisor vendor), `INLINE` elsewhere
-  IOWQ,       ///< decrypt kTLS body receives on io-wq (`IOSQE_ASYNC`)
-  INLINE,     ///< decrypt kTLS body receives inline in reactor task work
+  IOWQ,       ///< set `IOSQE_ASYNC` for io-wq. Idle connection checks stay on the reactor.
+  INLINE,     ///< submit without `IOSQE_ASYNC`, allowing the kernel to try inline execution
 };
 
 /**

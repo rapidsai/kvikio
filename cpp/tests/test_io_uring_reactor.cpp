@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -48,6 +49,7 @@
 #include <kvikio/logger_macros.hpp>
 
 #include "experimental/io_uring/io_uring_reactor.hpp"
+#include "experimental/io_uring/io_uring_ring.hpp"
 #include "experimental/local_file.hpp"
 #include "experimental/request.hpp"
 #include "utils/child_process.hpp"
@@ -305,6 +307,7 @@ struct ReactorWrapHook {
   std::atomic<unsigned> submit_calls{0};
   std::atomic<unsigned> submit_and_wait_calls{0};
   std::atomic<unsigned> submit_and_wait_returns{0};
+  bool invalidate_cancel{false};
   bool empty_after_get_events{false};  ///< Worker-only observation after the real call.
   std::function<void(io_uring*)> on_before_submit{};
   std::function<void(io_uring*)> on_after_submit{};
@@ -456,6 +459,12 @@ bool waiting_with_depth(kd::IoUringReactor& reactor, std::size_t depth)
     auto const gauges = reactor.take_gauges();
     return gauges.sleeping && gauges.max_inflight_ops == depth;
   });
+}
+
+/// Wait until @p reactor publishes sleeping state (e.g. an idle reactor parked in `ppoll`).
+void wait_until_sleeping(kd::IoUringReactor& reactor)
+{
+  EXPECT_TRUE(eventually([&] { return reactor.take_gauges().sleeping; }));
 }
 
 /// Wait until @p reactor is sleeping inside `io_uring_submit_and_wait` and return the observed
@@ -1147,6 +1156,10 @@ extern "C" int __wrap_io_uring_submit_and_wait(io_uring* ring, unsigned count)
   if (drain_fault && drain_fault->submits != 0) return -EIO;
   auto* const hook = wrap_hook.load(std::memory_order_acquire);
   if (hook) { hook->submit_and_wait_calls.fetch_add(1, std::memory_order_acq_rel); }
+  if (hook && hook->invalidate_cancel && ring->sq.sqe_head != ring->sq.sqe_tail) {
+    auto& sqe = ring->sq.sqes[ring->sq.sqe_head & ring->sq.ring_mask];
+    if (sqe.opcode == IORING_OP_ASYNC_CANCEL) { sqe.cancel_flags = ~0U; }
+  }
   auto const rc = __real_io_uring_submit_and_wait(ring, count);
   if (hook) { hook->submit_and_wait_returns.fetch_add(1, std::memory_order_acq_rel); }
   return rc;
@@ -1183,6 +1196,39 @@ extern "C" int __wrap_io_uring_get_events(io_uring* ring)
 }
 
 }  // namespace
+
+TEST_F(ReactorTest, disarm_reports_failed_cancel_without_waiting_for_a_wakeup)
+{
+  if (!kvikio::test::in_child_process()) {
+    ASSERT_EQ(kvikio::test::run_current_test_in_child({}, std::chrono::seconds{10}), 0);
+    return;
+  }
+  kd::FileDescriptor wake_fd{::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+  ASSERT_GE(wake_fd.get(), 0);
+  kd::IoUringRing ring{8};
+  bool armed = false;
+  ASSERT_EQ(ring.wait_cqe_timeout(wake_fd.get(), 1, armed, std::chrono::milliseconds{1}), 0);
+  ASSERT_TRUE(armed);
+  ReactorWrapHook hook;
+  hook.invalidate_cancel = true;
+  wrap_hook.store(&hook);
+  EXPECT_EQ(ring.disarm_wake_poll(1, 2, armed), EINVAL);
+  wrap_hook.store(nullptr);
+  EXPECT_TRUE(armed);
+  hook.invalidate_cancel = false;
+  unsigned enters        = 0;
+  hook.on_get_events     = [&](io_uring*) {
+    ++enters;
+    return 0;
+  };
+  bool const needs_taskwork = ring.has_pending_taskwork();
+  wrap_hook.store(&hook);
+  EXPECT_EQ(ring.disarm_wake_poll(1, 2, armed), 0);
+  wrap_hook.store(nullptr);
+  if (!needs_taskwork) { EXPECT_EQ(enters, 0U); }
+  EXPECT_FALSE(armed);
+  EXPECT_EQ(ring.cq_ready(), 0U);
+}
 
 TEST_F(ReactorTest, fatal_drain_keeps_buffers_and_close_pending_until_accepted_reads_complete)
 {
@@ -2458,7 +2504,7 @@ TEST_F(ReactorTest, deferred_taskwork_flushes_under_stop_epoch_storm_and_resumes
     wrap_hook.store(&hook, std::memory_order_release);
     reactor.start();
     // Consume the startup wake in the initial wait, outside the measured interval.
-    wait_in_submit_and_wait(reactor, hook);
+    wait_until_sleeping(reactor);
     req.enqueue_on(reactor);
     auto const res  = req.wait(std::chrono::seconds{5});
     auto const peer = busy ? extra.wait(std::chrono::seconds{5}) : std::nullopt;
@@ -2529,7 +2575,7 @@ TEST_F(ReactorTest, deferred_taskwork_flushes_under_stop_epoch_storm_and_resumes
 
     wrap_hook.store(&hook, std::memory_order_release);
     reactor.start();
-    wait_in_submit_and_wait(reactor, hook);
+    wait_until_sleeping(reactor);
     // The test thread alone owns the writer. Close it before join even on timeout or assertion.
     auto writer = pipe.enqueue_on(reactor);
     ASSERT_TRUE(eventually([&] { return submitted.load(); }, std::chrono::seconds{3}));
@@ -2601,7 +2647,7 @@ TEST_F(ReactorTest, deferred_taskwork_flushes_under_stop_epoch_storm_and_resumes
     wrap_hook.store(&hook, std::memory_order_release);
 
     TestReactor reactor{/*slices_per_pass=*/4};
-    wait_in_submit_and_wait(reactor.get(), hook);
+    wait_until_sleeping(reactor.get());
     auto writer_b = pipe_b.enqueue_on(reactor.get());
     ASSERT_TRUE(waiting_with_depth(reactor.get(), 1));
     wait_in_submit_and_wait(reactor.get(), hook);

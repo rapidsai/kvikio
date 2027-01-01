@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -36,6 +36,7 @@
 #undef BLOCK_SIZE
 #endif
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -305,6 +306,10 @@ class uring_transport {
   [[nodiscard]] bool busy(std::size_t slot) const noexcept;
   /// True while @p slot holds an established keep-alive connection.
   [[nodiscard]] bool established(std::size_t slot) const noexcept;
+  /// True when @p slot holds an established connection that has been idle at least half of
+  /// `conn_max_age` (candidate for proactive refresh during `warmup()`).
+  [[nodiscard]] bool connection_aging(std::size_t slot,
+                                      std::chrono::steady_clock::time_point now) const noexcept;
   /// Connect (TCP + TLS) idle unconnected slots to the origin of @p url.
   void warmup(std::string const& url);
   /// Close the idle connection of @p slot immediately (no-op while busy).
@@ -412,6 +417,18 @@ class uring_transport {
   void check_deadlines();
   [[nodiscard]] bool any_slot_in_kernel() const noexcept;
 
+  struct mtu_cooldown_entry {
+    std::string origin;
+    std::chrono::steady_clock::time_point until{};
+  };
+  static constexpr std::size_t k_mtu_cooldown_entries = 16U;
+  static constexpr std::chrono::seconds k_mtu_fallback_cooldown{60};
+  [[nodiscard]] bool mtu_in_cooldown(std::string_view origin,
+                                     std::chrono::steady_clock::time_point now) const noexcept;
+  void note_mtu_fallback(std::string_view origin,
+                         std::chrono::steady_clock::time_point now) noexcept;
+  void clear_mtu_cooldown(std::string_view origin) noexcept;
+
   transport_options _opts;
   transport_services _services;
   io_uring _ring{};
@@ -432,6 +449,8 @@ class uring_transport {
   std::vector<completion> _returned;
   transport_counters _ctr;
   submit_hook_fn _submit_hook{nullptr};
+  std::array<mtu_cooldown_entry, k_mtu_cooldown_entries> _mtu_cooldown{};
+  std::size_t _mtu_cooldown_next{0};
 };
 
 }  // namespace kvikio::experimental::detail::net
