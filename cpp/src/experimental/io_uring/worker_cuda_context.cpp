@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -85,7 +85,7 @@ WorkerCudaContextCache::PrimaryAcquireResult WorkerCudaContextCache::acquire_pri
   if (target_device < 0) { return {CUDA_ERROR_INVALID_DEVICE}; }
   auto* entry = find_entry_mut(target_device);
   if (entry != nullptr && entry->ctx != nullptr) {
-    return {CUDA_SUCCESS, entry->ctx, entry->device, /*slot_owned=*/false};
+    return {CUDA_SUCCESS, entry->ctx, entry->device, /*slot_owned=*/false, entry->needs_host_alias};
   }
   auto* const cuda = try_cuda_api();
   if (cuda == nullptr) { return {CUDA_ERROR_NO_DEVICE}; }
@@ -110,11 +110,19 @@ WorkerCudaContextCache::PrimaryAcquireResult WorkerCudaContextCache::acquire_pri
     return {rc};
   }
 
-  if (entry != nullptr) {
-    *entry = PrimaryEntry{target_device, dev, ctx};
-    return {CUDA_SUCCESS, ctx, dev, /*slot_owned=*/false};
+  int can_use_host_ptr = 0;
+  if (cuda->DeviceGetAttribute(&can_use_host_ptr,
+                               CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                               dev) != CUDA_SUCCESS) {
+    can_use_host_ptr = 0;
   }
-  return {CUDA_SUCCESS, ctx, dev, /*slot_owned=*/true};
+  bool const needs_host_alias = (can_use_host_ptr == 0);
+
+  if (entry != nullptr) {
+    *entry = PrimaryEntry{target_device, dev, ctx, needs_host_alias};
+    return {CUDA_SUCCESS, ctx, dev, /*slot_owned=*/false, needs_host_alias};
+  }
+  return {CUDA_SUCCESS, ctx, dev, /*slot_owned=*/true, needs_host_alias};
 }
 
 WorkerCudaContextCache::BindResult WorkerCudaContextCache::bind_context(

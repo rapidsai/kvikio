@@ -288,6 +288,7 @@ void DynamicStagingPartition::on_worker_exit() noexcept
   assert(_in_use_blocks == 0U);
   clear_peer_wait();
   _idle_since.reset();
+  _last_active_pressure_trim.reset();
   _reclaim_recheck_deadline.reset();
   _needs_reclaim       = false;
   _reclaim_pending     = false;
@@ -613,7 +614,8 @@ bool DynamicStagingPartition::poll_idle_reclaim(bool has_local_staging_demand) n
     if (requested) { _reclaim_requested.store(false, std::memory_order_seq_cst); }
     return false;
   }
-  if (_in_use_blocks != 0U || is_parked() || has_local_staging_demand) {
+  bool const active = (_in_use_blocks != 0U || has_local_staging_demand);
+  if (is_parked()) {
     if (_idle_since.has_value() || _reclaim_pending || requested) { cancel_idle_reclaim(); }
     return false;
   }
@@ -622,56 +624,86 @@ bool DynamicStagingPartition::poll_idle_reclaim(bool has_local_staging_demand) n
     // `_free_head` instead of returning them to the exhausted upstream pool, and re-arm normal
     // idle tracking so reclaim resumes once peer demand drains.
     if (_reclaim_pending || requested) { cancel_idle_reclaim(); }
-    note_staging_idle(clock::now());
+    if (!active) { note_staging_idle(clock::now()); }
     return false;
   }
 
-  flush_unused_reservation();
-
-  if (!_reclaim_pending) {
-    // A failed first borrow or a peer taking the entire chain can leave no timer work.
-    // Exclude new stealers for the second check: an active peer can still return a suffix.
-    if (_free_head.load(std::memory_order_acquire) == nullptr) {
-      std::uint64_t expected = 0;
-      if (_steal_state.compare_exchange_strong(expected, k_steal_pause_bit)) {
-        _needs_reclaim = _free_head.load(std::memory_order_acquire) != nullptr;
-        _steal_state.store(0U, std::memory_order_seq_cst);
-        if (!_needs_reclaim) {
-          _idle_since.reset();
-          _reclaim_requested.store(false, std::memory_order_seq_cst);
-          return false;
-        }
-      }
+  if (active) {
+    _idle_since.reset();
+    bool const under_pressure =
+      requested || _domain.allocator().should_reclaim_idle(_domain.spec());
+    if (!under_pressure) {
+      if (_reclaim_pending || requested) { cancel_idle_reclaim(); }
+      return false;
     }
-    bool is_pressure = requested;
-    if (!requested) {
-      if (!_idle_since.has_value()) {
-        // A canceled waiter can leave a peer temporarily holding our entire chain.
-        note_staging_idle(clock::now());
+    if (!_reclaim_pending) {
+      if (_free_head.load(std::memory_order_acquire) == nullptr) {
+        if (requested) { _reclaim_requested.store(false, std::memory_order_seq_cst); }
         return false;
       }
-      // Compare in milliseconds: valid allocator timeouts can exceed nanoseconds::max().
-      auto const elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - *_idle_since);
-      if (elapsed < _domain.idle_timeout()) {
-        if (elapsed < _domain.pressure_idle_timeout() ||
-            !_domain.allocator().should_reclaim_idle(_domain.spec())) {
+      if (!requested && _last_active_pressure_trim.has_value()) {
+        auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          clock::now() - *_last_active_pressure_trim);
+        if (elapsed < _domain.pressure_idle_timeout()) { return false; }
+      }
+      _reclaim_pending     = true;
+      _reclaim_is_pressure = true;
+      auto const state     = _steal_state.fetch_or(k_steal_pause_bit, std::memory_order_seq_cst);
+      if (auto const hook = g_on_reclaim_pause.load(std::memory_order_acquire); hook != nullptr) {
+        hook(_partition_index, state | k_steal_pause_bit);
+      }
+    } else if (requested) {
+      _reclaim_is_pressure = true;
+    }
+  } else {
+    _last_active_pressure_trim.reset();
+    flush_unused_reservation();
+
+    if (!_reclaim_pending) {
+      // A failed first borrow or a peer taking the entire chain can leave no timer work.
+      // Exclude new stealers for the second check: an active peer can still return a suffix.
+      if (_free_head.load(std::memory_order_acquire) == nullptr) {
+        std::uint64_t expected = 0;
+        if (_steal_state.compare_exchange_strong(expected, k_steal_pause_bit)) {
+          _needs_reclaim = _free_head.load(std::memory_order_acquire) != nullptr;
+          _steal_state.store(0U, std::memory_order_seq_cst);
+          if (!_needs_reclaim) {
+            _idle_since.reset();
+            _reclaim_requested.store(false, std::memory_order_seq_cst);
+            return false;
+          }
+        }
+      }
+      bool is_pressure = requested;
+      if (!requested) {
+        if (!_idle_since.has_value()) {
+          // A canceled waiter can leave a peer temporarily holding our entire chain.
+          note_staging_idle(clock::now());
           return false;
         }
-        is_pressure = true;
+        // Compare in milliseconds: valid allocator timeouts can exceed nanoseconds::max().
+        auto const elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - *_idle_since);
+        if (elapsed < _domain.idle_timeout()) {
+          if (elapsed < _domain.pressure_idle_timeout() ||
+              !_domain.allocator().should_reclaim_idle(_domain.spec())) {
+            return false;
+          }
+          is_pressure = true;
+        }
       }
-    }
 
-    // Deadline expired or explicit reclaim requested: pause cross steals and clear timer.
-    _idle_since.reset();
-    _reclaim_pending     = true;
-    _reclaim_is_pressure = is_pressure;
-    auto const state     = _steal_state.fetch_or(k_steal_pause_bit, std::memory_order_seq_cst);
-    if (auto const hook = g_on_reclaim_pause.load(std::memory_order_acquire); hook != nullptr) {
-      hook(_partition_index, state | k_steal_pause_bit);
+      // Deadline expired or explicit reclaim requested: pause cross steals and clear timer.
+      _idle_since.reset();
+      _reclaim_pending     = true;
+      _reclaim_is_pressure = is_pressure;
+      auto const state     = _steal_state.fetch_or(k_steal_pause_bit, std::memory_order_seq_cst);
+      if (auto const hook = g_on_reclaim_pause.load(std::memory_order_acquire); hook != nullptr) {
+        hook(_partition_index, state | k_steal_pause_bit);
+      }
+    } else if (requested) {
+      _reclaim_is_pressure = true;
     }
-  } else if (requested) {
-    _reclaim_is_pressure = true;
   }
 
   auto const state = _steal_state.load(std::memory_order_seq_cst);
@@ -684,13 +716,14 @@ bool DynamicStagingPartition::poll_idle_reclaim(bool has_local_staging_demand) n
   // Zero active stealers with pause bit held -> exclusive ownership of `_free_head`.
   DynamicFreeNode* const chain = detach_all();
   bool const was_pressure      = _reclaim_is_pressure;
-  _needs_reclaim               = false;
+  _needs_reclaim               = (_in_use_blocks != 0U);
   _reclaim_pending             = false;
   _reclaim_is_pressure         = false;
   _reclaim_recheck_deadline.reset();
   _steal_state.fetch_and(~k_steal_pause_bit, std::memory_order_seq_cst);
 
   if (chain != nullptr) {
+    if (active) { _last_active_pressure_trim = clock::now(); }
     return_chain_to_upstream(chain, was_pressure ? ReclaimKind::PRESSURE : ReclaimKind::IDLE);
   }
   _reclaim_requested.store(false, std::memory_order_seq_cst);
@@ -749,6 +782,7 @@ void DynamicStagingPartition::drain_all_stopped() noexcept
   assert((_steal_state.load(std::memory_order_seq_cst) & k_steal_count_mask) == 0U);
   clear_peer_wait();
   _idle_since.reset();
+  _last_active_pressure_trim.reset();
   _reclaim_recheck_deadline.reset();
   _needs_reclaim       = false;
   _reclaim_pending     = false;

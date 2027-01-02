@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -34,6 +34,9 @@ class WorkerCudaContextCache {
     /// True when the ordinal bypassed the cache (`>= 64`, disabled cache, or mismatched grouped
     /// worker) and the caller owns the single primary-context retain to release after DMA finishes.
     bool slot_owned{false};
+    /// True when `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM` is 0 (or could not
+    /// be queried), so `cuMemcpyBatchAsync` must translate pinned host pointers to device aliases.
+    bool needs_host_alias{true};
   };
 
   struct BindResult {
@@ -116,6 +119,7 @@ class WorkerCudaContextCache {
     int device_id{-1};
     CUdevice device{0};
     CUcontext ctx{nullptr};
+    bool needs_host_alias{true};
   };
 
   [[nodiscard]] PrimaryEntry* find_entry_mut(int target_device) noexcept;

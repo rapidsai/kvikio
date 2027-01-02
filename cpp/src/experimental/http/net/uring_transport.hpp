@@ -105,6 +105,16 @@ struct mtu_sample {
   return static_cast<std::size_t>(s.mss) + (s.ipv6 ? 60U : 40U) + (s.timestamps ? 12U : 0U);
 }
 
+/// Effective MTU comparison floor accounting for Linux 4-byte `TCP_MAXSEG` alignment on jumbo NICs
+/// (e.g. AWS ENA MTU 9001 negotiates MSS 8948 + 40 + 12 = 9000). Preserves thresholds near
+/// standard 1500 B Ethernet so `min_mtu = 1501` still rejects 1500 B frames.
+[[nodiscard]] constexpr std::size_t effective_min_mtu_threshold(std::size_t min_mtu) noexcept
+{
+  constexpr std::size_t k_standard_ethernet_mtu = 1500U;
+  auto const aligned                            = min_mtu & ~std::size_t{3U};
+  return aligned > k_standard_ethernet_mtu ? aligned : min_mtu;
+}
+
 /// Probe `TCP_MAXSEG` and `TCP_INFO` of connected socket @p fd.
 [[nodiscard]] mtu_sample mtu_probe(int fd) noexcept;
 
@@ -420,14 +430,19 @@ class uring_transport {
   struct mtu_cooldown_entry {
     std::string origin;
     std::chrono::steady_clock::time_point until{};
+    bool jumbo_confirmed{false};
+    unsigned consecutive_fallbacks{0};
   };
   static constexpr std::size_t k_mtu_cooldown_entries = 16U;
   static constexpr std::chrono::seconds k_mtu_fallback_cooldown{60};
+  static constexpr unsigned k_jumbo_reenter_fallbacks = 16U;
+  [[nodiscard]] mtu_cooldown_entry* find_or_alloc_mtu_entry(
+    std::string_view origin, std::chrono::steady_clock::time_point now) noexcept;
   [[nodiscard]] bool mtu_in_cooldown(std::string_view origin,
                                      std::chrono::steady_clock::time_point now) const noexcept;
   void note_mtu_fallback(std::string_view origin,
                          std::chrono::steady_clock::time_point now) noexcept;
-  void clear_mtu_cooldown(std::string_view origin) noexcept;
+  void note_mtu_jumbo(std::string_view origin, std::chrono::steady_clock::time_point now) noexcept;
 
   transport_options _opts;
   transport_services _services;

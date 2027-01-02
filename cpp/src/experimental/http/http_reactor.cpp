@@ -2425,7 +2425,8 @@ struct HttpReactor::WorkerState {
                                                        pc.copy_stream,
                                                        copy_dst_scratch,
                                                        copy_src_scratch,
-                                                       attempted);
+                                                       attempted,
+                                                       primary.needs_host_alias);
     if (!attempted) {
       settle_device_copy(pc, copy_rc, "prepare CUDA copy");
       return;

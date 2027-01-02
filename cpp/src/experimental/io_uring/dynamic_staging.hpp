@@ -248,6 +248,7 @@ class DynamicStagingPartition {
   bool _needs_reclaim{false};
   bool _is_peer_wait_leader{false};
   std::optional<clock::time_point> _idle_since{};
+  std::optional<clock::time_point> _last_active_pressure_trim{};
   std::optional<clock::time_point> _reclaim_recheck_deadline{};
   std::optional<clock::time_point> _peer_wait_started{};
   std::optional<clock::time_point> _peer_wait_recheck_deadline{};

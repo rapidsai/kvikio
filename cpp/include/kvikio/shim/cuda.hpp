@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -70,13 +70,16 @@ class AnyCallable {
 
 /// Internal form of cuda_memcpy_batch_async_noexcept. Only an attempted driver copy requires
 /// draining the stream on failure. Resolving host pointer aliases can fail before that point.
+/// Callers targeting a device with `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`
+/// non-zero may pass `translate_registered_host_ptrs = false` to skip per-pointer alias lookups.
 KVIKIO_HIDDEN CUresult submit_memcpy_batch(std::span<void* const> dsts,
                                            std::span<void const* const> srcs,
                                            std::span<std::size_t const> sizes,
                                            CUstream stream,
                                            std::span<CUdeviceptr> dst_scratch,
                                            std::span<CUdeviceptr> src_scratch,
-                                           bool& attempted) noexcept;
+                                           bool& attempted,
+                                           bool translate_registered_host_ptrs = true) noexcept;
 
 }  // namespace detail
 

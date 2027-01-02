@@ -1169,9 +1169,16 @@ TEST(HttpNetTransportTest, WarmupAndMtuProbeRejectAndFallback)
     EXPECT_EQ(tr.counters().mtu_fallbacks, 3u);
 
     // A jumbo MTU probe on the first origin clears its cooldown so a later low-MTU connect probes.
-    // (IPv4 + TCP header = 40 B, so mss = 8961 yields effective_mtu = 9001 >= min_mtu.)
+    // Linux aligns TCP_MAXSEG down to 4 bytes on AWS ENA MTU 9001: mss = 8948 + 40 + 12 = 9000,
+    // which must pass `min_mtu = 9001` via `effective_min_mtu_threshold(9001) == 9000`.
+    static_assert(net::effective_min_mtu_threshold(0U) == 0U);
+    static_assert(net::effective_min_mtu_threshold(1501U) == 1501U);
+    static_assert(net::effective_min_mtu_threshold(1504U) == 1504U);
+    static_assert(net::effective_min_mtu_threshold(8000U) == 8000U);
+    static_assert(net::effective_min_mtu_threshold(9000U) == 9000U);
+    static_assert(net::effective_min_mtu_threshold(9001U) == 9000U);
     net::set_mtu_probe_for_testing([](int) noexcept -> net::mtu_sample {
-      return net::mtu_sample{.ok = true, .mss = 8961, .timestamps = false, .ipv6 = false};
+      return net::mtu_sample{.ok = true, .mss = 8948, .timestamps = true, .ipv6 = false};
     });
     net::exchange x4{};
     x4.url              = srv.endpoint() + "/b/obj";
@@ -1195,6 +1202,44 @@ TEST(HttpNetTransportTest, WarmupAndMtuProbeRejectAndFallback)
     EXPECT_FALSE(res5->result.ec) << res5->result.ec.message();
     EXPECT_EQ(tr.counters().mtu_rejects, 6u);
     EXPECT_EQ(tr.counters().mtu_fallbacks, 4u);
+
+    // Because this origin was confirmed jumbo-capable, a single unlucky fallback must NOT
+    // re-enter 60 s cooldown (mixed-MTU VIP pool such as AWS S3): the next connection keeps
+    // probing.
+    net::exchange x6{};
+    x6.url              = srv.endpoint() + "/b/obj";
+    x6.target           = net::body_target::discard;
+    x6.fresh_connection = true;
+    auto res6           = run_single_exchange(tr, 0, std::move(x6));
+    ASSERT_TRUE(res6.has_value());
+    EXPECT_FALSE(res6->result.ec) << res6->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 8u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 5u);
+
+    // After k_jumbo_reenter_fallbacks (16) consecutive full fallbacks with zero jumbo hits,
+    // cooldown re-engages (2 already occurred above; run 14 more -> 16th enters cooldown).
+    for (int i = 0; i < 14; ++i) {
+      net::exchange xi{};
+      xi.url              = srv.endpoint() + "/b/obj";
+      xi.target           = net::body_target::discard;
+      xi.fresh_connection = true;
+      auto resi           = run_single_exchange(tr, 0, std::move(xi));
+      ASSERT_TRUE(resi.has_value());
+      EXPECT_FALSE(resi->result.ec) << resi->result.ec.message();
+    }
+    EXPECT_EQ(tr.counters().mtu_rejects, 36u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 19u);
+
+    // Now back in cooldown: next connect skips probing (mtu_rejects unchanged).
+    net::exchange x7{};
+    x7.url              = srv.endpoint() + "/b/obj";
+    x7.target           = net::body_target::discard;
+    x7.fresh_connection = true;
+    auto res7           = run_single_exchange(tr, 0, std::move(x7));
+    ASSERT_TRUE(res7.has_value());
+    EXPECT_FALSE(res7->result.ec) << res7->result.ec.message();
+    EXPECT_EQ(tr.counters().mtu_rejects, 36u);
+    EXPECT_EQ(tr.counters().mtu_fallbacks, 20u);
     tr.shutdown();
   }
 }

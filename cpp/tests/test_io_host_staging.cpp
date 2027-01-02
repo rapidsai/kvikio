@@ -1363,3 +1363,62 @@ TEST(DynamicStagingTest, peer_wait_single_leader_and_reclaim_suppression)
     EXPECT_EQ(alloc->held_bytes(), 0U);
   }
 }
+
+TEST(DynamicStagingTest, active_partition_trims_free_head_under_pressure_with_throttling)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+  auto alloc                = std::make_shared<TestDynamicAllocator>(
+    /*total_blocks=*/8U, blk, /*initial_per_reactor=*/0U, std::chrono::seconds{10});
+  alloc->set_pressure_timeout(std::chrono::milliseconds{25});
+
+  kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::HTTP, 0, 1U};
+  auto domain = kd::DynamicStagingDomain::create(alloc, spec, 8U);
+  auto& part  = domain->partition(0U);
+  part.on_worker_start(kd::DynamicStagingPartition::clock::now());
+
+  std::array<void*, 6> blocks{};
+  std::exception_ptr err;
+  ASSERT_EQ(part.try_allocate(blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+  EXPECT_EQ(alloc->held_bytes(), 6U * blk);
+
+  // Release 4 of 6 blocks (2 remain actively in use -> partition is active).
+  part.release_blocks(std::span<void* const>{blocks.data(), 4U});
+  EXPECT_EQ(part.in_use_blocks(), 2U);
+
+  // Without pressure, active partition MUST keep all 4 free blocks cached.
+  EXPECT_FALSE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+  EXPECT_EQ(alloc->held_bytes(), 6U * blk);
+
+  // Under pressure, active partition trims the 4 idle blocks on `_free_head` while keeping the 2
+  // in-use blocks untouched and preserving `_needs_reclaim`.
+  alloc->under_pressure.store(true, std::memory_order_release);
+  EXPECT_TRUE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+  EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+  EXPECT_EQ(part.in_use_blocks(), 2U);
+  EXPECT_EQ(alloc->staging_stats().pressure_reclaim_events, 1U);
+  EXPECT_EQ(alloc->staging_stats().reclaimed_bytes, 4U * blk);
+
+  // Release 1 more block immediately: throttled within pressure_idle_timeout (25 ms) so rapid
+  // completions under sustained pressure do not thrash the upstream allocator.
+  part.release_blocks(std::span<void* const>{blocks.data() + 4U, 1U});
+  EXPECT_FALSE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+  EXPECT_EQ(alloc->held_bytes(), 2U * blk);
+
+  // After pressure_idle_timeout elapses, the next poll trims the newly released block.
+  std::this_thread::sleep_for(std::chrono::milliseconds{35});
+  EXPECT_TRUE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+  EXPECT_EQ(alloc->held_bytes(), 1U * blk);
+  EXPECT_EQ(part.in_use_blocks(), 1U);
+
+  // Releasing the final block transitions cleanly to true idle and reclaims it too.
+  part.release_blocks(std::span<void* const>{blocks.data() + 5U, 1U});
+  part.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+  std::this_thread::sleep_for(std::chrono::milliseconds{35});
+  EXPECT_TRUE(part.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+  EXPECT_EQ(alloc->held_bytes(), 0U);
+
+  part.on_worker_exit();
+}

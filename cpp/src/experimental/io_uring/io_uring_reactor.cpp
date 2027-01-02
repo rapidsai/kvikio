@@ -945,7 +945,8 @@ class IoUringReactor::Worker {
                                                        slot.gpu.copy_stream,
                                                        _copy_dst_scratch,
                                                        _copy_src_scratch,
-                                                       attempted);
+                                                       attempted,
+                                                       primary.needs_host_alias);
     if (!attempted) {
       settle_device_copy(slot, copy_rc, "prepare CUDA copy");
       return;

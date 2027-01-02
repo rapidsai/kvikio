@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -124,7 +124,8 @@ CUresult run_memcpy_batch_async(cudaAPI& api,
                                 std::span<CUdeviceptr> src_ptrs,
                                 std::span<std::size_t const> sizes,
                                 CUstream stream,
-                                bool& attempted)
+                                bool& attempted,
+                                bool translate_registered_host_ptrs = true)
 {
   CUmemcpyAttributes attrs{};
   attrs.srcAccessOrder     = CUmemcpySrcAccessOrder_enum::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
@@ -133,22 +134,24 @@ CUresult run_memcpy_batch_async(cudaAPI& api,
   // its device address, unlike cuMemcpyAsync. The two differ when
   // CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM is 0 (e.g. on WSL2), so replace
   // pinned host pointers with their device aliases. See nvbug 7047727. Fixed in driver >=620.
-  auto const to_device_aliases = [&api](std::span<CUdeviceptr> ptrs) -> CUresult {
-    for (auto& ptr : ptrs) {
-      CUmemorytype type{};
-      auto const attr_result =
-        api.PointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr);
-      // CUDA reports INVALID_VALUE for unknown pointers. Other errors must stop the batch.
-      if (attr_result == CUDA_ERROR_INVALID_VALUE) { continue; }
-      if (attr_result != CUDA_SUCCESS) { return attr_result; }
-      if (type != CU_MEMORYTYPE_HOST) { continue; }
-      auto const result = api.MemHostGetDevicePointer(&ptr, reinterpret_cast<void*>(ptr), 0);
-      if (result != CUDA_SUCCESS) { return result; }
-    }
-    return CUDA_SUCCESS;
-  };
-  if (auto const result = to_device_aliases(dst_ptrs); result != CUDA_SUCCESS) { return result; }
-  if (auto const result = to_device_aliases(src_ptrs); result != CUDA_SUCCESS) { return result; }
+  if (translate_registered_host_ptrs) {
+    auto const to_device_aliases = [&api](std::span<CUdeviceptr> ptrs) -> CUresult {
+      for (auto& ptr : ptrs) {
+        CUmemorytype type{};
+        auto const attr_result =
+          api.PointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr);
+        // CUDA reports INVALID_VALUE for unknown pointers. Other errors must stop the batch.
+        if (attr_result == CUDA_ERROR_INVALID_VALUE) { continue; }
+        if (attr_result != CUDA_SUCCESS) { return attr_result; }
+        if (type != CU_MEMORYTYPE_HOST) { continue; }
+        auto const result = api.MemHostGetDevicePointer(&ptr, reinterpret_cast<void*>(ptr), 0);
+        if (result != CUDA_SUCCESS) { return result; }
+      }
+      return CUDA_SUCCESS;
+    };
+    if (auto const result = to_device_aliases(dst_ptrs); result != CUDA_SUCCESS) { return result; }
+    if (auto const result = to_device_aliases(src_ptrs); result != CUDA_SUCCESS) { return result; }
+  }
   attempted = true;
   return api.MemcpyBatchAsync(dst_ptrs.data(),
                               src_ptrs.data(),
@@ -214,7 +217,8 @@ CUresult detail::submit_memcpy_batch(std::span<void* const> dsts,
                                      CUstream stream,
                                      std::span<CUdeviceptr> dst_scratch,
                                      std::span<CUdeviceptr> src_scratch,
-                                     bool& attempted) noexcept
+                                     bool& attempted,
+                                     bool translate_registered_host_ptrs) noexcept
 {
   attempted = false;
   if (dsts.size() != srcs.size() || dsts.size() != sizes.size()) {
@@ -234,12 +238,14 @@ CUresult detail::submit_memcpy_batch(std::span<void* const> dsts,
           dst_ptrs[i] = reinterpret_cast<CUdeviceptr>(dsts[i]);
           src_ptrs[i] = reinterpret_cast<CUdeviceptr>(srcs[i]);
         }
-        return run_memcpy_batch_async(api, dst_ptrs, src_ptrs, sizes, stream, attempted);
+        return run_memcpy_batch_async(
+          api, dst_ptrs, src_ptrs, sizes, stream, attempted, translate_registered_host_ptrs);
       }
     }
 #else
     (void)dst_scratch;
     (void)src_scratch;
+    (void)translate_registered_host_ptrs;
 #endif
 
     attempted = true;

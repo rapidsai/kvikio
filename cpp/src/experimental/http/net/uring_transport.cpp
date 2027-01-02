@@ -849,6 +849,30 @@ bool uring_transport::connection_aging(std::size_t slot, clock_type::time_point 
   return (now - c.idle_since) >= (_opts.conn_max_age / 2);
 }
 
+uring_transport::mtu_cooldown_entry* uring_transport::find_or_alloc_mtu_entry(
+  std::string_view origin, clock_type::time_point now) noexcept
+{
+  mtu_cooldown_entry* reuse = nullptr;
+  for (auto& entry : _mtu_cooldown) {
+    if (!entry.origin.empty() && entry.origin == origin) { return &entry; }
+    if (reuse == nullptr &&
+        (entry.origin.empty() || (!entry.jumbo_confirmed && now >= entry.until))) {
+      reuse = &entry;
+    }
+  }
+  try {
+    auto& slot =
+      reuse != nullptr ? *reuse : _mtu_cooldown[_mtu_cooldown_next++ % k_mtu_cooldown_entries];
+    slot.origin.assign(origin);
+    slot.until                 = {};
+    slot.jumbo_confirmed       = false;
+    slot.consecutive_fallbacks = 0;
+    return &slot;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 bool uring_transport::mtu_in_cooldown(std::string_view origin,
                                       clock_type::time_point now) const noexcept
 {
@@ -861,33 +885,27 @@ bool uring_transport::mtu_in_cooldown(std::string_view origin,
 void uring_transport::note_mtu_fallback(std::string_view origin,
                                         clock_type::time_point now) noexcept
 {
-  auto const until          = now + k_mtu_fallback_cooldown;
-  mtu_cooldown_entry* reuse = nullptr;
-  for (auto& entry : _mtu_cooldown) {
-    if (!entry.origin.empty() && entry.origin == origin) {
-      entry.until = until;
-      return;
-    }
-    if (reuse == nullptr && (entry.origin.empty() || now >= entry.until)) { reuse = &entry; }
+  auto* const entry = find_or_alloc_mtu_entry(origin, now);
+  if (entry == nullptr) { return; }
+  if (!entry->jumbo_confirmed) {
+    entry->until                 = now + k_mtu_fallback_cooldown;
+    entry->consecutive_fallbacks = 0;
+    return;
   }
-  try {
-    auto& slot =
-      reuse != nullptr ? *reuse : _mtu_cooldown[_mtu_cooldown_next++ % k_mtu_cooldown_entries];
-    slot.origin.assign(origin);
-    slot.until = until;
-  } catch (...) {
+  if (++entry->consecutive_fallbacks >= k_jumbo_reenter_fallbacks) {
+    entry->jumbo_confirmed       = false;
+    entry->consecutive_fallbacks = 0;
+    entry->until                 = now + k_mtu_fallback_cooldown;
   }
 }
 
-void uring_transport::clear_mtu_cooldown(std::string_view origin) noexcept
+void uring_transport::note_mtu_jumbo(std::string_view origin, clock_type::time_point now) noexcept
 {
-  for (auto& entry : _mtu_cooldown) {
-    if (!entry.origin.empty() && entry.origin == origin) {
-      entry.origin.clear();
-      entry.until = {};
-      return;
-    }
-  }
+  auto* const entry = find_or_alloc_mtu_entry(origin, now);
+  if (entry == nullptr) { return; }
+  entry->until                 = {};
+  entry->jumbo_confirmed       = true;
+  entry->consecutive_fallbacks = 0;
 }
 
 void uring_transport::close_idle(std::size_t slot) noexcept
@@ -1962,8 +1980,9 @@ void uring_transport::on_connected(std::size_t index)
     _ctr.mss_min   = _ctr.mss_min == 0 ? mss : std::min(_ctr.mss_min, mss);
     _ctr.mss_max   = std::max(_ctr.mss_max, mss);
     if (_opts.min_mtu > 0) {
-      auto const now = clock_type::now();
-      if (effective_mtu(s) < _opts.min_mtu) {
+      auto const now       = clock_type::now();
+      auto const threshold = effective_min_mtu_threshold(_opts.min_mtu);
+      if (effective_mtu(s) < threshold) {
         if (mtu_in_cooldown(c.origin, now)) {
           ++_ctr.mtu_fallbacks;
         } else if (c.mtu_rejects < _opts.mtu_reject_max_attempts) {
@@ -1977,7 +1996,7 @@ void uring_transport::on_connected(std::size_t index)
           note_mtu_fallback(c.origin, now);
         }
       } else {
-        clear_mtu_cooldown(c.origin);
+        note_mtu_jumbo(c.origin, now);
       }
     }
   }

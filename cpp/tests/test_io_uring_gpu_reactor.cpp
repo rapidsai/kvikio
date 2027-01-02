@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -457,11 +457,13 @@ TEST_F(IoUringGpuReactorTest,
     if (batch.has_batch_api()) {
       ScopedStream stream;
       StreamGate gate;
+      ScopedCudaFault<&kvikio::cudaAPI::DeviceGetAttribute> dev_attr;
       ScopedCudaFault<&kvikio::cudaAPI::PointerGetAttribute> attr;
       ScopedCudaFault<&kvikio::cudaAPI::StreamQuery> query;
       DirectRun run;
       std::array<kx::ReadSlice, 1> const pure{kx::ReadSlice{{0, blk}, nullptr, {}, dev.data()}};
       kd::IoUringReactor reactor{make_reactor_cfg(), "gpu-alias"};
+      dev_attr.script.set_error(CUDA_ERROR_INVALID_VALUE, 1);
       reactor.start();
       GateGuard guard{gate};
       gate.enqueue_on(stream.stream);

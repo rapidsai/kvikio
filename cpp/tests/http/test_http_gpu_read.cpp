@@ -1973,15 +1973,51 @@ TEST_F(HttpGpuReadTest,
     EXPECT_EQ(kt::extract_cuda_error(out.error), CUDA_ERROR_INVALID_VALUE);
   }
 
-  // (d) Pre-submission pointer alias translation failure (`cuPointerGetAttribute` fails before any
-  //     DMA is launched on the `cuMemcpyBatchAsync` path): MUST settle immediately without waiting
-  //     on `StreamGate`!
+  // (d) Pointer alias translation on `cuMemcpyBatchAsync`:
+  //     (d1) When `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM != 0`, steady-state
+  //          batch copies skip `cuPointerGetAttribute` completely.
+  //     (d2) When the attribute is 0 (or unqueryable, e.g. WSL2), a pre-submission
+  //          `cuPointerGetAttribute` failure MUST settle immediately without waiting on
+  //          `StreamGate`!
   if (kvikio::cudaAPI::instance().MemcpyBatchAsync) {
+    int can_use_host_ptr = 0;
+    CUdevice cu_dev{0};
+    if (kvikio::cudaAPI::instance().DeviceGet(&cu_dev, 0) == CUDA_SUCCESS &&
+        kvikio::cudaAPI::instance().DeviceGetAttribute(
+          &can_use_host_ptr, CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, cu_dev) ==
+          CUDA_SUCCESS &&
+        can_use_host_ptr != 0) {
+      kt::ScopedCudaFault<&kvikio::cudaAPI::PointerGetAttribute> ptr_cnt;
+      kx::ReadSlice slice{};
+      slice.range         = {0U, k_64k};
+      slice.device_buffer = dev.data();
+      kx::ReadOptions ropts{};
+      ropts.device_id = 0;
+      ropts.stream    = stream.stream;
+      auto const out  = kt::wait_for(ctx.read(obj, slice, ropts));
+      ASSERT_TRUE(out.succeeded()) << out.what();
+      EXPECT_EQ(ptr_cnt.script.total_calls.load(std::memory_order_acquire), 0U);
+    }
+
     fault_rec.clear();
     kt::StreamGate gate;
     gate.enqueue_on(stream.stream);
     ASSERT_TRUE(gate.wait_entered());
 
+    auto alias_http_opts               = make_gpu_http_options(/*block_bytes=*/k_64k,
+                                                 /*budget_bytes=*/k_64k,
+                                                 kx::HttpWaitMode::EPOLL,
+                                                 /*num_reactors=*/1,
+                                                 /*max_connections=*/2,
+                                                 /*min_segment_bytes=*/k_64k,
+                                                 /*max_segment_bytes=*/k_64k);
+    alias_http_opts.copy_poll_interval = 500us;
+    kx::IoContext alias_ctx{make_remote_only_options(std::move(alias_http_opts)),
+                            fault_rec.callback()};
+    auto const alias_obj = alias_ctx.open(obj_url(server, "/parity.bin"));
+
+    kt::ScopedCudaFault<&kvikio::cudaAPI::DeviceGetAttribute> dev_attr_fault;
+    dev_attr_fault.script.set_error(CUDA_ERROR_INVALID_VALUE, /*max_failures=*/1);
     kt::ScopedCudaFault<&kvikio::cudaAPI::PointerGetAttribute> ptr_fault;
     ptr_fault.script.set_error(CUDA_ERROR_UNKNOWN, /*max_failures=*/1);
 
@@ -1992,7 +2028,7 @@ TEST_F(HttpGpuReadTest,
     ropts.device_id = 0;
     ropts.stream    = stream.stream;
 
-    auto op = kt::start(ctx.read(obj, slice, ropts));
+    auto op = kt::start(alias_ctx.read(alias_obj, slice, ropts));
     GateGuard gate_guard{gate};
     auto const out = op.wait(2s);
     ASSERT_EQ(out.how, kt::Outcome<std::size_t>::Kind::ERROR);
