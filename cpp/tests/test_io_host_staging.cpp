@@ -1241,3 +1241,125 @@ TEST(DynamicStagingTest, pressure_reclaim_timeout_explicit_nudge_and_staging_sta
     EXPECT_EQ(alloc->staging_stats().idle_reclaim_events, 0U);
   }
 }
+
+TEST(DynamicStagingTest, peer_wait_single_leader_and_reclaim_suppression)
+{
+  if (!has_cuda_gpu()) { GTEST_SKIP() << "no CUDA GPU available"; }
+
+  ScopedPrimaryContext primary{0};
+  constexpr std::size_t blk = 64UL << 10;
+
+  // 1. Cross-partition peer-wait recovers from upstream exhaustion when sibling partitions hold
+  //    in-flight blocks, suppresses sibling reclaim while waiting, and prevents multi-block
+  //    livelock via single peer-wait leadership.
+  {
+    auto alloc = std::make_shared<TestDynamicAllocator>(
+      /*total_blocks=*/4U, blk, /*initial_per_reactor=*/0U, std::chrono::seconds{10});
+    alloc->set_pressure_timeout(std::chrono::milliseconds{1});
+    kx::HostStagingDomainSpec const spec{kx::HostStagingTransportKind::LOCAL, 0, 3U};
+    auto domain   = kd::DynamicStagingDomain::create(alloc, spec, 16U);
+    auto& p0      = domain->partition(0);
+    auto& p1      = domain->partition(1);
+    auto& p2      = domain->partition(2);
+    auto const t0 = kd::DynamicStagingPartition::clock::now();
+    p0.on_worker_start(t0);
+    p1.on_worker_start(t0);
+    p2.on_worker_start(t0);
+
+    // Exhaust the entire 4-block upstream pool on p2.
+    std::array<void*, 4> p2_blocks{};
+    std::exception_ptr err;
+    ASSERT_EQ(p2.try_allocate(p2_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+    EXPECT_EQ(alloc->pool_free_count(), 0U);
+
+    // p0 needs 4 blocks with 0 local in-use blocks: parks as unique peer-wait leader.
+    std::array<void*, 4> p0_blocks{};
+    EXPECT_EQ(p0.try_allocate(p0_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+    EXPECT_TRUE(p0.is_peer_waiting());
+    EXPECT_TRUE(p0.is_parked());
+    EXPECT_TRUE(domain->has_peer_waiters());
+    auto const rem0 = p0.time_until_peer_wait_recheck(kd::DynamicStagingPartition::clock::now());
+    ASSERT_TRUE(rem0.has_value());
+    EXPECT_LE(*rem0, kd::DynamicStagingPartition::k_peer_wait_recheck_interval);
+
+    // p1 also needs 4 blocks: enters non-leader peer-wait without holding any blocks privately.
+    std::array<void*, 4> p1_blocks{};
+    EXPECT_EQ(p1.try_allocate(p1_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+    EXPECT_TRUE(p1.is_peer_waiting());
+
+    // p2 releases 2 of its 4 blocks one at a time; p0 (leader) accumulates them in `_reserved_head`
+    // while p1 (non-leader) cannot hoard them.
+    p2.release_blocks(std::span<void* const>{p2_blocks.data(), 2U});
+    std::this_thread::sleep_for(kd::DynamicStagingPartition::k_peer_wait_recheck_interval);
+    EXPECT_EQ(p0.try_allocate(p0_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+    EXPECT_EQ(p0.reserved_blocks(), 2U);
+
+    // p2 releases the final 2 blocks and receives an explicit reclaim request while p0/p1 are
+    // waiting: sibling reclaim MUST be suppressed so blocks stay stealable instead of returning to
+    // the exhausted upstream pool.
+    p2.release_blocks(std::span<void* const>{p2_blocks.data() + 2U, 2U});
+    p2.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+    alloc->under_pressure.store(true, std::memory_order_release);
+    p2.request_immediate_reclaim();
+    EXPECT_FALSE(p2.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+    EXPECT_FALSE(p2.reclaim_requested());
+    EXPECT_EQ(alloc->held_bytes(), 4U * blk);
+    // An expired idle/pressure deadline on a suppressed sibling must yield a positive recheck
+    // interval instead of 0 ns so the idle sibling does not busy-spin while a peer waits.
+    auto const rem_suppressed =
+      p2.time_until_reclaim(kd::DynamicStagingPartition::clock::now() + std::chrono::seconds{20});
+    ASSERT_TRUE(rem_suppressed.has_value());
+    EXPECT_EQ(*rem_suppressed,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                kd::DynamicStagingPartition::k_peer_wait_recheck_interval));
+
+    // p1 (non-leader) runs first: grabs 2 blocks from p2, falls short of 4, and returns them to its
+    // stealable `_free_head` (reserved_blocks stays 0 -> deadlock-free).
+    EXPECT_EQ(p1.try_allocate(p1_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+    EXPECT_EQ(p1.reserved_blocks(), 0U);
+
+    // p0 (leader) combines its 2 reserved blocks + 2 blocks from p1 -> OK and releases leadership.
+    ASSERT_EQ(p0.try_allocate(p0_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+    EXPECT_FALSE(p0.is_peer_waiting());
+    EXPECT_EQ(p0.reserved_blocks(), 0U);
+    EXPECT_TRUE(domain->has_peer_waiters());  // p1 still waiting
+
+    // p0 releases all 4 blocks; p1 now acquires all 4 -> OK and domain has 0 peer waiters.
+    p0.release_blocks(p0_blocks);
+    ASSERT_EQ(p1.try_allocate(p1_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+    EXPECT_FALSE(p1.is_peer_waiting());
+    EXPECT_FALSE(domain->has_peer_waiters());
+
+    // Now that peer waiters drained, normal pressure reclaim works on p1.
+    p1.release_blocks(p1_blocks);
+    p1.note_staging_idle(kd::DynamicStagingPartition::clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    EXPECT_TRUE(p1.poll_idle_reclaim(/*has_local_staging_demand=*/false));
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+
+    // 2. Zero domain-wide supply MUST still fail immediately with deterministic EXHAUSTED.
+    std::array<void*, 5> oversized{};
+    EXPECT_EQ(p0.try_allocate(oversized, err, nullptr, nullptr),
+              kd::DynamicAllocOutcome::EXHAUSTED);
+    EXPECT_NE(err, nullptr);
+    EXPECT_FALSE(p0.is_peer_waiting());
+    EXPECT_FALSE(domain->has_peer_waiters());
+
+    // 3. Canceling a peer-waiting leader releases leadership and clears peer-waiters cleanly.
+    std::array<void*, 4> all_blocks{};
+    ASSERT_EQ(p2.try_allocate(all_blocks, err, nullptr, nullptr), kd::DynamicAllocOutcome::OK);
+    std::array<void*, 2> p0_two{};
+    EXPECT_EQ(p0.try_allocate(p0_two, err, nullptr, nullptr), kd::DynamicAllocOutcome::PARK);
+    EXPECT_TRUE(p0.is_peer_waiting());
+    EXPECT_TRUE(domain->has_peer_waiters());
+    p0.cancel_parked_head();
+    EXPECT_FALSE(p0.is_peer_waiting());
+    EXPECT_FALSE(domain->has_peer_waiters());
+    p2.release_blocks(all_blocks);
+
+    p0.on_worker_exit();
+    p1.on_worker_exit();
+    p2.on_worker_exit();
+    EXPECT_EQ(alloc->held_bytes(), 0U);
+  }
+}

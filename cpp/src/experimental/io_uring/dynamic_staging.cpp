@@ -286,6 +286,7 @@ void DynamicStagingPartition::on_worker_start(clock::time_point now) noexcept
 void DynamicStagingPartition::on_worker_exit() noexcept
 {
   assert(_in_use_blocks == 0U);
+  clear_peer_wait();
   _idle_since.reset();
   _reclaim_recheck_deadline.reset();
   _needs_reclaim       = false;
@@ -329,11 +330,28 @@ void DynamicStagingPartition::cancel_idle_reclaim() noexcept
   }
 }
 
-void DynamicStagingPartition::cancel_parked_head() noexcept { _reserved_target = 0U; }
+void DynamicStagingPartition::clear_peer_wait() noexcept
+{
+  if (_is_peer_wait_leader) {
+    _is_peer_wait_leader = false;
+    _domain.release_peer_wait_leader(_partition_index);
+  }
+  if (_peer_wait_started.has_value()) {
+    _peer_wait_started.reset();
+    _peer_wait_recheck_deadline.reset();
+    _domain.dec_peer_waiters();
+  }
+}
+
+void DynamicStagingPartition::cancel_parked_head() noexcept
+{
+  _reserved_target = 0U;
+  clear_peer_wait();
+}
 
 void DynamicStagingPartition::flush_unused_reservation() noexcept
 {
-  if (_reserved_target != 0U || _reserved_head == nullptr) { return; }
+  if (_reserved_target != 0U || _is_peer_wait_leader || _reserved_head == nullptr) { return; }
   DynamicFreeNode* const head = std::exchange(_reserved_head, nullptr);
   _reserved_count             = 0U;
   push_chain(head);
@@ -341,7 +359,7 @@ void DynamicStagingPartition::flush_unused_reservation() noexcept
 
 void DynamicStagingPartition::note_staging_idle(clock::time_point now) noexcept
 {
-  if (!_needs_reclaim || _in_use_blocks != 0U || _reserved_target != 0U) { return; }
+  if (!_needs_reclaim || _in_use_blocks != 0U || is_parked()) { return; }
   flush_unused_reservation();
   if (!_idle_since.has_value() && !_reclaim_pending) {
     // Arm unconditionally even when `_free_head` is currently null because a peer may still be
@@ -461,6 +479,7 @@ DynamicAllocOutcome DynamicStagingPartition::try_allocate(std::span<void*> out_b
 
   if (taken == needed) {
     // Flush any leftover reserved blocks (e.g., canceled 4-block head succeeded by 1-block waiter).
+    clear_peer_wait();
     flush_unused_reservation();
     _in_use_blocks += needed;
     return DynamicAllocOutcome::OK;
@@ -477,11 +496,13 @@ DynamicAllocOutcome DynamicStagingPartition::try_allocate(std::span<void*> out_b
       // Reject invalid newly borrowed blocks immediately without adding to held_bytes.
       alloc.return_blocks(_domain.spec(), newly);
       // Return any already-owned prefix blocks back to our own cache.
+      clear_peer_wait();
       push_span_to_free_head(out_blocks.subspan(0U, taken));
       flush_unused_reservation();
       if (_in_use_blocks == 0U) { note_staging_idle(clock::now()); }
       return DynamicAllocOutcome::FAILED;
     }
+    clear_peer_wait();
     _domain.add_held_bytes(deficit * _domain.block_bytes());
     flush_unused_reservation();
     _in_use_blocks += needed;
@@ -491,13 +512,43 @@ DynamicAllocOutcome DynamicStagingPartition::try_allocate(std::span<void*> out_b
   if (res.status == HostStagingAllocStatus::POOL_EXHAUSTED && _in_use_blocks >= deficit) {
     // Enough local in-flight leases exist on this worker to satisfy `needed` once they complete,
     // without waiting on other reactors or spinning on upstream.
+    clear_peer_wait();
     push_span_to_reserved(out_blocks.subspan(0U, taken));
     _reserved_target = needed;
     return DynamicAllocOutcome::PARK;
   }
 
-  // Non-capacity error (e.g. std::bad_alloc) or no local progress source: return prefix to own
-  // cache and propagate failure immediately.
+  if (res.status == HostStagingAllocStatus::POOL_EXHAUSTED && n_parts > 1U &&
+      (_domain.held_bytes() / _domain.block_bytes()) >= needed) {
+    // Sibling partitions in this domain currently hold enough in-flight staging blocks to satisfy
+    // `needed` once they finish (e.g., after pressure reclaim drained this partition while the
+    // upstream pool momentarily saturated). At most one peer-waiting partition in the domain
+    // claims leadership and accumulates its partial prefix in `_reserved_head` (preventing
+    // multi-block livelock under high concurrency); all other peer-waiters return partial blocks
+    // to `_free_head`, guaranteeing deadlock-freedom and bounded starvation-free progress.
+    auto const now = clock::now();
+    if (!_peer_wait_started.has_value()) {
+      _peer_wait_started = now;
+      _domain.inc_peer_waiters();
+    }
+    if (now - *_peer_wait_started < k_peer_wait_max_duration) {
+      if (!_is_peer_wait_leader && _domain.try_claim_peer_wait_leader(_partition_index)) {
+        _is_peer_wait_leader = true;
+      }
+      if (_is_peer_wait_leader) {
+        push_span_to_reserved(out_blocks.subspan(0U, taken));
+      } else {
+        push_span_to_free_head(out_blocks.subspan(0U, taken));
+        flush_unused_reservation();
+      }
+      _peer_wait_recheck_deadline = now + k_peer_wait_recheck_interval;
+      return DynamicAllocOutcome::PARK;
+    }
+  }
+
+  // Non-capacity error (e.g. std::bad_alloc), zero domain-wide supply, or bounded peer-wait
+  // exhausted: return prefix to own cache and propagate failure immediately.
+  clear_peer_wait();
   push_span_to_free_head(out_blocks.subspan(0U, taken));
   flush_unused_reservation();
   if (_in_use_blocks == 0U) { note_staging_idle(clock::now()); }
@@ -562,8 +613,16 @@ bool DynamicStagingPartition::poll_idle_reclaim(bool has_local_staging_demand) n
     if (requested) { _reclaim_requested.store(false, std::memory_order_seq_cst); }
     return false;
   }
-  if (_in_use_blocks != 0U || _reserved_target != 0U || has_local_staging_demand) {
+  if (_in_use_blocks != 0U || is_parked() || has_local_staging_demand) {
     if (_idle_since.has_value() || _reclaim_pending || requested) { cancel_idle_reclaim(); }
+    return false;
+  }
+  if (_domain.has_peer_waiters()) {
+    // A sibling partition is starving after upstream exhaustion; keep freed blocks stealable on
+    // `_free_head` instead of returning them to the exhausted upstream pool, and re-arm normal
+    // idle tracking so reclaim resumes once peer demand drains.
+    if (_reclaim_pending || requested) { cancel_idle_reclaim(); }
+    note_staging_idle(clock::now());
     return false;
   }
 
@@ -656,7 +715,11 @@ std::optional<std::chrono::nanoseconds> DynamicStagingPartition::time_until_recl
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::nanoseconds::max());
     auto const timeout_ns =
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::min(timeout, k_max_ms_for_ns));
-    if (elapsed >= timeout_ns) { return std::chrono::nanoseconds{0}; }
+    if (elapsed >= timeout_ns) {
+      return _domain.has_peer_waiters()
+               ? std::chrono::duration_cast<std::chrono::nanoseconds>(k_peer_wait_recheck_interval)
+               : std::chrono::nanoseconds{0};
+    }
     auto remaining = timeout_ns - elapsed;
     // While holding idle blocks with a shorter pressure deadline available, wake periodically
     // (at most once per max(pressure_idle_timeout, 100 ms)) so pressure rising AFTER sleep entry
@@ -673,10 +736,18 @@ std::optional<std::chrono::nanoseconds> DynamicStagingPartition::time_until_recl
   return std::nullopt;
 }
 
+std::optional<std::chrono::nanoseconds> DynamicStagingPartition::time_until_peer_wait_recheck(
+  clock::time_point now) const noexcept
+{
+  if (!_peer_wait_recheck_deadline.has_value()) { return std::nullopt; }
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(*_peer_wait_recheck_deadline - now);
+}
+
 void DynamicStagingPartition::drain_all_stopped() noexcept
 {
   assert(_in_use_blocks == 0U);
   assert((_steal_state.load(std::memory_order_seq_cst) & k_steal_count_mask) == 0U);
+  clear_peer_wait();
   _idle_since.reset();
   _reclaim_recheck_deadline.reset();
   _needs_reclaim       = false;

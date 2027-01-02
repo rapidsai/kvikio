@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -68,11 +69,13 @@ class DynamicStagingPartition {
  public:
   using clock = std::chrono::steady_clock;
 
-  static constexpr std::uint64_t k_steal_pause_bit  = std::uint64_t{1} << 63;
-  static constexpr std::uint64_t k_steal_exit_bit   = std::uint64_t{1} << 62;
-  static constexpr std::uint64_t k_steal_count_mask = k_steal_exit_bit - 1U;
-  static constexpr std::size_t k_return_batch_cap   = 128U;
-  static constexpr auto k_reclaim_recheck_interval  = std::chrono::microseconds{250};
+  static constexpr std::uint64_t k_steal_pause_bit   = std::uint64_t{1} << 63;
+  static constexpr std::uint64_t k_steal_exit_bit    = std::uint64_t{1} << 62;
+  static constexpr std::uint64_t k_steal_count_mask  = k_steal_exit_bit - 1U;
+  static constexpr std::size_t k_return_batch_cap    = 128U;
+  static constexpr auto k_reclaim_recheck_interval   = std::chrono::microseconds{250};
+  static constexpr auto k_peer_wait_recheck_interval = std::chrono::microseconds{250};
+  static constexpr auto k_peer_wait_max_duration     = std::chrono::milliseconds{1000};
 
   DynamicStagingPartition(DynamicStagingDomain& domain,
                           std::size_t partition_index,
@@ -164,14 +167,33 @@ class DynamicStagingPartition {
   [[nodiscard]] std::optional<std::chrono::nanoseconds> time_until_reclaim(
     clock::time_point now) const noexcept;
 
-  [[nodiscard]] bool is_parked() const noexcept { return _reserved_target != 0U; }
+  /// Remaining duration until the next cross-partition peer-staging retry (`std::nullopt` when
+  /// not peer-waiting). May return `<= 0ns` when due; callers must re-attempt allocation rather
+  /// than passing a zero timeout to the kernel.
+  [[nodiscard]] std::optional<std::chrono::nanoseconds> time_until_peer_wait_recheck(
+    clock::time_point now) const noexcept;
+
+  [[nodiscard]] bool is_peer_waiting() const noexcept
+  {
+    return _peer_wait_recheck_deadline.has_value();
+  }
+  [[nodiscard]] bool is_parked() const noexcept
+  {
+    return _reserved_target != 0U || _peer_wait_recheck_deadline.has_value();
+  }
   [[nodiscard]] bool reserved_ready() const noexcept
   {
-    return _reserved_target != 0U && (_reserved_count >= _reserved_target || _in_use_blocks == 0U);
+    if (_reserved_target != 0U) {
+      return _reserved_count >= _reserved_target || _in_use_blocks == 0U;
+    }
+    return _peer_wait_recheck_deadline.has_value() && clock::now() >= *_peer_wait_recheck_deadline;
   }
   [[nodiscard]] bool is_parked_and_waiting() const noexcept
   {
-    return _reserved_target != 0U && _reserved_count < _reserved_target && _in_use_blocks > 0U;
+    if (_reserved_target != 0U && _reserved_count < _reserved_target && _in_use_blocks > 0U) {
+      return true;
+    }
+    return _peer_wait_recheck_deadline.has_value() && clock::now() < *_peer_wait_recheck_deadline;
   }
   [[nodiscard]] std::size_t in_use_blocks() const noexcept { return _in_use_blocks; }
   [[nodiscard]] std::size_t reserved_blocks() const noexcept { return _reserved_count; }
@@ -200,6 +222,7 @@ class DynamicStagingPartition {
   enum class ReclaimKind : std::uint8_t { IDLE, PRESSURE, TEARDOWN };
 
   void cancel_idle_reclaim() noexcept;
+  void clear_peer_wait() noexcept;
   void push_span_to_free_head(std::span<void* const> blocks) noexcept;
   void push_span_to_reserved(std::span<void* const> blocks) noexcept;
   void return_chain_to_upstream(DynamicFreeNode* head, ReclaimKind kind) noexcept;
@@ -223,8 +246,11 @@ class DynamicStagingPartition {
   bool _reclaim_pending{false};
   bool _reclaim_is_pressure{false};
   bool _needs_reclaim{false};
+  bool _is_peer_wait_leader{false};
   std::optional<clock::time_point> _idle_since{};
   std::optional<clock::time_point> _reclaim_recheck_deadline{};
+  std::optional<clock::time_point> _peer_wait_started{};
+  std::optional<clock::time_point> _peer_wait_recheck_deadline{};
   std::array<void*, k_return_batch_cap> _return_scratch{};
   std::vector<std::uintptr_t> _validate_scratch{};
 };
@@ -269,8 +295,28 @@ class DynamicStagingDomain {
   }
   [[nodiscard]] bool has_pending_reclaim_request() const noexcept;
 
+  static constexpr std::size_t k_no_peer_wait_leader = std::numeric_limits<std::size_t>::max();
+
   void add_held_bytes(std::size_t bytes) noexcept;
   void sub_held_bytes(std::size_t bytes) noexcept;
+  void inc_peer_waiters() noexcept { _peer_waiters.fetch_add(1U, std::memory_order_acq_rel); }
+  void dec_peer_waiters() noexcept { _peer_waiters.fetch_sub(1U, std::memory_order_acq_rel); }
+  [[nodiscard]] bool has_peer_waiters() const noexcept
+  {
+    return _peer_waiters.load(std::memory_order_acquire) != 0U;
+  }
+  [[nodiscard]] bool try_claim_peer_wait_leader(std::size_t partition_index) noexcept
+  {
+    std::size_t expected = k_no_peer_wait_leader;
+    return _peer_wait_leader.compare_exchange_strong(
+      expected, partition_index, std::memory_order_acq_rel, std::memory_order_relaxed);
+  }
+  void release_peer_wait_leader(std::size_t partition_index) noexcept
+  {
+    std::size_t expected = partition_index;
+    _peer_wait_leader.compare_exchange_strong(
+      expected, k_no_peer_wait_leader, std::memory_order_release, std::memory_order_relaxed);
+  }
   void note_worker_exited() noexcept;
   void drain_all_stopped() noexcept;
 
@@ -292,6 +338,8 @@ class DynamicStagingDomain {
   std::vector<std::unique_ptr<DynamicStagingPartition>> _partitions;
   alignas(64) std::atomic<std::size_t> _unexited_workers{0};
   alignas(64) std::atomic<std::size_t> _held_bytes{0};
+  alignas(64) std::atomic<std::size_t> _peer_waiters{0};
+  alignas(64) std::atomic<std::size_t> _peer_wait_leader{k_no_peer_wait_leader};
 };
 
 }  // namespace kvikio::experimental::detail

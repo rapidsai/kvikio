@@ -1819,7 +1819,8 @@ class IoUringReactor::Worker {
 
       if (!_incomplete.empty() || (_may_expand && can_expand_local_work())) { return true; }
       if (_inflight == 0 && _pending_copies.empty() &&
-          (!_local_high.empty() || !_local_low.empty())) {
+          (!_local_high.empty() || !_local_low.empty()) &&
+          (_dynamic_partition == nullptr || !_dynamic_partition->is_parked_and_waiting())) {
         _may_expand         = true;
         _stalled_on_staging = false;
         return true;
@@ -1902,6 +1903,19 @@ class IoUringReactor::Worker {
             _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
             maybe_reclaim_idle_staging();
             continue;
+          }
+          wait_timeout = wait_timeout.has_value() ? std::min(*wait_timeout, *rem) : *rem;
+        }
+      }
+      if (_dynamic_partition != nullptr && _dynamic_partition->is_peer_waiting()) {
+        auto const rem =
+          _dynamic_partition->time_until_peer_wait_recheck(DynamicStagingPartition::clock::now());
+        if (rem.has_value()) {
+          if (*rem <= std::chrono::nanoseconds{0}) {
+            _reactor._wake.store(wake_awake, std::memory_order_seq_cst);
+            _may_expand         = true;
+            _stalled_on_staging = false;
+            return true;
           }
           wait_timeout = wait_timeout.has_value() ? std::min(*wait_timeout, *rem) : *rem;
         }

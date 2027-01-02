@@ -3131,6 +3131,18 @@ struct HttpReactor::WorkerState {
         timeout_us        = (timeout_us.count() < 0) ? rem_us : std::min(timeout_us, rem_us);
       }
     }
+    if (dynamic_partition != nullptr && dynamic_partition->is_peer_waiting()) {
+      auto const rem = dynamic_partition->time_until_peer_wait_recheck(clock_type::now());
+      if (rem.has_value()) {
+        if (*rem <= std::chrono::nanoseconds{0}) {
+          clear_sleeping();
+          return;
+        }
+        auto const rem_us = std::max(std::chrono::microseconds{1},
+                                     std::chrono::duration_cast<std::chrono::microseconds>(*rem));
+        timeout_us        = (timeout_us.count() < 0) ? rem_us : std::min(timeout_us, rem_us);
+      }
+    }
 
     ++stats.waits;
     if (uring_wait) {
