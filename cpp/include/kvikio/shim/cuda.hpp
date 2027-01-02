@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -68,6 +68,19 @@ class AnyCallable {
   operator bool() const { return _callable.has_value(); }
 };
 
+/// Internal form of cuda_memcpy_batch_async_noexcept. Only an attempted driver copy requires
+/// draining the stream on failure. Resolving host pointer aliases can fail before that point.
+/// Callers targeting a device with `CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`
+/// non-zero may pass `translate_registered_host_ptrs = false` to skip per-pointer alias lookups.
+KVIKIO_HIDDEN CUresult submit_memcpy_batch(std::span<void* const> dsts,
+                                           std::span<void const* const> srcs,
+                                           std::span<std::size_t const> sizes,
+                                           CUstream stream,
+                                           std::span<CUdeviceptr> dst_scratch,
+                                           std::span<CUdeviceptr> src_scratch,
+                                           bool& attempted,
+                                           bool translate_registered_host_ptrs = true) noexcept;
+
 }  // namespace detail
 
 /**
@@ -119,6 +132,11 @@ class cudaAPI {
   decltype(cuEventRecord)* EventRecord{nullptr};
   decltype(cuEventQuery)* EventQuery{nullptr};
   decltype(cuLaunchHostFunc)* LaunchHostFunc{nullptr};
+  decltype(cuStreamQuery)* StreamQuery{nullptr};
+  decltype(cuMemHostGetFlags)* MemHostGetFlags{nullptr};
+  decltype(cuCtxSetCurrent)* CtxSetCurrent{nullptr};
+  decltype(cuStreamGetCtx)* StreamGetCtx{nullptr};
+  decltype(cuStreamIsCapturing)* StreamIsCapturing{nullptr};
 
  private:
   cudaAPI();
@@ -149,10 +167,12 @@ class cudaAPI {
    * @brief Asynchronous batched memcpy that prefers `cuMemcpyBatchAsync` when supported.
    *
    * Copies `sizes[i]` bytes from `srcs[i]` to `dsts[i]` for every entry. On CUDA 12.8 and newer,
-   * when the batch symbol was loaded and `stream` is not the default stream, all entries are
-   * submitted in a single `cuMemcpyBatchAsync` call using `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM`.
-   * Otherwise each entry is issued with `cuMemcpyAsync` and the first failure is returned without
-   * attempting the remaining entries.
+   * when the batch symbol was loaded and `stream` is not a default stream (`nullptr`,
+   * `CU_STREAM_LEGACY`, or `CU_STREAM_PER_THREAD`), all entries are submitted in a single
+   * `cuMemcpyBatchAsync` call using `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM`. Otherwise each entry is
+   * issued with `cuMemcpyAsync` and the first failure is returned without attempting the remaining
+   * entries. Even on error a prefix may already be in flight. Keep both source and destination
+   * buffers alive until the stream has finished accessing them.
    *
    * @param dsts   Destination pointers (host or device under UVA).
    * @param srcs   Source pointers (host or device under UVA).
@@ -165,7 +185,42 @@ class cudaAPI {
                                           std::span<CUdeviceptr const> srcs,
                                           std::span<std::size_t const> sizes,
                                           CUstream stream);
+
+  /**
+   * @brief Zero-allocation, non-throwing batched asynchronous memcpy.
+   *
+   * Copies `sizes[i]` bytes from `srcs[i]` to `dsts[i]` for every entry. Returns
+   * `CUDA_ERROR_INVALID_VALUE` if span lengths differ and `CUDA_SUCCESS` for an empty batch.
+   * On CUDA 12.8 and newer, when `MemcpyBatchAsync` is loaded, `stream` is not a default stream,
+   * both scratch spans hold at least `dsts.size()` entries, and their active prefixes
+   * `dst_scratch.first(dsts.size())` and `src_scratch.first(srcs.size())` do not overlap (adjacent
+   * prefixes or overlap solely in unused tails still qualify), registered host pointers are
+   * translated into `dst_scratch` / `src_scratch` with zero heap allocations and submitted in one
+   * `cuMemcpyBatchAsync` call. Otherwise each entry is issued via `cuMemcpyAsync`, returning the
+   * first non-`CUDA_SUCCESS` status.
+   *
+   * A failure can follow a partial submission. Keep all source and destination buffers alive
+   * until the stream has finished accessing them, even when this function returns an error.
+   */
+  KVIKIO_EXPORT static CUresult cuda_memcpy_batch_async_noexcept(
+    std::span<void* const> dsts,
+    std::span<void const* const> srcs,
+    std::span<std::size_t const> sizes,
+    CUstream stream,
+    std::span<CUdeviceptr> dst_scratch,
+    std::span<CUdeviceptr> src_scratch) noexcept;
 };
+
+/**
+ * @brief Check whether @p stream is one of CUDA's default stream sentinels.
+ *
+ * `cuMemcpyBatchAsync` rejects `nullptr`, `CU_STREAM_LEGACY`, and `CU_STREAM_PER_THREAD`
+ * with `CUDA_ERROR_INVALID_VALUE`, so callers must route them through `cuMemcpyAsync`.
+ */
+[[nodiscard]] inline bool is_default_cuda_stream(CUstream stream) noexcept
+{
+  return stream == nullptr || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD;
+}
 
 /**
  * @brief Check if the CUDA library is available

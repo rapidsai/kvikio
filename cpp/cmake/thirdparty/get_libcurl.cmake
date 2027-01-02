@@ -18,7 +18,9 @@ function(find_and_configure_libcurl)
   if(KvikIO_USE_STATIC_OPENSSL)
     # This function-local setting ensures curl uses the same private TLS backend.
     set(CPM_DOWNLOAD_ALL ON)
-    include(${CMAKE_CURRENT_LIST_DIR}/get_openssl.cmake)
+    if(NOT _kvikio_static_openssl_resolved)
+      include(${CMAKE_CURRENT_LIST_DIR}/get_openssl.cmake)
+    endif()
   endif()
 
   include(${rapids-cmake-dir}/cpm/find.cmake)

@@ -1,9 +1,10 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -20,6 +21,7 @@ cudaAPI::cudaAPI()
   // if a project uses the `_v2` CUDA Driver API or the newest Runtime API, the symbols
   // loaded should also be the `_v2` symbols. Thus, we use KVIKIO_STRINGIFY() to get
   // the name of the symbol through cude.h.
+  get_symbol(Init, lib, KVIKIO_STRINGIFY(cuInit));
   get_symbol(MemHostAlloc, lib, KVIKIO_STRINGIFY(cuMemHostAlloc));
   get_symbol(MemFreeHost, lib, KVIKIO_STRINGIFY(cuMemFreeHost));
   get_symbol(MemHostRegister, lib, KVIKIO_STRINGIFY(cuMemHostRegister));
@@ -54,6 +56,11 @@ cudaAPI::cudaAPI()
   get_symbol(EventRecord, lib, KVIKIO_STRINGIFY(cuEventRecord));
   get_symbol(EventQuery, lib, KVIKIO_STRINGIFY(cuEventQuery));
   get_symbol(LaunchHostFunc, lib, KVIKIO_STRINGIFY(cuLaunchHostFunc));
+  get_symbol(StreamQuery, lib, KVIKIO_STRINGIFY(cuStreamQuery));
+  get_symbol(MemHostGetFlags, lib, KVIKIO_STRINGIFY(cuMemHostGetFlags));
+  get_symbol(CtxSetCurrent, lib, KVIKIO_STRINGIFY(cuCtxSetCurrent));
+  get_symbol(StreamGetCtx, lib, KVIKIO_STRINGIFY(cuStreamGetCtx));
+  get_symbol(StreamIsCapturing, lib, KVIKIO_STRINGIFY(cuStreamIsCapturing));
 
   KVIKIO_CUDA_DRIVER_TRY(DriverGetVersion(&driver_version));
 
@@ -98,6 +105,70 @@ CUresult cudaAPI::cuda_memcpy_async(CUdeviceptr dst,
   return cuda_memcpy_batch_async({&dst, 1}, {&src, 1}, {&size, 1}, stream);
 }
 
+namespace {
+
+#if CUDA_VERSION >= 12080
+[[nodiscard]] bool scratch_ranges_overlap(std::span<CUdeviceptr const> a,
+                                          std::span<CUdeviceptr const> b) noexcept
+{
+  auto const* const a_begin = reinterpret_cast<std::byte const*>(a.data());
+  auto const* const a_end   = reinterpret_cast<std::byte const*>(a.data() + a.size());
+  auto const* const b_begin = reinterpret_cast<std::byte const*>(b.data());
+  auto const* const b_end   = reinterpret_cast<std::byte const*>(b.data() + b.size());
+  std::less<std::byte const*> const less{};
+  return less(a_begin, b_end) && less(b_begin, a_end);
+}
+
+CUresult run_memcpy_batch_async(cudaAPI& api,
+                                std::span<CUdeviceptr> dst_ptrs,
+                                std::span<CUdeviceptr> src_ptrs,
+                                std::span<std::size_t const> sizes,
+                                CUstream stream,
+                                bool& attempted,
+                                bool translate_registered_host_ptrs = true)
+{
+  CUmemcpyAttributes attrs{};
+  attrs.srcAccessOrder     = CUmemcpySrcAccessOrder_enum::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+  std::size_t attrs_idxs[] = {0};
+  // cuMemcpyBatchAsync does not translate the host address of `cuMemHostRegister`-ed memory to
+  // its device address, unlike cuMemcpyAsync. The two differ when
+  // CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM is 0 (e.g. on WSL2), so replace
+  // pinned host pointers with their device aliases. See nvbug 7047727. Fixed in driver >=620.
+  if (translate_registered_host_ptrs) {
+    auto const to_device_aliases = [&api](std::span<CUdeviceptr> ptrs) -> CUresult {
+      for (auto& ptr : ptrs) {
+        CUmemorytype type{};
+        auto const attr_result =
+          api.PointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr);
+        // CUDA reports INVALID_VALUE for unknown pointers. Other errors must stop the batch.
+        if (attr_result == CUDA_ERROR_INVALID_VALUE) { continue; }
+        if (attr_result != CUDA_SUCCESS) { return attr_result; }
+        if (type != CU_MEMORYTYPE_HOST) { continue; }
+        auto const result = api.MemHostGetDevicePointer(&ptr, reinterpret_cast<void*>(ptr), 0);
+        if (result != CUDA_SUCCESS) { return result; }
+      }
+      return CUDA_SUCCESS;
+    };
+    if (auto const result = to_device_aliases(dst_ptrs); result != CUDA_SUCCESS) { return result; }
+    if (auto const result = to_device_aliases(src_ptrs); result != CUDA_SUCCESS) { return result; }
+  }
+  attempted = true;
+  return api.MemcpyBatchAsync(dst_ptrs.data(),
+                              src_ptrs.data(),
+                              const_cast<std::size_t*>(sizes.data()),
+                              dst_ptrs.size(),
+                              &attrs,
+                              attrs_idxs,
+                              static_cast<std::size_t>(1) /* num_attrs */,
+#if CUDA_VERSION < 13000
+                              static_cast<std::size_t*>(nullptr),
+#endif
+                              stream);
+}
+#endif
+
+}  // namespace
+
 CUresult cudaAPI::cuda_memcpy_batch_async(std::span<CUdeviceptr const> dsts,
                                           std::span<CUdeviceptr const> srcs,
                                           std::span<std::size_t const> sizes,
@@ -108,53 +179,87 @@ CUresult cudaAPI::cuda_memcpy_batch_async(std::span<CUdeviceptr const> dsts,
                 std::invalid_argument);
   if (dsts.empty()) { return CUDA_SUCCESS; }
 
+  auto& api = cudaAPI::instance();
 #if CUDA_VERSION >= 12080
-  if (cudaAPI::instance().MemcpyBatchAsync && stream != nullptr) {
-    CUmemcpyAttributes attrs{};
-    attrs.srcAccessOrder     = CUmemcpySrcAccessOrder_enum::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
-    std::size_t attrs_idxs[] = {0};
-    // cuMemcpyBatchAsync does not translate the host address of `cuMemHostRegister`-ed memory to
-    // its device address, unlike cuMemcpyAsync. The two differ when
-    // CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM is 0 (e.g. on WSL2), so replace
-    // pinned host pointers with their device aliases. See nvbug 7047727. Fixed in driver >=620.
-    auto const to_device_aliases = [](std::vector<CUdeviceptr>& ptrs) -> CUresult {
-      for (auto& ptr : ptrs) {
-        CUmemorytype type{};
-        auto const attr_result =
-          cudaAPI::instance().PointerGetAttribute(&type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, ptr);
-        // Fails for memory unknown to CUDA; only pinned host memory needs translation.
-        if (attr_result != CUDA_SUCCESS || type != CU_MEMORYTYPE_HOST) { continue; }
-        auto const result =
-          cudaAPI::instance().MemHostGetDevicePointer(&ptr, reinterpret_cast<void*>(ptr), 0);
-        if (result != CUDA_SUCCESS) { return result; }
-      }
-      return CUDA_SUCCESS;
-    };
+  if (api.MemcpyBatchAsync && !is_default_cuda_stream(stream)) {
     std::vector<CUdeviceptr> dst_ptrs(dsts.begin(), dsts.end());
     std::vector<CUdeviceptr> src_ptrs(srcs.begin(), srcs.end());
-    if (auto const result = to_device_aliases(dst_ptrs); result != CUDA_SUCCESS) { return result; }
-    if (auto const result = to_device_aliases(src_ptrs); result != CUDA_SUCCESS) { return result; }
-    return cudaAPI::instance().MemcpyBatchAsync(dst_ptrs.data(),
-                                                src_ptrs.data(),
-                                                const_cast<std::size_t*>(sizes.data()),
-                                                dsts.size(),
-                                                &attrs,
-                                                attrs_idxs,
-                                                static_cast<std::size_t>(1) /* num_attrs */,
-#if CUDA_VERSION < 13000
-                                                static_cast<std::size_t*>(nullptr),
-#endif
-                                                stream);
+    bool attempted{};
+    return run_memcpy_batch_async(api, dst_ptrs, src_ptrs, sizes, stream, attempted);
   }
 #endif
 
-  // Fall back to one conventional copy per entry when the batch API is unavailable, or on the
-  // default (NULL) stream, which cuMemcpyBatchAsync rejects.
+  // Fall back to one conventional copy per entry when the batch API is unavailable, or on a
+  // default stream sentinel (nullptr, CU_STREAM_LEGACY, CU_STREAM_PER_THREAD), which
+  // cuMemcpyBatchAsync rejects with CUDA_ERROR_INVALID_VALUE.
   for (std::size_t i = 0; i < dsts.size(); ++i) {
-    auto const result = cudaAPI::instance().MemcpyAsync(dsts[i], srcs[i], sizes[i], stream);
+    auto const result = api.MemcpyAsync(dsts[i], srcs[i], sizes[i], stream);
     if (result != CUDA_SUCCESS) { return result; }
   }
   return CUDA_SUCCESS;
+}
+
+CUresult cudaAPI::cuda_memcpy_batch_async_noexcept(std::span<void* const> dsts,
+                                                   std::span<void const* const> srcs,
+                                                   std::span<std::size_t const> sizes,
+                                                   CUstream stream,
+                                                   std::span<CUdeviceptr> dst_scratch,
+                                                   std::span<CUdeviceptr> src_scratch) noexcept
+{
+  bool attempted{};
+  return detail::submit_memcpy_batch(
+    dsts, srcs, sizes, stream, dst_scratch, src_scratch, attempted);
+}
+
+CUresult detail::submit_memcpy_batch(std::span<void* const> dsts,
+                                     std::span<void const* const> srcs,
+                                     std::span<std::size_t const> sizes,
+                                     CUstream stream,
+                                     std::span<CUdeviceptr> dst_scratch,
+                                     std::span<CUdeviceptr> src_scratch,
+                                     bool& attempted,
+                                     bool translate_registered_host_ptrs) noexcept
+{
+  attempted = false;
+  if (dsts.size() != srcs.size() || dsts.size() != sizes.size()) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (dsts.empty()) { return CUDA_SUCCESS; }
+
+  try {
+    auto& api = cudaAPI::instance();
+#if CUDA_VERSION >= 12080
+    if (api.MemcpyBatchAsync && !is_default_cuda_stream(stream) &&
+        dst_scratch.size() >= dsts.size() && src_scratch.size() >= srcs.size()) {
+      auto const dst_ptrs = dst_scratch.first(dsts.size());
+      auto const src_ptrs = src_scratch.first(srcs.size());
+      if (!scratch_ranges_overlap(dst_ptrs, src_ptrs)) {
+        for (std::size_t i = 0; i < dsts.size(); ++i) {
+          dst_ptrs[i] = reinterpret_cast<CUdeviceptr>(dsts[i]);
+          src_ptrs[i] = reinterpret_cast<CUdeviceptr>(srcs[i]);
+        }
+        return run_memcpy_batch_async(
+          api, dst_ptrs, src_ptrs, sizes, stream, attempted, translate_registered_host_ptrs);
+      }
+    }
+#else
+    (void)dst_scratch;
+    (void)src_scratch;
+    (void)translate_registered_host_ptrs;
+#endif
+
+    attempted = true;
+    for (std::size_t i = 0; i < dsts.size(); ++i) {
+      auto const result = api.MemcpyAsync(reinterpret_cast<CUdeviceptr>(dsts[i]),
+                                          reinterpret_cast<CUdeviceptr>(srcs[i]),
+                                          sizes[i],
+                                          stream);
+      if (result != CUDA_SUCCESS) { return result; }
+    }
+    return CUDA_SUCCESS;
+  } catch (...) {
+    return CUDA_ERROR_UNKNOWN;
+  }
 }
 
 }  // namespace kvikio
